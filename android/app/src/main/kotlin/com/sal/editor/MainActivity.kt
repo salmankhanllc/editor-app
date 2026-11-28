@@ -38,6 +38,13 @@ class MainActivity : FlutterActivity() {
                 when (call.method) {
                     // Open the system installer for a downloaded APK.
                     "installApk" -> installApk(call.argument<String>("path"), result)
+                    // The app's REAL cache folder — the one <cache-path>
+                    // in res/xml/file_paths.xml covers. Dart's
+                    // Directory.systemTemp is code_cache on Android,
+                    // which the FileProvider does NOT cover, so the
+                    // downloaded APK must be saved HERE for installApk's
+                    // FileProvider URI to work (v2.0.1 fix).
+                    "cacheDirPath" -> result.success(cacheDir.absolutePath)
                     // Is this app currently allowed to install APKs?
                     "canInstall" -> result.success(canRequestInstalls())
                     // Open the settings page for that permission.
