@@ -44,5 +44,10 @@ app.*.map.json
 /android/app/profile
 /android/app/release
 
+# Release signing secrets — CI supplies key.properties and the keystore
+# at build time; they must NEVER be committed (see app/build.gradle.kts).
+key.properties
+*.jks
+
 # Widget Preview related
 .widget_preview/
