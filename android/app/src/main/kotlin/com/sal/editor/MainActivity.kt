@@ -1,5 +1,289 @@
+// MainActivity.kt — the app's Android activity.
+//
+// Besides Flutter's own startup, this file hosts two platform channels:
+//
+//   - "editor/installer" (in-app Updates): Dart downloads a new APK
+//     (see lib/updates/), then asks here to open Android's system
+//     installer for it.
+//   - "editor/media" (export delivery): Dart renders an export into
+//     the app's private temp folder, then asks here to save it into
+//     the phone's Gallery (Movies/Editor album) and to open the
+//     Android share chooser for it (see lib/storage/media_saver.dart).
+
 package com.sal.editor
 
+import android.content.ContentValues
+import android.content.Intent
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.Settings
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
-class MainActivity : FlutterActivity()
+class MainActivity : FlutterActivity() {
+
+    // Wires up both platform channels as soon as the Flutter engine
+    // exists, and routes each Dart call to its handler below.
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        // The channel name must match app_installer.dart exactly.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "editor/installer")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    // Open the system installer for a downloaded APK.
+                    "installApk" -> installApk(call.argument<String>("path"), result)
+                    // Is this app currently allowed to install APKs?
+                    "canInstall" -> result.success(canRequestInstalls())
+                    // Open the settings page for that permission.
+                    "openInstallSettings" -> result.success(openInstallSettings())
+                    else -> result.notImplemented()
+                }
+            }
+        // The channel name must match media_saver.dart exactly.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "editor/media")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    // Save a finished export into the phone's Gallery.
+                    "saveToGallery" -> saveToGallery(
+                        call.argument<String>("path"),
+                        call.argument<String>("name"),
+                        result
+                    )
+                    // Open the share chooser for a finished export.
+                    "shareVideo" -> shareVideo(call.argument<String>("path"), result)
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    // True when Android allows this app to install APK files.
+    // The per-app permission exists only on Android 8 (API 26) and
+    // newer; older versions allow installs without it.
+    private fun canRequestInstalls(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            packageManager.canRequestPackageInstalls()
+        } else {
+            true
+        }
+    }
+
+    // Opens the system settings page where the user can allow this app
+    // to install other apps. Returns false on Android below 8, where
+    // that page does not exist (and is never needed).
+    private fun openInstallSettings(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        // The "package:" URI points the settings page at THIS app.
+        val intent = Intent(
+            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:$packageName")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(intent)
+        return true
+    }
+
+    // The install flow:
+    //   - no path / file missing -> error carrying the real problem
+    //   - installs not allowed   -> open the settings page instead and
+    //                               answer "needs_permission", so Dart
+    //                               can tell the user what to do
+    //   - otherwise              -> open the system installer and
+    //                               answer "started"
+    private fun installApk(path: String?, result: MethodChannel.Result) {
+        try {
+            // Dart must hand over the path of the downloaded file.
+            if (path.isNullOrEmpty()) {
+                result.error("NO_PATH", "No APK file path was given", null)
+                return
+            }
+            // The downloaded file must actually be there.
+            val file = File(path)
+            if (!file.exists()) {
+                result.error("FILE_MISSING", "Downloaded file not found: $path", null)
+                return
+            }
+            // Android 8+: without the user's permission this app may
+            // not install anything — send them to settings first.
+            if (!canRequestInstalls()) {
+                openInstallSettings()
+                result.success("needs_permission")
+                return
+            }
+            // A content:// URI from our FileProvider lets the installer
+            // read the file even though it sits in our private cache.
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            // ACTION_VIEW with the APK mime type IS the system installer.
+            val intent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            result.success("started")
+        } catch (e: Exception) {
+            // Whatever really went wrong is reported, never hidden
+            // behind a generic message (LESSONS.md rule 3).
+            result.error("INSTALL_FAILED", e.message ?: e.toString(), null)
+        }
+    }
+
+    // Saves the exported video at [srcPath] into the phone's Gallery
+    // under [displayName], inside a "Movies/Editor" album, and answers
+    // with a human location for the saved copy.
+    //
+    // Two Android generations need two routes:
+    //   - API 29+ (Android 10+): insert through MediaStore — no storage
+    //     permission needed for the app's own album.
+    //   - API 24-28: copy into the public Movies folder (needs
+    //     WRITE_EXTERNAL_STORAGE, declared maxSdkVersion 28 in the
+    //     manifest) and tell the media scanner, so the Gallery app
+    //     picks the file up.
+    // Every failure answers with the real problem (LESSONS.md rule 3).
+    private fun saveToGallery(srcPath: String?, displayName: String?, result: MethodChannel.Result) {
+        try {
+            // Dart must hand over the exported file and its new name.
+            if (srcPath.isNullOrEmpty()) {
+                result.error("NO_PATH", "No video file path was given", null)
+                return
+            }
+            if (displayName.isNullOrEmpty()) {
+                result.error("NO_NAME", "No file name was given for the video", null)
+                return
+            }
+            // The exported file must actually be there.
+            val source = File(srcPath)
+            if (!source.exists()) {
+                result.error("FILE_MISSING", "Video file not found: $srcPath", null)
+                return
+            }
+            // Pick the route for this Android version and do the save.
+            val location = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                saveToGalleryMediaStore(source, displayName)
+            } else {
+                saveToGalleryLegacy(source, displayName)
+            }
+            result.success(location)
+        } catch (e: Exception) {
+            result.error("SAVE_FAILED", e.message ?: e.toString(), null)
+        }
+    }
+
+    // API 29+ route: a MediaStore insert into the Movies/Editor album.
+    // The entry is created as IS_PENDING (invisible) while the bytes are
+    // copied, then published by clearing the flag — so the Gallery never
+    // shows a half-written video. Returns "Movies/Editor/<displayName>".
+    private fun saveToGalleryMediaStore(source: File, displayName: String): String {
+        // The new Gallery entry: name, type, album, still pending.
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Editor")
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        // Insert the entry; the resolver hands back its content URI.
+        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("The Gallery refused the new video entry")
+        try {
+            // Stream-copy the exported bytes into the Gallery entry.
+            val output = contentResolver.openOutputStream(uri)
+                ?: throw IllegalStateException("Could not open the Gallery entry for writing")
+            output.use { out ->
+                source.inputStream().use { input -> input.copyTo(out) }
+            }
+            // All bytes are in: publish the entry to the Gallery.
+            val publish = ContentValues().apply {
+                put(MediaStore.Video.Media.IS_PENDING, 0)
+            }
+            contentResolver.update(uri, publish, null, null)
+        } catch (e: Exception) {
+            // Never leave a broken pending entry behind in the Gallery.
+            contentResolver.delete(uri, null, null)
+            throw e
+        }
+        // The human location Dart shows/logs for the saved video.
+        return "Movies/Editor/$displayName"
+    }
+
+    // API 24-28 route: a plain file copy into the public Movies/Editor
+    // folder, then a media scan so the Gallery app sees it. Returns the
+    // public file's full path.
+    private fun saveToGalleryLegacy(source: File, displayName: String): String {
+        // The public Movies folder, with our own "Editor" album inside.
+        val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+        val albumDir = File(moviesDir, "Editor")
+        // Create the album folder on first use.
+        if (!albumDir.exists()) albumDir.mkdirs()
+        if (!albumDir.exists()) {
+            throw IllegalStateException("Could not create the folder: ${albumDir.absolutePath}")
+        }
+        // The destination file inside the album.
+        val target = File(albumDir, displayName)
+        // Stream-copy the exported bytes into the public folder.
+        target.outputStream().use { out ->
+            source.inputStream().use { input -> input.copyTo(out) }
+        }
+        // Tell the media scanner about the new file right away, so it
+        // appears in the Gallery without waiting for a rescan/reboot.
+        MediaScannerConnection.scanFile(
+            this,
+            arrayOf(target.absolutePath),
+            arrayOf("video/mp4"),
+            null
+        )
+        // The human location Dart shows/logs for the saved video.
+        return target.absolutePath
+    }
+
+    // Opens Android's share chooser for the exported video at [srcPath]
+    // (WhatsApp, Facebook, ... — wherever the user wants to send it).
+    //
+    // Other apps cannot read our private temp folder, so the file is
+    // first copied into the app cache and handed out as a content://
+    // URI through the same FileProvider the installer uses (cache-path
+    // is already in res/xml/file_paths.xml).
+    private fun shareVideo(srcPath: String?, result: MethodChannel.Result) {
+        try {
+            // Dart must hand over the exported file.
+            if (srcPath.isNullOrEmpty()) {
+                result.error("NO_PATH", "No video file path was given", null)
+                return
+            }
+            // The exported file must actually be there.
+            val source = File(srcPath)
+            if (!source.exists()) {
+                result.error("FILE_MISSING", "Video file not found: $srcPath", null)
+                return
+            }
+            // The shareable copy in the cache, clearly named as a share.
+            val shareFile = File(cacheDir, "share_${source.name}")
+            // Copy only when the source is not already that very file
+            // (copying a file onto itself would corrupt it).
+            if (shareFile.absolutePath != source.absolutePath) {
+                shareFile.outputStream().use { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                }
+            }
+            // A content:// URI other apps may read (with our grant).
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", shareFile)
+            // ACTION_SEND with the video attached IS the share sheet's
+            // data; the chooser lets the user pick the receiving app.
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "video/mp4"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            // Wrap in a chooser titled "Share video" and show it.
+            val chooser = Intent.createChooser(sendIntent, "Share video")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(chooser)
+            result.success(null)
+        } catch (e: Exception) {
+            // The real reason, never a generic message (rule 3).
+            result.error("SHARE_FAILED", e.message ?: e.toString(), null)
+        }
+    }
+}
