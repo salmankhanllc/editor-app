@@ -8,8 +8,15 @@
 //   4. Clip controls       — Split / Delete / Move / Trim for the
 //                            selected clip.
 //   5. Size + Quality      — output frame shape and 720p / 1080p.
-//   6. "Export Video"      — one big button; progress and the result
-//                            (or the REAL error) appear right under it.
+//   6. "Export Video"      — one big button; progress appears under
+//                            it, then the finished video is saved into
+//                            the phone's Gallery (Movies/Editor album)
+//                            and a big "Share video" button appears.
+//                            The raw internal file path is NEVER shown
+//                            (the v1.0.0 lesson: sal exported fine and
+//                            then could not find the video anywhere).
+//   7. "Updates" button    — opens the Updates screen, where new app
+//                            versions are checked for and installed.
 
 import 'dart:io';
 
@@ -24,6 +31,8 @@ import '../engine/media_probe.dart';
 import '../models/clip.dart';
 import '../models/project.dart';
 import '../state/editor_state.dart';
+import '../storage/media_saver.dart';
+import 'updates_screen.dart';
 
 // Formats a Duration for labels, e.g. 65.2 seconds -> "1:05.2".
 String formatDuration(Duration d) {
@@ -52,6 +61,10 @@ class _HomeScreenState extends State<HomeScreen> {
   final FfmpegRunner _runner = createDefaultRunner();
   final FfmpegCommandBuilder _builder = FfmpegCommandBuilder();
 
+  // Gallery saver / share bridge: after an export, this puts the video
+  // where the user can actually find it (the Gallery) and shares it.
+  final MediaSaver _mediaSaver = MediaSaver();
+
   // Preview player for the selected clip (null until a clip is selected).
   VideoPlayerController? _player;
   String? _playerClipId;
@@ -66,6 +79,11 @@ class _HomeScreenState extends State<HomeScreen> {
   double _exportProgress = 0;
   String _exportMessage = '';
   bool _exportFailed = false;
+
+  // Internal temp path of the last successful export — kept ONLY so
+  // the "Share video" button can hand the file to the share sheet.
+  // It is never displayed: users get plain words, not raw paths.
+  String? _lastExportPath;
 
   // Local trim slider positions (seconds). Sliders move these freely;
   // the state is only updated when the user lifts their finger
@@ -167,11 +185,15 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  // The "Export Video" flow: build the ffmpeg command, run it, and show
-  // the outcome — the saved path on success, the REAL ffmpeg error text
-  // on failure (LESSONS.md rule 3).
+  // The "Export Video" flow: build the ffmpeg command, run it, then —
+  // the step v1.0.0 was missing — save the finished video into the
+  // phone's Gallery so the user can actually find it. The result box
+  // speaks plain words only; a failure shows the REAL error text
+  // (LESSONS.md rule 3), never a raw internal path.
   Future<void> _export() async {
     final project = _state.project;
+    // The render target: a private temp file only the app can see.
+    // It is an intermediate — the Gallery copy is the real delivery.
     final outputPath = '${Directory.systemTemp.path}'
         '/editor_export_${DateTime.now().millisecondsSinceEpoch}.mp4';
 
@@ -180,6 +202,9 @@ class _HomeScreenState extends State<HomeScreen> {
       _exportProgress = 0;
       _exportMessage = '';
       _exportFailed = false;
+      // A new export replaces the old one — no stale Share button
+      // pointing at the previous video while this one renders.
+      _lastExportPath = null;
     });
 
     try {
@@ -193,13 +218,45 @@ class _HomeScreenState extends State<HomeScreen> {
         },
       );
       if (!mounted) return;
-      setState(() {
-        _exporting = false;
-        _exportFailed = !result.success;
-        _exportMessage = result.success
-            ? 'Saved: ${result.outputPath}'
-            : 'Export failed:\n${result.errorMessage}';
-      });
+      // The render itself failed: show ffmpeg's real error, and there
+      // is no video to save or share.
+      if (!result.success) {
+        setState(() {
+          _exporting = false;
+          _exportFailed = true;
+          _exportMessage = 'Export failed:\n${result.errorMessage}';
+        });
+        return;
+      }
+      // The video exists. Remember it for the Share button (the path
+      // itself stays invisible — see the field's comment).
+      _lastExportPath = result.outputPath;
+      // Deliver it to the Gallery under a friendly dated name.
+      try {
+        await _mediaSaver.saveToGallery(
+          result.outputPath,
+          exportDisplayName(DateTime.now()),
+        );
+        if (!mounted) return;
+        setState(() {
+          _exporting = false;
+          _exportFailed = false;
+          _exportMessage =
+              'Saved to your Gallery — look in the album Movies/Editor';
+        });
+      } catch (e) {
+        // The video WAS made but could not reach the Gallery: say so
+        // with the real reason, in red — and the Share button below
+        // still lets the user send the video out of the app.
+        if (!mounted) return;
+        setState(() {
+          _exporting = false;
+          _exportFailed = true;
+          _exportMessage =
+              'Your video was made, but it could not be saved to the '
+              'Gallery:\n$e';
+        });
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -207,6 +264,22 @@ class _HomeScreenState extends State<HomeScreen> {
         _exportFailed = true;
         _exportMessage = 'Export failed:\n$e';
       });
+    }
+  }
+
+  // The "Share video" flow: hand the last exported file to Android's
+  // share chooser (via MediaSaver). A failure is shown as a snackbar
+  // with the real reason — the export result box stays untouched.
+  Future<void> _shareLastExport() async {
+    final path = _lastExportPath;
+    if (path == null) return;
+    try {
+      await _mediaSaver.shareVideo(path);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not share the video: $e')),
+      );
     }
   }
 
@@ -297,6 +370,38 @@ class _HomeScreenState extends State<HomeScreen> {
               child: SelectableText(_exportMessage),
             ),
           ],
+          // After a successful export (whether the Gallery save worked
+          // or not — see _export), one more big action: send the video
+          // straight to WhatsApp/Facebook/etc. via the share sheet.
+          if (_lastExportPath != null && !_exporting) ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 56,
+              child: ElevatedButton.icon(
+                onPressed: _shareLastExport,
+                icon: const Icon(Icons.share, size: 28),
+                label: const Text('Share video',
+                    style: TextStyle(fontSize: 20)),
+              ),
+            ),
+          ],
+          const SizedBox(height: 24),
+          // Updates: one big clear button to the in-app update checker
+          // (new versions arrive through it — no hunting for files).
+          SizedBox(
+            height: 56,
+            child: OutlinedButton.icon(
+              onPressed: _exporting || _importing
+                  ? null
+                  : () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => const UpdatesScreen(),
+                        ),
+                      ),
+              icon: const Icon(Icons.system_update, size: 28),
+              label: const Text('Updates', style: TextStyle(fontSize: 20)),
+            ),
+          ),
         ],
       ),
     );
