@@ -36,11 +36,12 @@ jobs:
       - name: Get packages
         run: flutter pub get
 
-      # Restore the app's fixed signing key from the repo secrets, so
-      # every build is signed the same way and updates install cleanly
+      # Restore the app's fixed signing key: the encrypted keystore lives
+      # in the repo (android/app/editor-release.jks.enc); only the repo
+      # secret knows the password, so every build signs the same way
       - name: Restore signing key
         run: |
-          echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > android/app/editor-release.jks
+          openssl enc -d -aes-256-cbc -pbkdf2 -in android/app/editor-release.jks.enc -out android/app/editor-release.jks -pass pass:"${{ secrets.KEYSTORE_PASSWORD }}"
           printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=editor-release.jks\n' "${{ secrets.KEYSTORE_PASSWORD }}" "${{ secrets.KEY_PASSWORD }}" "${{ secrets.KEY_ALIAS }}" > android/key.properties
 
       # Build the release APK, signed with the restored key
