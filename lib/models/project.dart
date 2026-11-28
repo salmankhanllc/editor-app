@@ -1,11 +1,17 @@
 // project.dart — the model for a whole editing project.
 //
 // A project is an ordered list of clips plus the canvas (output frame)
-// settings. The project itself does not know how to edit — EditorState
-// performs operations and produces new Project values, which is what makes
+// settings, the project-wide colour look, the transition applied at
+// every join, the one text title, and the background-music choices.
+// The project itself does not know how to edit — EditorState performs
+// operations and produces new Project values, which is what makes
 // undo simple (keep the old Project, restore it on undo).
 
+import 'audio_settings.dart';
 import 'clip.dart';
+import 'title_settings.dart';
+import 'transition.dart';
+import 'video_filter.dart';
 
 // The shape of the exported video frame.
 enum CanvasPreset {
@@ -29,10 +35,32 @@ class Project {
   // Chosen output resolution.
   final ExportQuality quality;
 
+  // The colour look applied to EVERY clip in the export (preset grade
+  // plus brightness/contrast/saturation adjustments). Project-wide, the
+  // way a CapCut filter covers the whole video.
+  final FilterSettings filter;
+
+  // The transition applied at EVERY join between clips in the export
+  // (none = plain hard cuts, exactly as before transitions existed).
+  final TransitionKind transition;
+
+  // The one text title drawn over the exported video (empty text =
+  // no title at all).
+  final TitleSettings title;
+
+  // The background music of the export: the chosen file, its volume,
+  // and whether the clips' own sound is muted under it. No file =
+  // the clips' sound alone, exactly as before music existed.
+  final AudioSettings audio;
+
   const Project({
     required this.clips,
     this.canvas = CanvasPreset.portrait916,
     this.quality = ExportQuality.p1080,
+    this.filter = const FilterSettings(),
+    this.transition = TransitionKind.none,
+    this.title = const TitleSettings(),
+    this.audio = const AudioSettings(),
   });
 
   // The project the app starts with: no clips yet.
@@ -80,16 +108,85 @@ class Project {
     }
   }
 
+  // This project as a plain JSON map for the project auto-save:
+  // every clip and every project-wide setting, enums by name.
+  Map<String, dynamic> toJson() {
+    return {
+      'canvas': canvas.name,
+      'quality': quality.name,
+      'filter': filter.toJson(),
+      'transition': transition.name,
+      'title': title.toJson(),
+      'audio': audio.toJson(),
+      'clips': [for (final clip in clips) clip.toJson()],
+    };
+  }
+
+  // Rebuilds a project from its toJson map. Throws on any missing
+  // or wrongly-typed field (the project store catches that and
+  // treats the save as unreadable); unknown enum names fall back
+  // to the constructor's defaults, the same damaged-value habit as
+  // the defaults store.
+  factory Project.fromJson(Map<String, dynamic> json) {
+    // Matches one choice by its enum name, keeping [fallback] when
+    // the saved name matches nothing.
+    T pick<T extends Enum>(List<T> values, Object? name, T fallback) {
+      for (final value in values) {
+        if (value.name == name) return value;
+      }
+      return fallback;
+    }
+
+    return Project(
+      clips: [
+        for (final raw in json['clips'] as List<dynamic>)
+          Clip.fromJson((raw as Map).cast<String, dynamic>()),
+      ],
+      canvas: pick(
+        CanvasPreset.values,
+        json['canvas'],
+        CanvasPreset.portrait916,
+      ),
+      quality: pick(
+        ExportQuality.values,
+        json['quality'],
+        ExportQuality.p1080,
+      ),
+      filter: FilterSettings.fromJson(
+        (json['filter'] as Map).cast<String, dynamic>(),
+      ),
+      transition: pick(
+        TransitionKind.values,
+        json['transition'],
+        TransitionKind.none,
+      ),
+      title: TitleSettings.fromJson(
+        (json['title'] as Map).cast<String, dynamic>(),
+      ),
+      audio: AudioSettings.fromJson(
+        (json['audio'] as Map).cast<String, dynamic>(),
+      ),
+    );
+  }
+
   // Returns a copy of this project with the given fields changed.
   Project copyWith({
     List<Clip>? clips,
     CanvasPreset? canvas,
     ExportQuality? quality,
+    FilterSettings? filter,
+    TransitionKind? transition,
+    TitleSettings? title,
+    AudioSettings? audio,
   }) {
     return Project(
       clips: clips ?? this.clips,
       canvas: canvas ?? this.canvas,
       quality: quality ?? this.quality,
+      filter: filter ?? this.filter,
+      transition: transition ?? this.transition,
+      title: title ?? this.title,
+      audio: audio ?? this.audio,
     );
   }
 }
