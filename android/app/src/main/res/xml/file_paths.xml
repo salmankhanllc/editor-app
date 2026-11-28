@@ -2,12 +2,17 @@
 <!-- file_paths.xml — which of the app's own folders the FileProvider
      (declared in AndroidManifest.xml) may share URIs for.
 
-     The Updates feature saves the downloaded APK into the app cache
-     folder (Dart's Directory.systemTemp), so cache-path is the one that
-     matters; files-path is included so an update file stored in the
-     app's documents/files area would work too. Nothing outside the
-     app's own folders is ever shared. -->
+     The Updates feature saves the downloaded APK into the app's REAL
+     cache folder (Context.getCacheDir, asked over the editor/installer
+     channel) — NOT Dart's Directory.systemTemp, which is the app's
+     code_cache on Android and is deliberately not listed here: a file
+     outside these roots makes the FileProvider refuse the install
+     (that was the v2.0.0 in-app update failure, fixed in v2.0.1).
+     files-path and external-cache-path are included so files in the
+     app's other own folders can be shared the same way. Nothing
+     outside the app's own folders is ever shared. -->
 <paths>
     <cache-path name="cache" path="." />
     <files-path name="files" path="." />
+    <external-cache-path name="external_cache" path="." />
 </paths>
