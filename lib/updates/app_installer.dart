@@ -67,7 +67,7 @@ class AppInstaller {
           return const InstallResult(
             InstallOutcome.needsPermission,
             'Allow installs from this app, then come back and tap '
-            'Update again.',
+            '"Update now" again.',
           );
         default:
           // An answer we do not recognise is still reported honestly.
