@@ -85,10 +85,31 @@ class UpdateService {
     }
   }
 
-  // Downloads the APK at [apkUrl] into the app's cache/temp directory as
-  // editor-update.apk, reporting progress through [onProgress] as
-  // (bytes received, total bytes) — total is -1 when the server does not
-  // announce a size. Returns the saved file.
+  // Resolves the directory the downloaded APK must be saved into.
+  //
+  // The installer hands the file to Android through a FileProvider, and
+  // the provider only covers the app's REAL cache directory — so the
+  // download goes there, asked from the Android side over the installer
+  // channel (AppInstaller.cacheDirPath). Dart's Directory.systemTemp is
+  // the app's code_cache on Android, which the FileProvider does NOT
+  // cover: saving there made every in-app update fail at the install
+  // step with "Failed to find configured root that contains
+  // .../code_cache/editor-update.apk" (the v2.0.1 fix).
+  //
+  // Only when the platform cannot answer the channel call (e.g. a
+  // non-Android platform) does this fall back to Directory.systemTemp.
+  Future<Directory> _updateDownloadDir() async {
+    final cachePath = await installer.cacheDirPath();
+    if (cachePath != null && cachePath.isNotEmpty) {
+      return Directory(cachePath);
+    }
+    return Directory.systemTemp;
+  }
+
+  // Downloads the APK at [apkUrl] into the app's cache directory (see
+  // _updateDownloadDir) as editor-update.apk, reporting progress through
+  // [onProgress] as (bytes received, total bytes) — total is -1 when the
+  // server does not announce a size. Returns the saved file.
   //
   // A fresh download always replaces the previous one, so a re-tap after
   // a failed attempt never installs a half-finished file.
@@ -96,7 +117,8 @@ class UpdateService {
     String apkUrl, {
     required void Function(int received, int total) onProgress,
   }) async {
-    final target = File('${Directory.systemTemp.path}/$_updateFileName');
+    final downloadDir = await _updateDownloadDir();
+    final target = File('${downloadDir.path}/$_updateFileName');
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15);
     try {
