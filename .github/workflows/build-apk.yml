@@ -1,0 +1,53 @@
+# Editor app - cloud APK build.
+# GitHub's own machines run this, so the APK can be built even where a
+# local Gradle build is not possible. Runs on demand and on every push.
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      # Get the project code
+      - uses: actions/checkout@v4
+
+      # Java 17, needed by the Android build
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # The exact Flutter version this project was built and tested with
+      - name: Set up Flutter 3.50.1
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+
+      # Fetch the project packages
+      - name: Get packages
+        run: flutter pub get
+
+      # Build the release APK (template signs it with the debug key,
+      # which is fine for installing and testing on a phone)
+      - name: Build release APK
+        run: flutter build apk --release
+
+      # Keep the APK as a downloadable build artifact
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Editor-v1.0.0-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+      # Also attach the APK to a v1.0.0 release so it has a direct link
+      - name: Attach APK to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: Editor v1.0.0
+          files: build/app/outputs/flutter-apk/app-release.apk
