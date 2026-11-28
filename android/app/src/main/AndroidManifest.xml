@@ -1,4 +1,18 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Internet: the Updates feature fetches its manifest and downloads
+         the new APK (lib/updates/). Without this, release builds have no
+         network access at all. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Allows the app to ask Android to install a downloaded update APK
+         (the user still confirms on Android's own installer screen, and
+         on Android 8+ must first allow installs from this app). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <!-- Lets the app copy an exported video into the public Movies
+         folder on Android 9 (API 28) and older — the pre-MediaStore
+         route of "editor/media" (MainActivity.kt). Newer Android saves
+         through the Gallery (MediaStore) and needs no permission, so
+         this one is capped at API 28. -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
     <application
         android:label="editor"
         android:name="${applicationName}"
@@ -30,6 +44,20 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- FileProvider: hands the downloaded update APK (in the app's
+             cache/files folders — see res/xml/file_paths.xml) to the
+             system installer as a readable content:// URI. The
+             authority must stay "${applicationId}.fileprovider": the
+             Kotlin side builds it from the package name. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and
