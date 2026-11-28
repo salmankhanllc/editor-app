@@ -1,0 +1,6 @@
+{
+  "version": "1.1.0",
+  "build": 2,
+  "notes": "New in this version: exported videos now save straight to your Gallery (Movies/Editor) with a Share button, plus an Updates button inside the app - future versions will arrive right here.",
+  "apkUrl": "https://github.com/salmankhanllc/editor-app/releases/download/v1.1.0/app-release.apk"
+}
