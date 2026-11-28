@@ -1,5 +1,6 @@
 // editor_state.dart — holds the project being edited and performs every
-// editing operation (add, trim, split, delete, reorder, undo).
+// editing operation (add, trim, split, delete, reorder, speed, filter,
+// transition, title, background music, undo).
 //
 // Design notes for whoever maintains this next:
 //   * The UI never edits the Project directly. It calls these methods,
@@ -13,10 +14,57 @@ import 'package:flutter/foundation.dart';
 
 import '../models/clip.dart';
 import '../models/project.dart';
+import '../models/title_settings.dart';
+import '../models/transition.dart';
+import '../models/video_filter.dart';
 
 class EditorState extends ChangeNotifier {
+  // Creates the state with an empty project. The project's starting
+  // size/quality are the given choices: the app passes the user's
+  // saved defaults at start-up (see settings/editor_defaults.dart),
+  // and the parameter defaults are the Project constructor's own —
+  // so a bare EditorState() behaves exactly as it always has. The
+  // starting project is NOT an undo step: there is nothing before it.
+  //
+  // When [initialProject] is given (the auto-save resume at start-up
+  // — see storage/project_store.dart) the state starts from THAT
+  // project instead, and the size/quality parameters do not apply:
+  // a saved project wins over the defaults. [onProjectChanged] is
+  // the auto-save hook: it is called with the new project after
+  // every committed edit and every undo.
+  EditorState({
+    CanvasPreset initialCanvas = CanvasPreset.portrait916,
+    ExportQuality initialQuality = ExportQuality.p1080,
+    Project? initialProject,
+    this.onProjectChanged,
+  }) : _project = initialProject ??
+            Project(
+              clips: const [],
+              canvas: initialCanvas,
+              quality: initialQuality,
+            ) {
+    // A resumed project already carries clip ids (clip-1, clip-2,
+    // ...). Continue numbering past the highest one, so a clip
+    // added after the resume can never reuse an id that is still
+    // on the timeline (ids must stay unique for selection/undo).
+    for (final clip in _project.clips) {
+      // The numeric tail of a generated id, when it has one.
+      final match = RegExp(r'^clip-(\d+)$').firstMatch(clip.id);
+      if (match != null) {
+        // The id number this clip already used.
+        final used = int.parse(match.group(1)!);
+        if (used >= _nextId) _nextId = used + 1;
+      }
+    }
+  }
+
+  // The auto-save hook, wired by the app at start-up (null in tests
+  // and anywhere else that does not persist): called with the new
+  // project after every committed edit and every undo.
+  void Function(Project project)? onProjectChanged;
+
   // The project as it looks right now.
-  Project _project = Project.empty();
+  Project _project;
 
   // Id of the clip the user has tapped on the timeline (null = none).
   String? _selectedClipId;
@@ -50,6 +98,15 @@ class EditorState extends ChangeNotifier {
     }
     _project = next;
     notifyListeners();
+    // The auto-save hears about every committed edit.
+    _notifyProjectChanged();
+  }
+
+  // Hands the current project to the auto-save hook, when one is
+  // wired. Called by the two paths that replace the project: a
+  // committed edit (_commit) and an undo.
+  void _notifyProjectChanged() {
+    onProjectChanged?.call(_project);
   }
 
   // Selects a clip (timeline tap). Selection is not an undoable edit, so
@@ -126,9 +183,11 @@ class EditorState extends ChangeNotifier {
     _commit(_project.copyWith(clips: clips));
   }
 
-  // Splits one clip into two at [atOffset] measured from the start of the
-  // clip's USED part (not the source). The second half gets a fresh id.
-  // Does nothing when the offset is not strictly inside the used part.
+  // Splits one clip into two at [atOffset] measured from the start of
+  // the clip's USED part in EXPORT time (the timeline's time: at 2x
+  // speed, 2 seconds along the used part is 4 seconds into the source
+  // window). Both halves keep the clip's speed. Does nothing when the
+  // offset is not strictly inside the used part.
   void splitClip(String clipId, Duration atOffset) {
     final index = _project.clips.indexWhere((c) => c.id == clipId);
     if (index < 0) return;
@@ -136,7 +195,14 @@ class EditorState extends ChangeNotifier {
     if (atOffset <= Duration.zero || atOffset >= clip.effectiveDuration) {
       return;
     }
-    final cutPoint = clip.trimStart + atOffset;
+    // Convert the export-time offset into source time: the cut lands
+    // atOffset × speed inside the trim window.
+    final sourceOffset = Duration(
+      microseconds: (atOffset.inMicroseconds * clip.speed).round(),
+    );
+    final cutPoint = clip.trimStart + sourceOffset;
+    // Rounding at the extremes must never produce an empty half.
+    if (cutPoint <= clip.trimStart || cutPoint >= clip.trimEnd) return;
     final first = clip.copyWith(trimEnd: cutPoint);
     final second = clip.copyWith(
       id: 'clip-${_nextId++}',
@@ -183,6 +249,131 @@ class EditorState extends ChangeNotifier {
     _commit(_project.copyWith(quality: quality));
   }
 
+  // Changes the playback speed of one clip. Only the speeds the Speed
+  // tool offers are accepted (Clip.allowedSpeeds); anything else is
+  // ignored, so a clip's speed is always one the export engine and the
+  // UI both understand. The clip's used duration follows automatically
+  // — it is derived from the speed in Clip.effectiveDuration.
+  void setSpeed(String clipId, double speed) {
+    if (!Clip.allowedSpeeds.contains(speed)) return;
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return;
+    final clips = [..._project.clips];
+    clips[index] = clips[index].copyWith(speed: speed);
+    _commit(_project.copyWith(clips: clips));
+  }
+
+  // Chooses the project's filter preset (None / Bright Clean / Vivid /
+  // ...). The slider adjustments are left exactly as they are.
+  void setFilterPreset(VideoFilterPreset preset) {
+    _commit(
+      _project.copyWith(filter: _project.filter.copyWith(preset: preset)),
+    );
+  }
+
+  // Moves the filter adjustment sliders. Any value given is clamped to
+  // its slider range (FilterSettings holds the ranges), so the stored
+  // look is always one the UI can show and ffmpeg can apply. Sliders
+  // not mentioned keep their current values.
+  void setFilterAdjustments({
+    double? brightness,
+    double? contrast,
+    double? saturation,
+  }) {
+    _commit(
+      _project.copyWith(
+        filter: _project.filter.copyWith(
+          brightness: brightness?.clamp(
+            FilterSettings.brightnessMin,
+            FilterSettings.brightnessMax,
+          ).toDouble(),
+          contrast: contrast?.clamp(
+            FilterSettings.contrastMin,
+            FilterSettings.contrastMax,
+          ).toDouble(),
+          saturation: saturation?.clamp(
+            FilterSettings.saturationMin,
+            FilterSettings.saturationMax,
+          ).toDouble(),
+        ),
+      ),
+    );
+  }
+
+  // Puts the three adjustment sliders back to neutral (brightness 0,
+  // contrast 1, saturation 1). The chosen preset stays — Reset is about
+  // the hand adjustments, not the one-tap grade.
+  void resetFilterAdjustments() {
+    _commit(
+      _project.copyWith(
+        filter: _project.filter.copyWith(
+          brightness: 0,
+          contrast: 1,
+          saturation: 1,
+        ),
+      ),
+    );
+  }
+
+  // Chooses the transition applied at every join between clips
+  // (any of the TransitionKind choices). One project-wide choice,
+  // stored on the project like the filter look, so it undoes the
+  // same way.
+  void setTransition(TransitionKind kind) {
+    _commit(_project.copyWith(transition: kind));
+  }
+
+  // Replaces the project's text title (words + position + size +
+  // colour + timing) with the given settings. The Text panel builds
+  // the new value from the current one with copyWith, so each control
+  // in the panel changes exactly its own field.
+  void setTitle(TitleSettings title) {
+    _commit(_project.copyWith(title: title));
+  }
+
+  // Chooses the project's background music file. [name] is the
+  // display name the Audio panel shows (usually the file's name).
+  // The volume and the mute choice are left exactly as they are.
+  void setMusic(String path, String name) {
+    _commit(
+      _project.copyWith(
+        audio: _project.audio.copyWith(musicPath: path, musicName: name),
+      ),
+    );
+  }
+
+  // Removes the background music. The volume and mute choices stay —
+  // they are the user's levels, and the mute alone still silences the
+  // export (the Audio panel explains that case in plain words).
+  void clearMusic() {
+    _commit(
+      _project.copyWith(audio: _project.audio.copyWith(clearMusic: true)),
+    );
+  }
+
+  // Sets how loud the background music plays. The value is clamped
+  // to 0.0–1.0, so the stored level is always one the slider can show
+  // and the export engine can apply.
+  void setMusicVolume(double volume) {
+    _commit(
+      _project.copyWith(
+        audio: _project.audio
+            .copyWith(musicVolume: volume.clamp(0.0, 1.0).toDouble()),
+      ),
+    );
+  }
+
+  // Mutes or unmutes the clips' own sound in the export. Muting with
+  // music leaves music-only sound; muting without music leaves a
+  // silent (but present) audio track.
+  void setOriginalMuted(bool muted) {
+    _commit(
+      _project.copyWith(
+        audio: _project.audio.copyWith(originalMuted: muted),
+      ),
+    );
+  }
+
   // Restores the project from before the last edit. Selection follows the
   // restored project when the selected clip no longer exists.
   void undo() {
@@ -194,5 +385,8 @@ class EditorState extends ChangeNotifier {
           _project.clips.isEmpty ? null : _project.clips.last.id;
     }
     notifyListeners();
+    // An undo is a project change too: the auto-save must store the
+    // restored project, not the one that was undone.
+    _notifyProjectChanged();
   }
 }
