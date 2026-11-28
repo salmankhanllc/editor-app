@@ -2,12 +2,17 @@
 //
 // A clip is a trimmed window into a source video file: the file itself is
 // never changed, we only remember which part of it (trimStart..trimEnd)
-// belongs in the final video. All editing operations (trim, split, delete)
-// just create new Clip values — clips are immutable so the undo history in
-// EditorState can safely keep old copies.
+// belongs in the final video, and at what speed it plays. All editing
+// operations (trim, split, delete, speed) just create new Clip values —
+// clips are immutable so the undo history in EditorState can safely keep
+// old copies.
 
 // One trimmed piece of a source video.
 class Clip {
+  // The speeds the Speed tool offers, slowest to fastest. 1.0 is normal
+  // speed. All four sit inside ffmpeg atempo's 0.5–2.0 range, so the
+  // export needs exactly one atempo for any of them.
+  static const List<double> allowedSpeeds = [0.5, 1.0, 1.5, 2.0];
   // Unique id so the UI and the state can find this clip even after
   // reordering. Given by the caller (EditorState generates it).
   final String id;
@@ -37,6 +42,12 @@ class Clip {
   // joined with one simple concat.
   final bool hasAudio;
 
+  // Playback speed of the used part (1.0 = normal). At 2.0 the clip
+  // takes half the time in the export; at 0.5 it takes twice as long.
+  // Only values from [allowedSpeeds] are ever stored (EditorState
+  // enforces that).
+  final double speed;
+
   const Clip({
     required this.id,
     required this.sourcePath,
@@ -47,17 +58,70 @@ class Clip {
     this.sourceWidth = 0,
     this.sourceHeight = 0,
     this.hasAudio = true,
+    this.speed = 1.0,
   });
 
-  // The length of the part that will actually appear in the export.
-  Duration get effectiveDuration => trimEnd - trimStart;
+  // The length of the used window measured in SOURCE time: how much of
+  // the file the export reads, before speed is applied. The command
+  // builder windows its inputs with this.
+  Duration get trimLength => trimEnd - trimStart;
+
+  // The length this clip takes in the EXPORTED video — the one used
+  // duration every screen and total must agree on (timeline card,
+  // project total, preview). It is the trim length divided by the
+  // speed: 2x halves it, 0.5x doubles it. The maths lives HERE, in this
+  // one getter, so no caller ever divides by the speed itself.
+  Duration get effectiveDuration =>
+      Duration(microseconds: (trimLength.inMicroseconds / speed).round());
+
+  // This clip as a plain JSON map — every stored field, durations as
+  // whole microseconds (exact, no float dust). The project auto-save
+  // (storage/project_store.dart) writes these maps to the phone so an
+  // interrupted session resumes where it left off.
+  Map<String, dynamic> toJson() {
+    return {
+      'id': id,
+      'sourcePath': sourcePath,
+      'fileName': fileName,
+      'sourceDurationUs': sourceDuration.inMicroseconds,
+      'trimStartUs': trimStart.inMicroseconds,
+      'trimEndUs': trimEnd.inMicroseconds,
+      'sourceWidth': sourceWidth,
+      'sourceHeight': sourceHeight,
+      'hasAudio': hasAudio,
+      'speed': speed,
+    };
+  }
+
+  // Rebuilds a clip from its toJson map. Throws when a field is
+  // missing or of the wrong type — the project store catches that
+  // and treats the whole saved project as unreadable rather than
+  // resuming from half a clip.
+  factory Clip.fromJson(Map<String, dynamic> json) {
+    return Clip(
+      id: json['id'] as String,
+      sourcePath: json['sourcePath'] as String,
+      fileName: json['fileName'] as String,
+      sourceDuration:
+          Duration(microseconds: (json['sourceDurationUs'] as num).toInt()),
+      trimStart:
+          Duration(microseconds: (json['trimStartUs'] as num).toInt()),
+      trimEnd: Duration(microseconds: (json['trimEndUs'] as num).toInt()),
+      sourceWidth: (json['sourceWidth'] as num).toInt(),
+      sourceHeight: (json['sourceHeight'] as num).toInt(),
+      hasAudio: json['hasAudio'] as bool,
+      speed: (json['speed'] as num).toDouble(),
+    );
+  }
 
   // Returns a copy of this clip with the given fields changed. Used by
-  // trim and split so the original clip object is never mutated.
+  // trim, split and the speed tool so the original clip object is never
+  // mutated.
   Clip copyWith({
     String? id,
     Duration? trimStart,
     Duration? trimEnd,
+    double? speed,
   }) {
     return Clip(
       id: id ?? this.id,
@@ -69,6 +133,7 @@ class Clip {
       sourceWidth: sourceWidth,
       sourceHeight: sourceHeight,
       hasAudio: hasAudio,
+      speed: speed ?? this.speed,
     );
   }
 }
