@@ -88,6 +88,27 @@ class AppInstaller {
     }
   }
 
+  // The app's real cache directory on Android (Context.getCacheDir()).
+  //
+  // This is the folder <cache-path> in res/xml/file_paths.xml covers,
+  // so a file saved here can be handed to the system installer through
+  // the FileProvider. Dart's Directory.systemTemp is NOT this folder on
+  // Android (it is the app's code_cache, which the FileProvider does
+  // not cover — the v2.0.0 in-app update failed exactly there), so the
+  // update download must ask for this path instead.
+  //
+  // Returns null when the platform cannot answer (non-Android, channel
+  // error) — the caller then falls back to Directory.systemTemp.
+  Future<String?> cacheDirPath() async {
+    try {
+      return await _channel.invokeMethod<String>('cacheDirPath');
+    } catch (_) {
+      // No answer is not fatal: the download can still try the
+      // platform temp directory as a fallback.
+      return null;
+    }
+  }
+
   // True when Android currently allows this app to install APKs.
   // (Before Android 8 there is no such per-app permission — always true.)
   Future<bool> canInstall() async {
