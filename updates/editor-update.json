@@ -1,6 +1,1 @@
-{
-  "version": "1.1.0",
-  "build": 2,
-  "notes": "New in this version: exported videos now save straight to your Gallery (Movies/Editor) with a Share button, plus an Updates button inside the app - future versions will arrive right here.",
-  "apkUrl": "https://github.com/salmankhanllc/editor-app/releases/download/v1.1.0/app-release.apk"
-}
+{"apkUrl":"https://github.com/salmankhanllc/editor-app/releases/download/v2.0.0/app-release.apk","build":3,"notes":"The big one: a brand-new editor screen in CapCut style - preview on top, every tool in one line below, no scrolling up and down. A Filters library with 12 ready looks plus brightness, contrast and colour sliders. Clip Speed control. 10 Transitions. Text titles with colours, sizes and styles. Background Music with its own volume control. Settings with Sign up / Sign in. And your project now saves itself - close the app and your work is still there when you come back.","version":"2.0.0"}
