@@ -30,11 +30,21 @@ class AudioSettings {
   // music is chosen either.
   final bool originalMuted;
 
+  // True when the music fades in over its first second instead of
+  // starting at full volume. Only meaningful with a music file.
+  final bool musicFadeIn;
+
+  // True when the music fades out over its last second instead of
+  // stopping abruptly. Only meaningful with a music file.
+  final bool musicFadeOut;
+
   const AudioSettings({
     this.musicPath,
     this.musicName = '',
     this.musicVolume = 0.5,
     this.originalMuted = false,
+    this.musicFadeIn = false,
+    this.musicFadeOut = false,
   });
 
   // True when a music file is chosen.
@@ -49,31 +59,38 @@ class AudioSettings {
       'musicName': musicName,
       'musicVolume': musicVolume,
       'originalMuted': originalMuted,
+      'musicFadeIn': musicFadeIn,
+      'musicFadeOut': musicFadeOut,
     };
   }
 
   // Rebuilds a setup from its toJson map. Throws on a missing or
   // wrongly-typed field (the project store treats that as an
-  // unreadable save).
+  // unreadable save). The two fade keys are read leniently (absent
+  // = no fade): saves written before fades existed must still load.
   factory AudioSettings.fromJson(Map<String, dynamic> json) {
     return AudioSettings(
       musicPath: json['musicPath'] as String?,
       musicName: json['musicName'] as String,
       musicVolume: (json['musicVolume'] as num).toDouble(),
       originalMuted: json['originalMuted'] as bool,
+      musicFadeIn: json['musicFadeIn'] as bool? ?? false,
+      musicFadeOut: json['musicFadeOut'] as bool? ?? false,
     );
   }
 
   // Returns a copy with the given fields changed. [clearMusic] is the
   // one way to REMOVE the music: a plain copyWith cannot express
   // "set musicPath back to null", so clearing is an explicit flag
-  // that also empties the display name. Volume and mute survive a
-  // clear — they are the user's levels, not the file's.
+  // that also empties the display name. Volume, mute and the fades
+  // survive a clear — they are the user's levels, not the file's.
   AudioSettings copyWith({
     String? musicPath,
     String? musicName,
     double? musicVolume,
     bool? originalMuted,
+    bool? musicFadeIn,
+    bool? musicFadeOut,
     bool clearMusic = false,
   }) {
     return AudioSettings(
@@ -81,6 +98,8 @@ class AudioSettings {
       musicName: clearMusic ? '' : (musicName ?? this.musicName),
       musicVolume: musicVolume ?? this.musicVolume,
       originalMuted: originalMuted ?? this.originalMuted,
+      musicFadeIn: musicFadeIn ?? this.musicFadeIn,
+      musicFadeOut: musicFadeOut ?? this.musicFadeOut,
     );
   }
 }
