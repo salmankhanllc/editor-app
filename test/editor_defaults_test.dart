@@ -42,6 +42,38 @@ void main() {
     expect(loaded.quality, ExportQuality.p1080);
   });
 
+  test(
+      'auto-save and accent choices round-trip; defaults are on '
+      'and green', () async {
+    // Nothing saved: the auto-save is ON and the accent is the
+    // app's original green.
+    final fresh = await DefaultsStore(kv).load();
+    expect(fresh.autoSave, isTrue);
+    expect(fresh.accentArgb, EditorDefaults.defaultAccentArgb);
+
+    // Save a set with both flipped, through one store instance.
+    await DefaultsStore(kv).save(const EditorDefaults(
+      canvas: CanvasPreset.portrait916,
+      quality: ExportQuality.p1080,
+      autoSave: false,
+      accentArgb: 0xFF64B5F6,
+    ));
+
+    // A fresh store over the same storage reads them back exactly,
+    // and the canvas/quality in the same save are untouched.
+    final loaded = await DefaultsStore(kv).load();
+    expect(loaded.autoSave, isFalse);
+    expect(loaded.accentArgb, 0xFF64B5F6);
+    expect(loaded.canvas, CanvasPreset.portrait916);
+    expect(loaded.quality, ExportQuality.p1080);
+
+    // copyWith changes one choice and provably keeps the others.
+    final flipped = loaded.copyWith(autoSave: true);
+    expect(flipped.autoSave, isTrue);
+    expect(flipped.accentArgb, 0xFF64B5F6);
+    expect(flipped.canvas, CanvasPreset.portrait916);
+  });
+
   test('a damaged stored value falls back for that choice alone',
       () async {
     // Storage holding a name no enum value has (e.g. written by a
