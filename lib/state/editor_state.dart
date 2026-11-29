@@ -1,6 +1,6 @@
 // editor_state.dart — holds the project being edited and performs every
 // editing operation (add, trim, split, delete, reorder, speed, filter,
-// transition, title, background music, undo).
+// effects, transition, title, sticker, background music, undo).
 //
 // Design notes for whoever maintains this next:
 //   * The UI never edits the Project directly. It calls these methods,
@@ -13,7 +13,9 @@
 import 'package:flutter/foundation.dart';
 
 import '../models/clip.dart';
+import '../models/clip_effect.dart';
 import '../models/project.dart';
+import '../models/sticker_settings.dart';
 import '../models/title_settings.dart';
 import '../models/transition.dart';
 import '../models/video_filter.dart';
@@ -74,6 +76,12 @@ class EditorState extends ChangeNotifier {
   final List<Project> _history = [];
   static const int _historyCap = 50;
 
+  // Redo stack: projects that were undone, most recently undone
+  // last. Undo pushes onto it, Redo pops from it, and any fresh
+  // edit clears it — a new change forks the timeline, so the old
+  // "future" no longer exists (the habit every editor follows).
+  final List<Project> _redoStack = [];
+
   // Counter for generating unique clip ids.
   var _nextId = 1;
 
@@ -89,6 +97,7 @@ class EditorState extends ChangeNotifier {
   }
 
   bool get canUndo => _history.isNotEmpty;
+  bool get canRedo => _redoStack.isNotEmpty;
 
   // Saves the current project for Undo, then replaces it.
   void _commit(Project next) {
@@ -96,10 +105,24 @@ class EditorState extends ChangeNotifier {
     if (_history.length > _historyCap) {
       _history.removeAt(0);
     }
+    // A fresh edit forks the timeline: whatever was undone can no
+    // longer be redone into existence.
+    _redoStack.clear();
     _project = next;
     notifyListeners();
     // The auto-save hears about every committed edit.
     _notifyProjectChanged();
+  }
+
+  // Keeps the selection valid after the project is swapped by an
+  // undo or a redo: when the selected clip no longer exists, the
+  // selection falls to the last clip (or to none).
+  void _fixSelectionAfterSwap() {
+    if (_selectedClipId != null &&
+        !_project.clips.any((c) => c.id == _selectedClipId)) {
+      _selectedClipId =
+          _project.clips.isEmpty ? null : _project.clips.last.id;
+    }
   }
 
   // Hands the current project to the auto-save hook, when one is
@@ -271,6 +294,33 @@ class EditorState extends ChangeNotifier {
     );
   }
 
+  // Clears the filter grade entirely — the Filters panel's "None"
+  // tile: the preset goes back to none AND the intensity back to
+  // full, in ONE undo step (the two are one gesture to the user).
+  // The hand adjustments stay — they are separate controls with
+  // their own Reset.
+  void clearFilterPreset() {
+    _commit(
+      _project.copyWith(
+        filter: _project.filter
+            .copyWith(preset: VideoFilterPreset.none, intensity: 1),
+      ),
+    );
+  }
+
+  // Sets how strongly the chosen preset is applied (0.0–1.0; the
+  // panel shows it as a percentage). The value is clamped to that
+  // range, so the stored strength is always one the slider can
+  // show and the export's blend can apply.
+  void setFilterIntensity(double intensity) {
+    _commit(
+      _project.copyWith(
+        filter: _project.filter
+            .copyWith(intensity: intensity.clamp(0.0, 1.0).toDouble()),
+      ),
+    );
+  }
+
   // Moves the filter adjustment sliders. Any value given is clamped to
   // its slider range (FilterSettings holds the ranges), so the stored
   // look is always one the UI can show and ffmpeg can apply. Sliders
@@ -279,6 +329,8 @@ class EditorState extends ChangeNotifier {
     double? brightness,
     double? contrast,
     double? saturation,
+    double? sharpen,
+    double? warmth,
   }) {
     _commit(
       _project.copyWith(
@@ -295,14 +347,23 @@ class EditorState extends ChangeNotifier {
             FilterSettings.saturationMin,
             FilterSettings.saturationMax,
           ).toDouble(),
+          sharpen: sharpen?.clamp(
+            FilterSettings.sharpenMin,
+            FilterSettings.sharpenMax,
+          ).toDouble(),
+          warmth: warmth?.clamp(
+            FilterSettings.warmthMin,
+            FilterSettings.warmthMax,
+          ).toDouble(),
         ),
       ),
     );
   }
 
-  // Puts the three adjustment sliders back to neutral (brightness 0,
-  // contrast 1, saturation 1). The chosen preset stays — Reset is about
-  // the hand adjustments, not the one-tap grade.
+  // Puts the five adjustment sliders back to neutral (brightness 0,
+  // contrast 1, saturation 1, sharpen 0, warmth 0). The chosen preset
+  // and its intensity stay — Reset is about the hand adjustments,
+  // not the one-tap grade.
   void resetFilterAdjustments() {
     _commit(
       _project.copyWith(
@@ -310,9 +371,21 @@ class EditorState extends ChangeNotifier {
           brightness: 0,
           contrast: 1,
           saturation: 1,
+          sharpen: 0,
+          warmth: 0,
         ),
       ),
     );
+  }
+
+  // Sets the visual effect of one clip (the Effects tool). Per-clip,
+  // like the speed: the rest of the timeline keeps its own effects.
+  void setEffect(String clipId, ClipEffect effect) {
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return;
+    final clips = [..._project.clips];
+    clips[index] = clips[index].copyWith(effect: effect);
+    _commit(_project.copyWith(clips: clips));
   }
 
   // Chooses the transition applied at every join between clips
@@ -329,6 +402,15 @@ class EditorState extends ChangeNotifier {
   // in the panel changes exactly its own field.
   void setTitle(TitleSettings title) {
     _commit(_project.copyWith(title: title));
+  }
+
+  // Replaces the project's sticker (emoji or badge + position +
+  // size + timing) with the given settings. The Sticker panel builds
+  // the new value from the current one with copyWith — choosing an
+  // emoji clears any badge and choosing a badge clears the emoji,
+  // so a project always has at most one sticker.
+  void setSticker(StickerSettings sticker) {
+    _commit(_project.copyWith(sticker: sticker));
   }
 
   // Chooses the project's background music file. [name] is the
@@ -374,19 +456,56 @@ class EditorState extends ChangeNotifier {
     );
   }
 
-  // Restores the project from before the last edit. Selection follows the
-  // restored project when the selected clip no longer exists.
+  // Switches the music's 1-second fade in on or off. The choice is
+  // stored even before a music file is picked — it applies to
+  // whatever music the project ends up with.
+  void setMusicFadeIn(bool fadeIn) {
+    _commit(
+      _project.copyWith(
+        audio: _project.audio.copyWith(musicFadeIn: fadeIn),
+      ),
+    );
+  }
+
+  // Switches the music's 1-second fade out on or off (same storing
+  // habit as the fade in).
+  void setMusicFadeOut(bool fadeOut) {
+    _commit(
+      _project.copyWith(
+        audio: _project.audio.copyWith(musicFadeOut: fadeOut),
+      ),
+    );
+  }
+
+  // Restores the project from before the last edit. The project
+  // being left goes onto the redo stack, so the edit can be
+  // re-applied by redo(). Selection follows the restored project
+  // when the selected clip no longer exists.
   void undo() {
     if (_history.isEmpty) return;
+    _redoStack.add(_project);
     _project = _history.removeLast();
-    if (_selectedClipId != null &&
-        !_project.clips.any((c) => c.id == _selectedClipId)) {
-      _selectedClipId =
-          _project.clips.isEmpty ? null : _project.clips.last.id;
-    }
+    _fixSelectionAfterSwap();
     notifyListeners();
     // An undo is a project change too: the auto-save must store the
     // restored project, not the one that was undone.
+    _notifyProjectChanged();
+  }
+
+  // Re-applies the most recently undone edit (the mirror of
+  // undo()). The project being left goes back onto the undo
+  // history, so a redo can itself be undone.
+  void redo() {
+    if (_redoStack.isEmpty) return;
+    _history.add(_project);
+    if (_history.length > _historyCap) {
+      _history.removeAt(0);
+    }
+    _project = _redoStack.removeLast();
+    _fixSelectionAfterSwap();
+    notifyListeners();
+    // A redo is a project change too: the auto-save stores the
+    // re-applied project.
     _notifyProjectChanged();
   }
 }
