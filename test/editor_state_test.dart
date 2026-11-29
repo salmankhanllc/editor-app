@@ -3,7 +3,9 @@
 // These run against EditorState directly (no UI, no files), using clips
 // built from fake paths — the state never touches the files themselves.
 
+import 'package:editor/models/clip_effect.dart';
 import 'package:editor/models/project.dart';
+import 'package:editor/models/sticker_settings.dart';
 import 'package:editor/models/title_settings.dart';
 import 'package:editor/models/transition.dart';
 import 'package:editor/models/video_filter.dart';
@@ -220,6 +222,106 @@ void main() {
     expect(state.project.filter.preset, VideoFilterPreset.vintage);
   });
 
+  test('filter intensity clamps to 0..1 and undoes', () {
+    final state = loadedState();
+    state.setFilterPreset(VideoFilterPreset.vivid);
+    state.setFilterIntensity(1.4); // past the maximum
+    expect(state.project.filter.intensity, 1.0);
+    state.setFilterIntensity(-0.2); // below the minimum
+    expect(state.project.filter.intensity, 0.0);
+    state.setFilterIntensity(0.5);
+    expect(state.project.filter.intensity, 0.5);
+    // The preset survives every intensity change.
+    expect(state.project.filter.preset, VideoFilterPreset.vivid);
+    state.undo();
+    expect(state.project.filter.intensity, 0.0);
+  });
+
+  test('clearFilterPreset resets preset and intensity in ONE step',
+      () {
+    final state = loadedState();
+    state.setFilterPreset(VideoFilterPreset.vivid);
+    state.setFilterIntensity(0.4);
+    state.clearFilterPreset();
+    expect(state.project.filter.preset, VideoFilterPreset.none);
+    expect(state.project.filter.intensity, 1.0);
+    // One undo restores BOTH — the None tile is a single edit.
+    state.undo();
+    expect(state.project.filter.preset, VideoFilterPreset.vivid);
+    expect(state.project.filter.intensity, 0.4);
+  });
+
+  test('sharpen and warmth clamp to their slider ranges', () {
+    final state = loadedState();
+    state.setFilterAdjustments(sharpen: 250, warmth: -90);
+    expect(state.project.filter.sharpen, FilterSettings.sharpenMax);
+    expect(state.project.filter.warmth, FilterSettings.warmthMin);
+    state.setFilterAdjustments(sharpen: -5, warmth: 90);
+    expect(state.project.filter.sharpen, FilterSettings.sharpenMin);
+    expect(state.project.filter.warmth, FilterSettings.warmthMax);
+    // Untouched sliders keep their values across partial updates.
+    state.setFilterAdjustments(brightness: 0.2);
+    expect(state.project.filter.brightness, 0.2);
+    expect(state.project.filter.warmth, FilterSettings.warmthMax);
+  });
+
+  test('resetFilterAdjustments also clears sharpen and warmth', () {
+    final state = loadedState();
+    state.setFilterAdjustments(sharpen: 60, warmth: 30);
+    expect(state.project.filter.adjustIsNeutral, isFalse);
+    state.resetFilterAdjustments();
+    expect(state.project.filter.sharpen, 0);
+    expect(state.project.filter.warmth, 0);
+    expect(state.project.filter.adjustIsNeutral, isTrue);
+  });
+
+  test('setEffect changes one clip and split halves keep the effect',
+      () {
+    final state = loadedState();
+    final id = state.project.clips.first.id;
+    state.setEffect(id, ClipEffect.mirror);
+    expect(state.project.clips.first.effect, ClipEffect.mirror);
+    expect(state.project.clips[1].effect, ClipEffect.none);
+    // Splitting the mirrored clip: both halves carry the effect.
+    state.splitClip(id, const Duration(seconds: 2));
+    expect(state.project.clips[0].effect, ClipEffect.mirror);
+    expect(state.project.clips[1].effect, ClipEffect.mirror);
+    // Undo walks back through the split, then the effect.
+    state.undo();
+    state.undo();
+    expect(state.project.clips.first.effect, ClipEffect.none);
+  });
+
+  test('setSticker stores the choice and undoes', () {
+    final state = loadedState();
+    expect(state.project.sticker.hasSticker, isFalse);
+    state.setSticker(const StickerSettings(emoji: '🔥'));
+    expect(state.project.sticker.emoji, '🔥');
+    state.setSticker(
+      const StickerSettings(badge: StickerBadge.subscribe),
+    );
+    expect(state.project.sticker.badge, StickerBadge.subscribe);
+    expect(state.project.sticker.emoji, '');
+    state.undo();
+    expect(state.project.sticker.emoji, '🔥');
+    state.undo();
+    expect(state.project.sticker.hasSticker, isFalse);
+  });
+
+  test('music fade toggles store on the audio settings and undo', () {
+    final state = loadedState();
+    state.setMusic('/music/song.mp3', 'song.mp3');
+    state.setMusicFadeIn(true);
+    state.setMusicFadeOut(true);
+    expect(state.project.audio.musicFadeIn, isTrue);
+    expect(state.project.audio.musicFadeOut, isTrue);
+    // Removing the music keeps the fade choices for next time.
+    state.clearMusic();
+    expect(state.project.audio.musicPath, isNull);
+    expect(state.project.audio.musicFadeIn, isTrue);
+    expect(state.project.audio.musicFadeOut, isTrue);
+  });
+
   test('transition is stored on the project and undone like any edit',
       () {
     final state = loadedState();
@@ -331,5 +433,83 @@ void main() {
     expect(state.project.audio.originalMuted, isTrue);
     state.undo();
     expect(state.project.audio.originalMuted, isFalse);
+  });
+
+  group('redo (the shell wave)', () {
+    test('redo re-applies an undone edit', () {
+      final state = loadedState();
+      // Nothing to redo before any undo.
+      expect(state.canRedo, isFalse);
+      // An edit, then undo it: the clip count walks back...
+      final b = state.project.clips[1];
+      state.splitClip(b.id, const Duration(seconds: 4));
+      expect(state.project.clips.length, 4);
+      state.undo();
+      expect(state.project.clips.length, 3);
+      expect(state.canRedo, isTrue);
+      // ...and redo brings the split back, exactly.
+      state.redo();
+      expect(state.project.clips.length, 4);
+      expect(state.project.clips[1].effectiveDuration,
+          const Duration(seconds: 4));
+      expect(state.canRedo, isFalse);
+    });
+
+    test('redo is a safe no-op when there is nothing to redo', () {
+      final state = loadedState();
+      // No undo yet: redo must not throw or change anything.
+      state.redo();
+      expect(state.project.clips.length, 3);
+      // After the one undo is redone, a second redo is also a no-op.
+      state.setCanvas(CanvasPreset.square11);
+      state.undo();
+      state.redo();
+      state.redo();
+      expect(state.project.canvas, CanvasPreset.square11);
+    });
+
+    test('a fresh edit clears the redo stack', () {
+      final state = loadedState();
+      // Edit, undo (redo now possible), then make a DIFFERENT edit:
+      // the timeline forked, so the undone edit is gone for good.
+      state.setCanvas(CanvasPreset.square11);
+      state.undo();
+      expect(state.canRedo, isTrue);
+      state.setCanvas(CanvasPreset.landscape169);
+      expect(state.canRedo, isFalse);
+      // Redo is now a no-op: the square canvas does not come back.
+      state.redo();
+      expect(state.project.canvas, CanvasPreset.landscape169);
+    });
+
+    test('a redone edit can itself be undone', () {
+      final state = loadedState();
+      state.setCanvas(CanvasPreset.square11);
+      state.undo();
+      expect(state.project.canvas, CanvasPreset.portrait916);
+      state.redo();
+      expect(state.project.canvas, CanvasPreset.square11);
+      // Undo after redo walks back again.
+      state.undo();
+      expect(state.project.canvas, CanvasPreset.portrait916);
+    });
+
+    test('undo and redo fire the project-changed hook', () {
+      // The auto-save must hear about undos and redos too, or the
+      // saved project would keep the edit the user took back.
+      var changes = 0;
+      final state = EditorState(onProjectChanged: (_) => changes++);
+      state.addClips([
+        state.makeClip(
+            sourcePath: '/fake/a.mp4',
+            fileName: 'a.mp4',
+            sourceDuration: const Duration(seconds: 10)),
+      ]);
+      expect(changes, 1);
+      state.undo();
+      expect(changes, 2);
+      state.redo();
+      expect(changes, 3);
+    });
   });
 }
