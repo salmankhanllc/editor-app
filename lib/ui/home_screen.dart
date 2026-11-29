@@ -1,6 +1,18 @@
-// home_screen.dart — the app's one screen: a fixed CapCut-style editor
+// home_screen.dart — the EDITOR screen: a fixed CapCut-style editor
 // (rebuilt in Wave A after sal's verdict on v1.1.0: "the scrolling page
-// is bohat bekar — everything must be in one line in front of the user").
+// is bohat bekar — everything must be in one line in front of the user";
+// shell redesigned in Wave R1 after his verdict on v2.0.x: the look was
+// plain and dead — "murdaar").
+//
+// A naming note for whoever maintains this next: the class is called
+// HomeScreen because for the app's first versions this WAS the home
+// screen — the app opened straight into the editor. Since the shell
+// wave the app opens on the shell's Home TAB (ui/app_shell.dart) and
+// this screen is the editor the shell pushes for one project: it
+// edits the project its EditorState was built with, auto-saving into
+// that project's library slot, and its header carries a back button
+// (when the shell hands it an onClose) plus the always-visible
+// accent Export button the CapCut checklist asks for (item 70).
 //
 // The page NEVER scrolls up and down. Top to bottom, always on screen:
 //   1. Preview area  — flexible height; plays the SELECTED clip inside a
@@ -9,52 +21,77 @@
 //                      times and a seek slider. Playback starts at the
 //                      clip's trim start and loops inside the trim
 //                      window, so what you see is what will export.
+//                      With no clips it is an inviting empty state
+//                      instead of a dead black box: a soft gradient
+//                      panel with a big accent "+" button that starts
+//                      the same import flow as the Add Video tool.
 //   2. Timeline      — fixed-height horizontal strip of clip cards;
-//                      tap a card to select that clip.
-//   3. Status line   — total length, or the empty-project hint.
+//                      tap a card to select that clip. Once a clip's
+//                      still frames are extracted (thumbnail_service)
+//                      its card is a filmstrip — real frames side by
+//                      side with the used length on a small chip —
+//                      until then (or if extraction fails) it is the
+//                      plain name + length card.
+//   3. Status line   — total length, or the empty-project hint, with
+//                      the Undo button at its right end (always
+//                      visible, greyed out when there is no history).
 //   4. Panel area    — appears only while a tool is open: Trim sliders,
-//                      Size choices, the Filters presets + adjustment
-//                      sliders, the Speed choices, the Transition
-//                      choices, the Text title editor, the Audio music
-//                      controls, Quality choices,
-//                      or the Export progress/result (progress bar, the
-//                      plain-words "Saved to your Gallery" box, Share
-//                      button).
+//                      Size choices, the Filters visual preset library
+//                      + intensity + adjustment sliders, the Effects
+//                      cards, the Speed choices, the Transition cards,
+//                      the Text title editor, the Sticker emoji/badge
+//                      grids, the Audio music controls, Quality
+//                      choices, or the Export progress/result
+//                      (progress bar, the plain-words "Saved to your
+//                      Gallery" box, Share button).
 //   5. Tool line     — ONE fixed horizontal row of big icon+label
 //                      buttons, CapCut style: Add Video, Trim, Split,
 //                      Delete, Move Left, Move Right, Size, Filters,
-//                      Speed, Transition, Text, Audio, Quality, Export.
-//                      Trim, Size, Filters, Speed, Transition, Text,
-//                      Audio and Quality open their panel above the
-//                      tool line; Split/Delete/Move act at once.
+//                      Effects, Speed, Transition, Text, Sticker,
+//                      Audio, Quality, Export.
+//                      Trim, Size, Filters, Effects, Speed, Transition,
+//                      Text, Sticker, Audio and Quality open their
+//                      panel above the tool line; Split/Delete/Move
+//                      act at once. The open tool's icon sits on an
+//                      accent pill.
 //
-// The header keeps the app name, the version (read from the build
-// config — never typed by hand), Undo, and the Updates and Settings
-// buttons.
+// The header (Wave R1, extended by the shell wave): the "Editor"
+// wordmark, a back button at the left when the shell pushed this
+// editor (it returns to the shell; the project stays saved), and
+// two actions on the right — the always-visible accent Export
+// button (checklist item 70) and the Settings gear. The version,
+// Updates and account all live inside Settings; the v2.0.x header
+// squeezed wordmark + version + Updates + Settings + Undo into
+// one row and clipped Undo off the edge of narrow phones — Undo
+// (and now Redo) live in the status line instead, and Updates
+// stayed inside Settings.
 
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:package_info_plus/package_info_plus.dart';
 import 'package:video_player/video_player.dart';
 
 import '../account/account_store.dart';
 import '../account/key_value_store.dart';
 import '../engine/ffmpeg_command_builder.dart';
 import '../engine/ffmpeg_runner.dart';
+import '../engine/filter_preview_service.dart';
 import '../engine/media_probe.dart';
+import '../engine/thumbnail_service.dart';
 import '../engine/title_png.dart';
 import '../models/clip.dart';
+import '../models/clip_effect.dart';
 import '../models/project.dart';
+import '../models/sticker_settings.dart';
 import '../models/title_settings.dart';
 import '../models/transition.dart';
 import '../models/video_filter.dart';
 import '../settings/editor_defaults.dart';
 import '../state/editor_state.dart';
 import '../storage/media_saver.dart';
+import '../storage/project_library.dart';
 import 'settings_screen.dart';
-import 'updates_screen.dart';
 
 // Formats a Duration for labels, e.g. 65.2 seconds -> "1:05.2".
 String formatDuration(Duration d) {
@@ -76,16 +113,27 @@ enum _ToolPanel {
   trim,
   size,
   filters,
+  effects,
   speed,
   transition,
   text,
+  sticker,
   audio,
   quality,
   export
 }
 
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, this.state, this.keyValueStore});
+  const HomeScreen({
+    super.key,
+    this.state,
+    this.keyValueStore,
+    this.thumbnailService,
+    this.filterPreviewService,
+    this.autoSaveSwitch,
+    this.onAccentChanged,
+    this.onClose,
+  });
 
   // Optional ready-made editor state. The app's start-up passes one
   // (built from the user's saved defaults); widget tests pass one
@@ -97,6 +145,37 @@ class HomeScreen extends StatefulWidget {
   // defaults. The app passes the real SharedPreferences-backed one;
   // tests pass an in-memory fake. Null = a real one is created.
   final KeyValueStore? keyValueStore;
+
+  // Optional thumbnail extractor for the timeline filmstrips. The
+  // app uses the platform default; widget tests pass a fake that
+  // hands back canned frames (or none), so no test ever spawns a
+  // real extraction. Null = the platform default is created.
+  final ThumbnailService? thumbnailService;
+
+  // Optional filter-preview renderer for the Filters panel's visual
+  // preset grid. The app uses the platform default (built over the
+  // thumbnail service above); widget tests pass a fake that hands
+  // back a canned picture (or none), so no test ever spawns a real
+  // render. Null = the platform default is created.
+  final FilterPreviewService? filterPreviewService;
+
+  // Optional LIVE auto-save switch (see settings/editor_defaults):
+  // the app's start-up creates it from the saved choice and wires
+  // the project save through it; Settings flips it. Null = no live
+  // wiring (tests) — the persisted choice still applies next start.
+  final AutoSaveSwitch? autoSaveSwitch;
+
+  // Optional accent-change callback: Settings calls it with the
+  // new seed colour (ARGB) so the app root can rebuild its theme
+  // at once. Null = picks are only persisted (tests).
+  final void Function(int argb)? onAccentChanged;
+
+  // Optional close action: the shell hands one in, and the header
+  // then shows a back button at its left that calls it (returning
+  // to the shell — the project stays saved in its library slot).
+  // Null = no back button: the editor is the root screen, as it
+  // was before the shell existed (and as standalone tests pump it).
+  final VoidCallback? onClose;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -121,6 +200,11 @@ class _HomeScreenState extends State<HomeScreen> {
   // for Settings (the start-up read of the same store lives in main).
   late final DefaultsStore _defaultsStore = DefaultsStore(_kv);
 
+  // The project library over that same store, for the Settings
+  // Storage section (the saved projects' count + total size) and
+  // for Download my data (the projects summary).
+  late final ProjectLibrary _projectLibrary = ProjectLibrary(_kv);
+
   // True when this screen created (and therefore must dispose) _state.
   late final bool _ownsState = widget.state == null;
 
@@ -128,6 +212,19 @@ class _HomeScreenState extends State<HomeScreen> {
   final MediaProbe _probe = createDefaultProbe();
   final FfmpegRunner _runner = createDefaultRunner();
   final FfmpegCommandBuilder _builder = FfmpegCommandBuilder();
+
+  // Timeline filmstrip extractor: the one handed in (tests) when
+  // there is one, otherwise the platform default (Wave R1).
+  late final ThumbnailService _thumbnails =
+      widget.thumbnailService ?? createDefaultThumbnailService();
+
+  // Filter-preview renderer for the Filters panel's visual grid:
+  // the one handed in (tests) when there is one, otherwise the
+  // platform default built over the thumbnail service above (the
+  // previews grade that service's frames).
+  late final FilterPreviewService _filterPreviews =
+      widget.filterPreviewService ??
+          createDefaultFilterPreviewService(_thumbnails);
 
   // Gallery saver / share bridge: after an export, this puts the video
   // where the user can actually find it (the Gallery) and shares it.
@@ -153,10 +250,6 @@ class _HomeScreenState extends State<HomeScreen> {
   // (The player's listener is the _onPlayerTick method below; its
   // tear-off is passed to add/removeListener so the exact same
   // callback can be detached when the player is replaced.)
-
-  // App version, read from the build config via package_info_plus —
-  // NEVER typed by hand (LESSONS.md rule 4: one source of truth).
-  String _versionLabel = '';
 
   // Import / export progress state.
   bool _importing = false;
@@ -184,9 +277,14 @@ class _HomeScreenState extends State<HomeScreen> {
   // they move freely while dragging and land in the state on
   // onChangeEnd (one undo step per drag). _filterDragging tells
   // _syncWithState not to overwrite them from the state mid-drag.
+  // _fltIntensity is the preset strength as a percentage (0–100,
+  // the way the panel shows it; the state stores 0.0–1.0).
   double _fltBrightness = 0;
   double _fltContrast = 1;
   double _fltSaturation = 1;
+  double _fltSharpen = 0;
+  double _fltWarmth = 0;
+  double _fltIntensity = 100;
   bool _filterDragging = false;
 
   // The Text panel's text field controller. The field is the source
@@ -207,8 +305,6 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
-    // Show the real app version in the header.
-    _loadVersion();
     // Keep the player, trim sliders and panels in step with the state.
     _state.addListener(_syncWithState);
     // A state handed in by a test may already hold clips: point the
@@ -261,21 +357,6 @@ class _HomeScreenState extends State<HomeScreen> {
     _playerSpeed = 1.0;
   }
 
-  // Reads the real app version from the platform build config.
-  Future<void> _loadVersion() async {
-    try {
-      // Ask the platform for the build-config version.
-      final info = await PackageInfo.fromPlatform();
-      // Show it as the header label, e.g. "v1.1.0".
-      if (mounted) {
-        setState(() => _versionLabel = 'v${info.version}');
-      }
-    } catch (_) {
-      // Version label is decoration; if the platform cannot answer,
-      // the app must still work — just show nothing.
-    }
-  }
-
   // Runs whenever the editor state changes: keeps the preview player and
   // the trim sliders pointed at the currently selected clip.
   void _syncWithState() {
@@ -289,6 +370,9 @@ class _HomeScreenState extends State<HomeScreen> {
       _fltBrightness = look.brightness;
       _fltContrast = look.contrast;
       _fltSaturation = look.saturation;
+      _fltSharpen = look.sharpen;
+      _fltWarmth = look.warmth;
+      _fltIntensity = look.intensity * 100;
     }
     // The same mirroring for the Audio panel's music volume slider
     // (Undo and Remove are reflected at once; a drag is protected by
@@ -450,11 +534,36 @@ class _HomeScreenState extends State<HomeScreen> {
           timing: project.title.timing,
         );
       }
+      // When the project has a sticker, draw it into a PNG too —
+      // the emoji glyph, or the badge pill when a badge is the
+      // chosen sticker — at the export's own width, exactly like
+      // the title, so it scales with the frame.
+      StickerOverlay? stickerOverlay;
+      if (project.sticker.hasSticker) {
+        final sticker = project.sticker;
+        final pngPath = sticker.badge != null
+            ? await _titleRenderer.renderBadge(
+                badge: sticker.badge!,
+                size: sticker.size,
+                exportWidth: project.canvasSize().width,
+              )
+            : await _titleRenderer.renderSticker(
+                emoji: sticker.emoji,
+                size: sticker.size,
+                exportWidth: project.canvasSize().width,
+              );
+        stickerOverlay = StickerOverlay(
+          pngPath: pngPath,
+          position: sticker.position,
+          timing: sticker.timing,
+        );
+      }
       // Build the ffmpeg argument list for this project.
       final args = _builder.build(
         project: project,
         outputPath: outputPath,
         title: titleOverlay,
+        sticker: stickerOverlay,
       );
       // Run the render, reporting progress into the panel's bar.
       final result = await _runner.run(
@@ -573,6 +682,9 @@ class _HomeScreenState extends State<HomeScreen> {
         _fltBrightness = look.brightness;
         _fltContrast = look.contrast;
         _fltSaturation = look.saturation;
+        _fltSharpen = look.sharpen;
+        _fltWarmth = look.warmth;
+        _fltIntensity = look.intensity * 100;
       }
       // Opening Text: load the field from the state's title (typing
       // writes back on every change from then on).
@@ -593,44 +705,49 @@ class _HomeScreenState extends State<HomeScreen> {
     // The theme accent, read fresh on every build.
     final accent = Theme.of(context).colorScheme.primary;
 
-    // Compact style for the header's two labelled buttons. The header
-    // carries the version, Updates, Settings and Undo in one row, and
-    // at the default padding that row is wider than a narrow phone
-    // (320 across) — the small-screen tests caught it overflowing.
-    // Tighter padding and a slightly smaller label keep every button
-    // on screen, still labelled, still easy to tap.
-    final headerButtonStyle = TextButton.styleFrom(
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      textStyle: const TextStyle(fontSize: 13),
-    );
-
     return Scaffold(
       appBar: AppBar(
+        // Back, when the shell pushed this editor: returns to the
+        // shell. The project is already saved (every edit writes
+        // through), so leaving needs no confirmation — the CapCut
+        // drafts habit (teardown C3/C5).
+        leading: widget.onClose == null
+            ? null
+            : IconButton(
+                icon: const Icon(Icons.arrow_back),
+                tooltip: 'Back',
+                onPressed: _exporting || _importing ? null : widget.onClose,
+              ),
+        // The wordmark: nothing competes with it for the bar's
+        // width (Wave R1).
         title: const Text('Editor'),
         actions: [
-          // Version comes from the build config, never typed by hand.
-          // Shown small: it is reference info, not an action.
-          Center(
-            child: Text(_versionLabel, style: const TextStyle(fontSize: 12)),
+          // Export, always visible at the top-right in the accent
+          // (checklist item 70 — CapCut keeps it there too): the
+          // same action as the tool line's Export tool, opening
+          // the Export panel and starting the render. Disabled
+          // while busy or when there is nothing to export, exactly
+          // like the tool.
+          Padding(
+            padding: const EdgeInsets.only(right: 4),
+            child: FilledButton(
+              // A key so tests can address the header button
+              // directly (the tool line has its own Export tool).
+              key: const ValueKey<String>('header-export'),
+              onPressed: _exporting || _importing || _state.project.isEmpty
+                  ? null
+                  : _export,
+              child: const Text('Export'),
+            ),
           ),
-          // Updates stays one tap away in the header (icon + label, so
-          // nobody has to guess what the icon means).
-          TextButton.icon(
-            style: headerButtonStyle,
-            onPressed: _exporting || _importing
-                ? null
-                : () => Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => const UpdatesScreen(),
-                      ),
-                    ),
-            icon: const Icon(Icons.system_update),
-            label: const Text('Updates'),
-          ),
-          // Settings sits next to Updates (icon + label, same style):
-          // account, new-project defaults, and the app section.
-          TextButton.icon(
-            style: headerButtonStyle,
+          // The Settings gear. Account, new-project defaults, the
+          // version line and Updates all live on the Settings
+          // screen it opens — they used to be squeezed into this
+          // bar next to Undo, which clipped off the edge of narrow
+          // phones (sal's v2.0.x screenshots).
+          IconButton(
+            icon: const Icon(Icons.settings),
+            tooltip: 'Settings',
             onPressed: _exporting || _importing
                 ? null
                 : () => Navigator.of(context).push(
@@ -638,20 +755,12 @@ class _HomeScreenState extends State<HomeScreen> {
                         builder: (_) => SettingsScreen(
                           accountStore: _accountStore,
                           defaultsStore: _defaultsStore,
+                          projectLibrary: _projectLibrary,
+                          autoSaveSwitch: widget.autoSaveSwitch,
+                          onAccentChanged: widget.onAccentChanged,
                         ),
                       ),
                     ),
-            icon: const Icon(Icons.settings),
-            label: const Text('Settings'),
-          ),
-          // Undo is always visible; greyed out when there is no history.
-          // Compact density: one more slice of header room on narrow
-          // phones (see headerButtonStyle above).
-          IconButton(
-            icon: const Icon(Icons.undo),
-            tooltip: 'Undo',
-            visualDensity: VisualDensity.compact,
-            onPressed: _state.canUndo ? _state.undo : null,
           ),
         ],
       ),
@@ -660,7 +769,7 @@ class _HomeScreenState extends State<HomeScreen> {
       body: Column(
         children: [
           // 1. Preview (flexible — takes whatever height is left).
-          Expanded(child: _buildPreview()),
+          Expanded(child: _buildPreview(accent)),
           // 2. Timeline strip (fixed height, scrolls sideways only).
           _buildTimeline(accent),
           // 3. Status line: total length or the empty-project hint.
@@ -685,11 +794,11 @@ class _HomeScreenState extends State<HomeScreen> {
     return _openPanel;
   }
 
-  // The preview area: a black box letterboxed to the project's canvas
+  // The preview area: a box letterboxed to the project's canvas
   // shape, holding the selected clip's player plus its transport
-  // controls (big play/pause, elapsed/total, seek slider) — or a plain
-  // placeholder when there is no clip to play.
-  Widget _buildPreview() {
+  // controls (big play/pause, elapsed/total, seek slider) — or, when
+  // there is no clip to play, the empty state (see _buildEmptyState).
+  Widget _buildPreview(Color accent) {
     // The selected clip, if any.
     final clip = _state.selectedClip;
     // The player built for that clip, if any.
@@ -707,21 +816,23 @@ class _HomeScreenState extends State<HomeScreen> {
           aspectRatio: _canvasAspect(),
           child: Container(
             decoration: BoxDecoration(
-              color: Colors.black,
+              // With a clip the box stays pure black, so the video
+              // letterboxes honestly. With no clip it is the empty
+              // state's soft dark gradient panel (Wave R1) — a
+              // surface that invites a tap instead of a dead hole.
+              color: clip == null ? null : Colors.black,
+              gradient: clip == null
+                  ? const LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [Color(0xFF262B36), Color(0xFF101216)],
+                    )
+                  : null,
               borderRadius: BorderRadius.circular(12),
             ),
             child: clip == null
-                // No clip selected: say plainly how to begin.
-                ? const Center(
-                    child: Padding(
-                      padding: EdgeInsets.all(16),
-                      child: Text(
-                        'Add a video to start',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(color: Colors.white70, fontSize: 16),
-                      ),
-                    ),
-                  )
+                // No clip yet: the empty state (big "+" + labels).
+                ? _buildEmptyState(accent)
                 : !ready
                     // A clip is selected but its video is still loading.
                     ? const Center(
@@ -731,6 +842,57 @@ class _HomeScreenState extends State<HomeScreen> {
                     : _buildPlayerStack(player),
           ),
         ),
+      ),
+    );
+  }
+
+  // The empty state (Wave R1): what the preview box shows before the
+  // first video is added — a big accent-coloured circular "+" button
+  // that runs the SAME import flow as the Add Video tool, its label
+  // under it, and one small line saying what to do. It replaces the
+  // old plain-text placeholder inside a giant black box, which read
+  // as dead space on a first open.
+  Widget _buildEmptyState(Color accent) {
+    // Busy states disable the button, exactly like the tool line's
+    // Add Video tool (an import or export is already running).
+    final busy = _importing || _exporting;
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // The big round "+": a filled accent circle with a dark
+          // plus, rippling on tap. A key addresses it in tests.
+          Material(
+            color: accent,
+            shape: const CircleBorder(),
+            child: InkWell(
+              key: const ValueKey<String>('empty-add-video'),
+              customBorder: const CircleBorder(),
+              onTap: busy ? null : _addVideos,
+              child: const SizedBox(
+                width: 76,
+                height: 76,
+                child: Icon(Icons.add, size: 40, color: Colors.black87),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          // The button's name, in words under it.
+          const Text(
+            'Add Video',
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 4),
+          // One small line: what this screen is waiting for.
+          const Text(
+            'Tap to add your first video',
+            style: TextStyle(color: Colors.white54, fontSize: 13),
+          ),
+        ],
       ),
     );
   }
@@ -870,7 +1032,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // The horizontal timeline strip: one card per clip, in order. Tapping
   // a card selects that clip for the preview and the tools. Fixed
-  // height; the strip itself scrolls sideways only.
+  // height; the strip itself scrolls sideways only. Each card is a
+  // _TimelineCard: a filmstrip once its frames are extracted, the
+  // plain name + length card until then.
   Widget _buildTimeline(Color accent) {
     // The clips in timeline order.
     final clips = _state.project.clips;
@@ -888,66 +1052,73 @@ class _HomeScreenState extends State<HomeScreen> {
         itemBuilder: (context, index) {
           // The clip this card stands for.
           final clip = clips[index];
-          // True when this card is the selected clip.
-          final isSelected = clip.id == _state.selectedClipId;
-          return InkWell(
+          return _TimelineCard(
+            clip: clip,
+            index: index,
+            isSelected: clip.id == _state.selectedClipId,
+            accent: accent,
+            thumbnails: _thumbnails,
             onTap: () => _state.selectClip(clip.id),
-            child: Container(
-              width: 120,
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: isSelected
-                    ? accent.withValues(alpha: 0.25)
-                    : Colors.white10,
-                border: Border.all(
-                  color: isSelected ? accent : Colors.white24,
-                  width: isSelected ? 2 : 1,
-                ),
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // Order number + file name (two lines at most).
-                  Text(
-                    '${index + 1}. ${clip.fileName}',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12),
-                  ),
-                  const Spacer(),
-                  // The clip's used length.
-                  Text(
-                    formatDuration(clip.effectiveDuration),
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ],
-              ),
-            ),
           );
         },
       ),
     );
   }
 
-  // The one-line status under the timeline: the project's total length,
-  // or the empty-project hint in the same place.
+  // The one-line status under the timeline: the project's total
+  // length, or the empty-project hint in the same place — and, at the
+  // row's right end, the Undo and Redo buttons (Wave R1 moved Undo
+  // here from the crowded header; the shell wave added Redo beside
+  // it: always visible, each greyed out when its stack is empty).
   Widget _buildStatusLine() {
     // The project being edited.
     final project = _state.project;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: Text(
-          project.isEmpty
-              ? 'No clips yet — add a video to start.'
-              : 'Total length: ${formatDuration(project.totalDuration)}',
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
+      child: Row(
+        children: [
+          // The status words take the row's left side. They must
+          // stay on ONE line: this row is fixed chrome in a column
+          // whose heights are budgeted to the pixel (the panels'
+          // screen-minus-312 cap), and a wrapped second or third
+          // line grows the row and pushes the capped panel off the
+          // bottom of a small phone — which is exactly what
+          // happened when Redo joined Undo and narrowed the words'
+          // share of a 320-wide screen. So the words scale down a
+          // touch when space is tight instead of wrapping
+          // (FittedBox with scaleDown: at normal widths nothing
+          // changes at all).
+          Expanded(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(
+                project.isEmpty
+                    ? 'No clips yet — add a video to start.'
+                    : 'Total length: ${formatDuration(project.totalDuration)}',
+                softWrap: false,
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ),
+          ),
+          // Undo: restores the project from before the last edit.
+          // Compact density keeps this row slim.
+          IconButton(
+            icon: const Icon(Icons.undo),
+            tooltip: 'Undo',
+            visualDensity: VisualDensity.compact,
+            onPressed: _state.canUndo ? _state.undo : null,
+          ),
+          // Redo: re-applies the edit Undo just took back. Greyed
+          // until an undo leaves something on the redo stack, and
+          // cleared again by any fresh edit (EditorState's rule).
+          IconButton(
+            icon: const Icon(Icons.redo),
+            tooltip: 'Redo',
+            visualDensity: VisualDensity.compact,
+            onPressed: _state.canRedo ? _state.redo : null,
+          ),
+        ],
       ),
     );
   }
@@ -970,9 +1141,11 @@ class _HomeScreenState extends State<HomeScreen> {
         _ToolPanel.trim => _buildTrimPanel(),
         _ToolPanel.size => _buildSizePanel(),
         _ToolPanel.filters => _buildFiltersPanel(),
+        _ToolPanel.effects => _buildEffectsPanel(),
         _ToolPanel.speed => _buildSpeedPanel(),
         _ToolPanel.transition => _buildTransitionPanel(),
         _ToolPanel.text => _buildTextPanel(),
+        _ToolPanel.sticker => _buildStickerPanel(),
         _ToolPanel.audio => _buildAudioPanel(),
         _ToolPanel.quality => _buildQualityPanel(),
         _ToolPanel.export => _buildExportPanel(),
@@ -1084,24 +1257,36 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  // The Filters panel: the project's colour look. A horizontal row of
-  // preset chips (one tap applies a grade to the whole video) and the
-  // three adjustment sliders, which follow the trim sliders' habit —
-  // they move locally while dragging and land in the state when the
-  // finger lifts, so one drag is one undo step. Reset returns the
-  // sliders to neutral and keeps the preset.
+  // The Filters panel: the project's colour look as a VISUAL
+  // library (the library wave — the owner rejected the old text
+  // chips as dead-looking, and his CapCut screenshots set the
+  // presentation). A 3-column grid of preset tiles: each tile is
+  // the SELECTED clip's own frame with that preset applied (rendered
+  // by the filter preview service), the preset's name on a bar at
+  // the tile's bottom, rounded corners, and an accent outline on
+  // the applied one. The FIRST tile is "None" — a plain dark tile
+  // with a no-entry mark — and tapping it clears the grade (preset
+  // + intensity) in one step. Under the grid: the Intensity slider
+  // (while a preset is chosen) and the five adjustment sliders,
+  // which follow the trim sliders' habit — they move locally while
+  // dragging and land in the state when the finger lifts, so one
+  // drag is one undo step. Reset returns the sliders to neutral and
+  // keeps the preset.
   //
-  // With the header, three sliders and Reset this is one of the tall
-  // panels, so — like Text and Audio — its content sits in a
-  // height-capped scroll view: on a short screen the panel's own
-  // lower rows scroll a little instead of overflowing the fixed
-  // editor column (the small-screen tests caught exactly that).
+  // This is the tallest panel of all, so — like Text and Audio —
+  // its content sits in a height-capped scroll view: on a short
+  // screen the panel's own lower rows scroll a little instead of
+  // overflowing the fixed editor column (the small-screen tests
+  // guard exactly that).
   Widget _buildFiltersPanel() {
-    // The look currently stored on the project (the chips read it
+    // The look currently stored on the project (the tiles read it
     // directly; the sliders read the local drag values).
     final look = _state.project.filter;
-    // The theme accent, used to mark the chosen preset chip.
+    // The theme accent, used to outline the applied preset tile.
     final accent = Theme.of(context).colorScheme.primary;
+    // The clip whose frame the previews grade (the selected one;
+    // null on an empty timeline — the tiles then show names only).
+    final clip = _state.selectedClip;
     // The most height the panel content may take: the screen minus
     // the fixed chrome around it (header, timeline, status line,
     // tool line and margins), with a floor so it never vanishes
@@ -1119,31 +1304,62 @@ class _HomeScreenState extends State<HomeScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _panelHeader('Filters'),
-            // The preset row: one chip per grade, sideways scrolling so
-            // all eight fit the panel's width.
+            // The preset library: one tile per grade in a 3-column
+            // grid. The grid itself never scrolls (shrink-wrapped,
+            // physics off) — the panel's capped scroll view above
+            // does all the moving, so the page still never scrolls.
             SizedBox(
-              height: 44,
-              child: ListView.separated(
-                // A key so tests can address this row (and its Scrollable)
-                // directly, like the tool line's key.
-                key: const ValueKey<String>('filter-presets'),
-                scrollDirection: Axis.horizontal,
+              // A key so tests can address the library directly.
+              key: const ValueKey<String>('filter-presets'),
+              child: GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate:
+                    const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 3,
+                  crossAxisSpacing: 8,
+                  mainAxisSpacing: 8,
+                  // Square tiles, CapCut style.
+                  childAspectRatio: 1,
+                ),
                 itemCount: VideoFilterPreset.values.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 8),
                 itemBuilder: (context, index) {
-                  // The preset this chip stands for.
+                  // The preset this tile stands for.
                   final preset = VideoFilterPreset.values[index];
-                  // True when this preset is the project's current grade.
-                  final isSelected = preset == look.preset;
-                  return ChoiceChip(
-                    label: Text(preset.label),
-                    selected: isSelected,
-                    selectedColor: accent.withValues(alpha: 0.35),
-                    onSelected: (_) => _state.setFilterPreset(preset),
+                  return _FilterPresetTile(
+                    preset: preset,
+                    clip: clip,
+                    previews: _filterPreviews,
+                    isSelected: preset == look.preset,
+                    accent: accent,
+                    onTap: () =>
+                        preset == VideoFilterPreset.none
+                            // The None tile clears the whole grade:
+                            // preset AND intensity, one undo step.
+                            ? _state.clearFilterPreset()
+                            : _state.setFilterPreset(preset),
                   );
                 },
               ),
             ),
+            // Intensity: how strongly the chosen preset applies.
+            // Only shown while a preset is chosen — with no preset
+            // there is nothing for it to strengthen, and a slider
+            // that does nothing reads as a bug (the Audio panel's
+            // lesson).
+            if (look.preset != VideoFilterPreset.none) ...[
+              const SizedBox(height: 4),
+              _filterSlider(
+                label: 'Intensity',
+                value: _fltIntensity,
+                min: 0,
+                max: 100,
+                divisions: 100,
+                format: (v) => '${v.round()}%',
+                onChanged: (v) => setState(() => _fltIntensity = v),
+                onChangeEnd: (v) => _state.setFilterIntensity(v / 100),
+              ),
+            ],
             const SizedBox(height: 4),
             // Brightness slider row (-0.3..0.3, neutral 0).
             _filterSlider(
@@ -1177,12 +1393,36 @@ class _HomeScreenState extends State<HomeScreen> {
               onChangeEnd: (v) =>
                   _state.setFilterAdjustments(saturation: v),
             ),
-            // Reset: sliders back to neutral; greyed out when they already
-            // are (judged on the stored look, not the drag values).
+            // Sharpen slider row (0..100, off at 0).
+            _filterSlider(
+              label: 'Sharpen',
+              value: _fltSharpen,
+              min: FilterSettings.sharpenMin,
+              max: FilterSettings.sharpenMax,
+              divisions: 100,
+              format: (v) => '${v.round()}',
+              onChanged: (v) => setState(() => _fltSharpen = v),
+              onChangeEnd: (v) =>
+                  _state.setFilterAdjustments(sharpen: v),
+            ),
+            // Warmth slider row (-50 cool .. +50 warm, neutral 0).
+            _filterSlider(
+              label: 'Warmth',
+              value: _fltWarmth,
+              min: FilterSettings.warmthMin,
+              max: FilterSettings.warmthMax,
+              divisions: 100,
+              format: (v) => '${v.round()}',
+              onChanged: (v) => setState(() => _fltWarmth = v),
+              onChangeEnd: (v) => _state.setFilterAdjustments(warmth: v),
+            ),
+            // Reset: sliders back to neutral; greyed out when they
+            // already are (judged on the stored look, not the drag
+            // values).
             Align(
               alignment: Alignment.centerRight,
               child: TextButton(
-                onPressed: look.slidersAreNeutral
+                onPressed: look.adjustIsNeutral
                     ? null
                     : () => _state.resetFilterAdjustments(),
                 child: const Text('Reset sliders'),
@@ -1195,9 +1435,11 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   // One filter adjustment row: the name, the slider, and the live
-  // value. Shared by Brightness / Contrast / Saturation so the three
-  // rows can never drift apart in shape. Drag start/end maintain the
-  // _filterDragging flag that protects the values from _syncWithState.
+  // value. Shared by all six slider rows (Intensity, Brightness,
+  // Contrast, Saturation, Sharpen, Warmth) so they can never drift
+  // apart in shape. [format] renders the live value (two decimals
+  // when not given). Drag start/end maintain the _filterDragging
+  // flag that protects the values from _syncWithState.
   Widget _filterSlider({
     required String label,
     required double value,
@@ -1206,6 +1448,7 @@ class _HomeScreenState extends State<HomeScreen> {
     required int divisions,
     required ValueChanged<double> onChanged,
     required ValueChanged<double> onChangeEnd,
+    String Function(double)? format,
   }) {
     return Row(
       children: [
@@ -1228,15 +1471,145 @@ class _HomeScreenState extends State<HomeScreen> {
             },
           ),
         ),
-        // The live value, two decimals, fixed width.
+        // The live value, formatted, fixed width.
         SizedBox(
           width: 44,
           child: Text(
-            value.toStringAsFixed(2),
+            format?.call(value) ?? value.toStringAsFixed(2),
             textAlign: TextAlign.right,
           ),
         ),
       ],
+    );
+  }
+
+  // One library card for the Effects and Transition grids: a big
+  // icon over the choice's name, in a rounded box whose border and
+  // fill take the accent while the choice is the applied one — the
+  // same selection language as the Filters tiles and the tool line,
+  // so the whole library reads as one family.
+  Widget _libraryCard({
+    required IconData icon,
+    required String label,
+    required bool isSelected,
+    required Color accent,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        decoration: BoxDecoration(
+          color: isSelected
+              ? accent.withValues(alpha: 0.25)
+              : Colors.white10,
+          border: Border.all(
+            color: isSelected ? accent : Colors.white24,
+            width: isSelected ? 2 : 1,
+          ),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            // The choice's pictogram.
+            Icon(icon, size: 26, color: Colors.white),
+            const SizedBox(height: 4),
+            // The choice's name, one line, centred.
+            Text(
+              label,
+              style: const TextStyle(fontSize: 12, color: Colors.white),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // The Effects panel: the SELECTED clip's one visual effect, as a
+  // grid of name cards (icon + name) in the Filters library's
+  // 3-column shape — no live previews here (the filters are the
+  // preview showcase), just big clear cards. The applied effect's
+  // card carries the accent outline, like every library choice.
+  // Capped scroll like the other tall panels.
+  Widget _buildEffectsPanel() {
+    // The clip the effect applies to.
+    final selected = _state.selectedClip;
+    // No selection: say so instead of showing dead cards.
+    if (selected == null) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _panelHeader('Effects'),
+          const Text('Select a clip on the timeline first.'),
+        ],
+      );
+    }
+    // The theme accent, used to mark the applied effect's card.
+    final accent = Theme.of(context).colorScheme.primary;
+    // The most height the panel content may take (the same maths
+    // as the Filters panel).
+    final maxPanelHeight = MediaQuery.sizeOf(context).height - 312;
+
+    // One pictogram per effect, in enum order.
+    const icons = {
+      ClipEffect.none: Icons.block,
+      ClipEffect.vignette: Icons.vignette,
+      ClipEffect.mirror: Icons.flip,
+      ClipEffect.negative: Icons.invert_colors,
+      ClipEffect.softBlur: Icons.blur_on,
+      ClipEffect.extraSharp: Icons.details,
+      ClipEffect.slowZoom: Icons.zoom_in,
+    };
+
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight: maxPanelHeight < 200 ? 200 : maxPanelHeight,
+      ),
+      child: SingleChildScrollView(
+        // A key so tests can address this scroll view directly.
+        key: const ValueKey<String>('effects-panel-scroll'),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _panelHeader('Effects'),
+            // Which clip this effect belongs to.
+            Text(
+              'Selected: ${selected.fileName}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            const SizedBox(height: 8),
+            // The effect cards: one per effect, 3 to a row.
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate:
+                  const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                crossAxisSpacing: 8,
+                mainAxisSpacing: 8,
+                childAspectRatio: 1.3,
+              ),
+              itemCount: ClipEffect.values.length,
+              itemBuilder: (context, index) {
+                // The effect this card stands for.
+                final effect = ClipEffect.values[index];
+                return _libraryCard(
+                  icon: icons[effect]!,
+                  label: effect.label,
+                  isSelected: effect == selected.effect,
+                  accent: accent,
+                  onTap: () => _state.setEffect(selected.id, effect),
+                );
+              },
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -1286,47 +1659,86 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   // The Transition panel: the project's one transition kind, applied
-  // at EVERY join between clips. A horizontal row of choice chips in
-  // the Filters panel's style (a key addresses the row in tests),
-  // plus one plain line saying where the choice applies, so nobody
-  // wonders whether it is per-clip.
+  // at EVERY join between clips, as a grid of visual cards (a
+  // pictogram + the kind's name) in the library's shared card shape
+  // — the old text chip row was part of the "dead panels" verdict.
+  // Plus one plain line saying where the choice applies, so nobody
+  // wonders whether it is per-clip. Fourteen cards make this a tall
+  // panel, so it gets the capped scroll like the others.
   Widget _buildTransitionPanel() {
     // The kind currently stored on the project.
     final current = _state.project.transition;
-    // The theme accent, used to mark the chosen chip.
+    // The theme accent, used to mark the chosen card.
     final accent = Theme.of(context).colorScheme.primary;
+    // The most height the panel content may take (the same maths
+    // as the Filters panel).
+    final maxPanelHeight = MediaQuery.sizeOf(context).height - 312;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _panelHeader('Transition'),
-        // The kind row: one chip per transition, sideways scrolling
-        // so all ten kinds fit the panel's width.
-        SizedBox(
-          height: 44,
-          child: ListView.separated(
-            // A key so tests can address this row directly, like the
-            // Filters panel's preset row.
-            key: const ValueKey<String>('transition-choices'),
-            scrollDirection: Axis.horizontal,
-            itemCount: TransitionKind.values.length,
-            separatorBuilder: (_, _) => const SizedBox(width: 8),
-            itemBuilder: (context, index) {
-              // The kind this chip stands for.
-              final kind = TransitionKind.values[index];
-              return ChoiceChip(
-                label: Text(kind.label),
-                selected: kind == current,
-                selectedColor: accent.withValues(alpha: 0.35),
-                onSelected: (_) => _state.setTransition(kind),
-              );
-            },
-          ),
+    // One pictogram per kind, in enum order: arrows for the wipes
+    // and slides (direction = the way the new clip travels), a ring
+    // and a disc for the circles, a grid for the pixel break-up.
+    const icons = {
+      TransitionKind.none: Icons.block,
+      TransitionKind.dissolve: Icons.gradient,
+      TransitionKind.fadeBlack: Icons.dark_mode,
+      TransitionKind.slideLeft: Icons.arrow_back,
+      TransitionKind.wipeLeft: Icons.keyboard_arrow_left,
+      TransitionKind.wipeRight: Icons.keyboard_arrow_right,
+      TransitionKind.slideRight: Icons.arrow_forward,
+      TransitionKind.circleOpen: Icons.radio_button_unchecked,
+      TransitionKind.fadeWhite: Icons.light_mode,
+      TransitionKind.pixelize: Icons.grid_view,
+      TransitionKind.circleClose: Icons.circle,
+      TransitionKind.wipeUp: Icons.keyboard_arrow_up,
+      TransitionKind.slideDown: Icons.arrow_downward,
+      TransitionKind.zoomIn: Icons.zoom_in,
+    };
+
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight: maxPanelHeight < 200 ? 200 : maxPanelHeight,
+      ),
+      child: SingleChildScrollView(
+        // A key so tests can address this scroll view directly.
+        key: const ValueKey<String>('transition-panel-scroll'),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _panelHeader('Transition'),
+            // The kind cards: one per transition, 3 to a row. A
+            // key on the wrapper so tests can address the library.
+            SizedBox(
+              key: const ValueKey<String>('transition-choices'),
+              child: GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate:
+                    const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 3,
+                  crossAxisSpacing: 8,
+                  mainAxisSpacing: 8,
+                  childAspectRatio: 1.3,
+                ),
+                itemCount: TransitionKind.values.length,
+                itemBuilder: (context, index) {
+                  // The kind this card stands for.
+                  final kind = TransitionKind.values[index];
+                  return _libraryCard(
+                    icon: icons[kind]!,
+                    label: kind.label,
+                    isSelected: kind == current,
+                    accent: accent,
+                    onTap: () => _state.setTransition(kind),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 4),
+            // Where the choice applies, in plain words.
+            const Text('Applies between all clips'),
+          ],
         ),
-        const SizedBox(height: 4),
-        // Where the choice applies, in plain words.
-        const Text('Applies between all clips'),
-      ],
+      ),
     );
   }
 
@@ -1425,18 +1837,20 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
             const SizedBox(height: 6),
-            // Style: how the letters are drawn — plain, on a solid
-            // bar, or with a drop shadow.
-            SegmentedButton<TitleStyle>(
-              segments: const [
-                ButtonSegment(value: TitleStyle.plain, label: Text('Plain')),
-                ButtonSegment(value: TitleStyle.solidBar, label: Text('Bar')),
-                ButtonSegment(
-                    value: TitleStyle.shadow, label: Text('Shadow')),
-              ],
-              selected: {title.style},
-              onSelectionChanged: (s) => _state.setTitle(
-                _state.project.title.copyWith(style: s.first),
+            // Style: how the letters are drawn — LIVE preview
+            // chips, one per style, each showing a small sample of
+            // the title (the word "Title" while the field is
+            // empty) rendered by the title PNG renderer in that
+            // style and the currently chosen colour, so the user
+            // picks by seeing. Tapping a chip stores the style.
+            _TitleStylePreviews(
+              renderer: _titleRenderer,
+              sampleText:
+                  title.text.trim().isEmpty ? 'Title' : title.text,
+              color: title.color,
+              selected: title.style,
+              onSelected: (style) => _state.setTitle(
+                _state.project.title.copyWith(style: style),
               ),
             ),
             const SizedBox(height: 6),
@@ -1474,6 +1888,205 @@ class _HomeScreenState extends State<HomeScreen> {
                         _state.setTitle(const TitleSettings());
                       },
                 child: const Text('Clear'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // The Sticker panel: the project's ONE sticker, in two groups —
+  // the emoji grid and the graphic "Badges" (LIKE / SUBSCRIBE /
+  // SHARE pills, drawn by the same PNG renderer as the title).
+  // Choosing in either group replaces the other group's choice:
+  // one sticker per project. Under the grids, the same position /
+  // size / timing choices the title has, in the same segmented
+  // style, and a Remove button that clears the sticker. A tall
+  // panel, so it gets the capped scroll like the others.
+  Widget _buildStickerPanel() {
+    // The sticker currently stored on the project.
+    final sticker = _state.project.sticker;
+    // The theme accent, used to mark the chosen cell.
+    final accent = Theme.of(context).colorScheme.primary;
+    // The most height the panel content may take (the same maths
+    // as the Text panel).
+    final maxPanelHeight = MediaQuery.sizeOf(context).height - 312;
+
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxHeight: maxPanelHeight < 200 ? 200 : maxPanelHeight,
+      ),
+      child: SingleChildScrollView(
+        // A key so tests can address this scroll view directly.
+        key: const ValueKey<String>('sticker-panel-scroll'),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _panelHeader('Sticker'),
+            // The emoji group label.
+            const Text(
+              'Emoji',
+              style: TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 6),
+            // The emoji grid: one tappable glyph per cell, 6 to a
+            // row. The chosen one carries the accent outline (and
+            // only while no badge is chosen — one sticker total).
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate:
+                  const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 6,
+                crossAxisSpacing: 6,
+                mainAxisSpacing: 6,
+                childAspectRatio: 1,
+              ),
+              itemCount: stickerEmojiChoices.length,
+              itemBuilder: (context, index) {
+                // The emoji this cell stands for.
+                final emoji = stickerEmojiChoices[index];
+                // True when this emoji is the project's sticker.
+                final isSelected =
+                    sticker.badge == null && sticker.emoji == emoji;
+                return InkWell(
+                  onTap: () => _state.setSticker(
+                    sticker.copyWith(emoji: emoji, clearBadge: true),
+                  ),
+                  borderRadius: BorderRadius.circular(8),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: isSelected
+                          ? accent.withValues(alpha: 0.25)
+                          : Colors.white10,
+                      border: Border.all(
+                        color: isSelected ? accent : Colors.white24,
+                        width: isSelected ? 2 : 1,
+                      ),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Center(
+                      child: Text(
+                        emoji,
+                        style: const TextStyle(fontSize: 24),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+            const SizedBox(height: 10),
+            // The badges group label.
+            const Text(
+              'Badges',
+              style: TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 6),
+            // The badge grid: one pill per badge, drawn here in the
+            // badge's own colour with its words in bold white — a
+            // faithful preview of the PNG the export will draw.
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate:
+                  const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                crossAxisSpacing: 8,
+                mainAxisSpacing: 8,
+                childAspectRatio: 1.9,
+              ),
+              itemCount: StickerBadge.values.length,
+              itemBuilder: (context, index) {
+                // The badge this pill stands for.
+                final badge = StickerBadge.values[index];
+                // True when this badge is the project's sticker.
+                final isSelected = sticker.badge == badge;
+                return InkWell(
+                  onTap: () => _state.setSticker(
+                    sticker.copyWith(emoji: '', badge: badge),
+                  ),
+                  borderRadius: BorderRadius.circular(999),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: Color(badge.argb),
+                      border: Border.all(
+                        color: isSelected ? accent : Colors.transparent,
+                        width: 2,
+                      ),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Center(
+                      child: Text(
+                        badge.text,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+            const SizedBox(height: 6),
+            // Position: where the sticker sits on the frame.
+            SegmentedButton<TitlePosition>(
+              segments: const [
+                ButtonSegment(value: TitlePosition.top, label: Text('Top')),
+                ButtonSegment(
+                    value: TitlePosition.center, label: Text('Center')),
+                ButtonSegment(
+                    value: TitlePosition.bottom, label: Text('Bottom')),
+              ],
+              selected: {sticker.position},
+              onSelectionChanged: (s) => _state.setSticker(
+                _state.project.sticker.copyWith(position: s.first),
+              ),
+            ),
+            const SizedBox(height: 6),
+            // Size: how big the sticker is drawn.
+            SegmentedButton<TitleSize>(
+              segments: const [
+                ButtonSegment(value: TitleSize.small, label: Text('Small')),
+                ButtonSegment(
+                    value: TitleSize.medium, label: Text('Medium')),
+                ButtonSegment(value: TitleSize.large, label: Text('Large')),
+              ],
+              selected: {sticker.size},
+              onSelectionChanged: (s) => _state.setSticker(
+                _state.project.sticker.copyWith(size: s.first),
+              ),
+            ),
+            const SizedBox(height: 6),
+            // Timing: how long the sticker stays on screen.
+            SegmentedButton<TitleTiming>(
+              segments: const [
+                ButtonSegment(
+                    value: TitleTiming.wholeVideo,
+                    label: Text('Whole video')),
+                ButtonSegment(
+                    value: TitleTiming.first3s, label: Text('First 3s')),
+                ButtonSegment(
+                    value: TitleTiming.first5s, label: Text('First 5s')),
+              ],
+              selected: {sticker.timing},
+              onSelectionChanged: (s) => _state.setSticker(
+                _state.project.sticker.copyWith(timing: s.first),
+              ),
+            ),
+            // Remove: back to no sticker at all (default choices
+            // too). Greyed out when there is no sticker.
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: sticker.hasSticker
+                    ? () => _state.setSticker(const StickerSettings())
+                    : null,
+                child: const Text('Remove sticker'),
               ),
             ),
           ],
@@ -1607,6 +2220,42 @@ class _HomeScreenState extends State<HomeScreen> {
               'Off = the finished video keeps only the music '
               '(or silence if no music).',
             ),
+            // Music fades: the music eases in over its first second
+            // and/or out over its last second instead of starting
+            // and stopping dead. The boxes only work while a music
+            // file is chosen — a fade with no music would be a dead
+            // control (the volume slider's lesson above). Each tile
+            // sits in its own transparent Material: the panel shell
+            // paints a DecoratedBox background, and a ListTile over
+            // a coloured DecoratedBox loses its ink (Flutter asserts
+            // on exactly that) — the Material gives the tile its own
+            // surface to paint on.
+            Material(
+              type: MaterialType.transparency,
+              child: CheckboxListTile(
+                value: audio.musicFadeIn,
+                onChanged: audio.hasMusic
+                    ? (v) => _state.setMusicFadeIn(v ?? false)
+                    : null,
+                title: const Text('Fade music in (1 second)'),
+                controlAffinity: ListTileControlAffinity.leading,
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+              ),
+            ),
+            Material(
+              type: MaterialType.transparency,
+              child: CheckboxListTile(
+                value: audio.musicFadeOut,
+                onChanged: audio.hasMusic
+                    ? (v) => _state.setMusicFadeOut(v ?? false)
+                    : null,
+                title: const Text('Fade music out (1 second)'),
+                controlAffinity: ListTileControlAffinity.leading,
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+              ),
+            ),
           ],
         ),
       ),
@@ -1706,7 +2355,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // The tool line: ONE horizontal row of big icon+label buttons, fixed
   // at the bottom of the screen, CapCut style. The row scrolls sideways
-  // when the phone is too narrow for all fourteen tools at once.
+  // when the phone is too narrow for all sixteen tools at once.
   Widget _buildToolLine() {
     // The project and selection, for enabling/disabling tools.
     final project = _state.project;
@@ -1805,6 +2454,15 @@ class _HomeScreenState extends State<HomeScreen> {
               onPressed:
                   busy ? null : () => _togglePanel(_ToolPanel.filters),
             ),
+            // Effects: opens the per-clip effect cards (vignette,
+            // mirror, slow zoom, ...) for the selected clip.
+            _toolButton(
+              icon: const Icon(Icons.auto_fix_high, size: 26),
+              label: 'Effects',
+              selected: _openPanel == _ToolPanel.effects,
+              onPressed:
+                  busy ? null : () => _togglePanel(_ToolPanel.effects),
+            ),
             // Speed: opens the speed choices for the selected clip.
             _toolButton(
               icon: const Icon(Icons.speed, size: 26),
@@ -1828,6 +2486,15 @@ class _HomeScreenState extends State<HomeScreen> {
               selected: _openPanel == _ToolPanel.text,
               onPressed:
                   busy ? null : () => _togglePanel(_ToolPanel.text),
+            ),
+            // Sticker: opens the sticker grids (emoji + badges) with
+            // the sticker's position / size / timing choices.
+            _toolButton(
+              icon: const Icon(Icons.emoji_emotions_outlined, size: 26),
+              label: 'Sticker',
+              selected: _openPanel == _ToolPanel.sticker,
+              onPressed:
+                  busy ? null : () => _togglePanel(_ToolPanel.sticker),
             ),
             // Audio: opens the background music panel (file + volume
             // + the video-sound mute switch).
@@ -1860,8 +2527,10 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   // One tool-line button: a big icon over a short label, in a fixed
-  // width so the row reads evenly. The open tool is highlighted with
-  // the accent colour so the user sees which panel is theirs.
+  // width so the row reads evenly. The open tool is marked CapCut /
+  // Edits style (Wave R1): its icon sits on an accent-tinted pill and
+  // its label takes the accent colour, so the user sees which panel
+  // is theirs at a glance. Disabled tools keep their greyed look.
   Widget _toolButton({
     required Widget icon,
     required String label,
@@ -1886,18 +2555,588 @@ class _HomeScreenState extends State<HomeScreen> {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            // The tool's icon (or a spinner for the importing state).
-            IconTheme(data: IconThemeData(color: fg), child: icon),
+            // The tool's icon (or a spinner for the importing state),
+            // on the accent pill while its panel is open, on nothing
+            // otherwise — the pill is wide and short, like the
+            // selection pills in CapCut and Edits.
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              decoration: BoxDecoration(
+                color: selected
+                    ? accent.withValues(alpha: 0.25)
+                    : Colors.transparent,
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: IconTheme(data: IconThemeData(color: fg), child: icon),
+            ),
             const SizedBox(height: 4),
             // The tool's name — always visible, never icon-only.
             Text(
               label,
-              style: TextStyle(fontSize: 12, color: fg),
+              style: TextStyle(fontSize: 11, color: fg),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+// One timeline card (Wave R1): a filmstrip when the clip's still
+// frames have been extracted, the plain name + length card until
+// then — and permanently when extraction yields nothing.
+//
+// The card owns its frame loading: it asks the ThumbnailService for
+// its clip's frames when it appears (and again when the clip's trim
+// window changes, since a re-trim shows different frames), and
+// swaps the icon content for the filmstrip when they arrive. The
+// service caches on disk and never throws, so a failed extraction
+// simply leaves the icon card in place.
+class _TimelineCard extends StatefulWidget {
+  const _TimelineCard({
+    required this.clip,
+    required this.index,
+    required this.isSelected,
+    required this.accent,
+    required this.thumbnails,
+    required this.onTap,
+  });
+
+  // The clip this card stands for.
+  final Clip clip;
+
+  // The clip's position on the timeline (shown as "1.", "2.", … on
+  // the icon card).
+  final int index;
+
+  // True when this card is the selected clip (accent outline).
+  final bool isSelected;
+
+  // The theme accent, for the selection outline.
+  final Color accent;
+
+  // The frame extractor (the screen's shared service).
+  final ThumbnailService thumbnails;
+
+  // Tapping the card selects its clip.
+  final VoidCallback onTap;
+
+  @override
+  State<_TimelineCard> createState() => _TimelineCardState();
+}
+
+class _TimelineCardState extends State<_TimelineCard> {
+  // The extracted frames, oldest first. Null = not loaded yet (the
+  // icon card shows); an empty list = extraction yielded nothing
+  // (the icon card stays for good); a non-empty list = filmstrip.
+  List<File>? _frames;
+
+  // The clip + trim window the current load belongs to, so a late
+  // answer for an old window never overwrites a newer card state.
+  String _loadKey = '';
+
+  // The identity of one load: the clip id plus both trim ends. A
+  // re-trim replaces the Clip object but keeps the id, so the trim
+  // ends are what actually change the frames.
+  String _keyFor(Clip clip) =>
+      '${clip.id}|${clip.trimStart.inMicroseconds}|'
+      '${clip.trimEnd.inMicroseconds}';
+
+  @override
+  void initState() {
+    super.initState();
+    // Start pulling this clip's frames right away.
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(_TimelineCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A different clip (or the same clip re-trimmed): the frames on
+    // show belong to the old window — load the new one's.
+    if (_keyFor(widget.clip) != _loadKey) _load();
+  }
+
+  // Asks the service for the current clip's frames and, when they
+  // arrive, swaps the card to the filmstrip (or settles it on the
+  // icon card when the answer is empty).
+  void _load() {
+    // Remember which window this load answers for.
+    final key = _keyFor(widget.clip);
+    _loadKey = key;
+    // Back to "not loaded yet" while the new window's frames come.
+    _frames = null;
+    widget.thumbnails.thumbnailsFor(widget.clip).then((files) {
+      // A newer load (or a disposed card) makes this answer stale.
+      if (!mounted || _loadKey != key) return;
+      setState(() => _frames = files);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // The frames, when the load has finished with some.
+    final frames = _frames;
+    // True when the filmstrip should show.
+    final hasFrames = frames != null && frames.isNotEmpty;
+    return InkWell(
+      onTap: widget.onTap,
+      child: Container(
+        // Fixed card size: the strip's height, the width every card
+        // has always had (frames crop to fill, however long the
+        // clip is).
+        width: 120,
+        height: 84,
+        decoration: BoxDecoration(
+          color: widget.isSelected
+              ? widget.accent.withValues(alpha: 0.25)
+              : Colors.white10,
+          border: Border.all(
+            color: widget.isSelected ? widget.accent : Colors.white24,
+            width: widget.isSelected ? 2 : 1,
+          ),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: hasFrames
+            ? _buildFilmstrip(frames)
+            : _buildIconContent(),
+      ),
+    );
+  }
+
+  // The filmstrip: the frames laid side by side filling the whole
+  // card (hairline gaps between them, like frames of film), with
+  // the clip's used length on a small dark chip at the bottom-right.
+  Widget _buildFilmstrip(List<File> frames) {
+    return ClipRRect(
+      // Just inside the card's own rounding, so the frames' corners
+      // follow the card's shape.
+      borderRadius: BorderRadius.circular(6),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // The frames themselves, each cropped to fill its share.
+          Row(
+            children: [
+              for (var i = 0; i < frames.length; i++) ...[
+                // A hairline between neighbouring frames.
+                if (i > 0) const SizedBox(width: 1),
+                Expanded(
+                  child: Image.file(
+                    frames[i],
+                    fit: BoxFit.cover,
+                    // A frame file that vanished or cannot decode
+                    // shows as plain dark card, never an error box.
+                    errorBuilder: (_, _, _) =>
+                        const ColoredBox(color: Colors.black26),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          // The used length, bottom-right, on its dark chip so it
+          // stays readable over bright frames.
+          Positioned(
+            right: 4,
+            bottom: 4,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.65),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Text(
+                formatDuration(widget.clip.effectiveDuration),
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // The plain card (loading, or extraction yielded nothing): order
+  // number + file name at the top, the used length at the bottom —
+  // exactly the card the timeline has always shown.
+  Widget _buildIconContent() {
+    // The clip this card stands for.
+    final clip = widget.clip;
+    return Padding(
+      padding: const EdgeInsets.all(8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Order number + file name (two lines at most).
+          Text(
+            '${widget.index + 1}. ${clip.fileName}',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 12),
+          ),
+          const Spacer(),
+          // The clip's used length.
+          Text(
+            formatDuration(clip.effectiveDuration),
+            style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// One tile of the Filters panel's visual preset library (the
+// library wave): the selected clip's own frame with this tile's
+// preset applied, the preset's name on a dark bar at the tile's
+// bottom, rounded corners, and an accent outline while the preset
+// is the project's applied one — the presentation from the owner's
+// CapCut screenshots. The FIRST tile ("None") is special: a plain
+// dark tile with a no-entry mark, and tapping it clears the grade.
+//
+// The tile owns its preview loading, like the timeline card owns
+// its frames: it asks the FilterPreviewService when it appears
+// (and again when the clip or its trim window changes), showing a
+// name-only tile until the graded picture lands — and forever when
+// no preview can be made (no clip, a failed render). Applying a
+// preset never waits for its preview.
+class _FilterPresetTile extends StatefulWidget {
+  const _FilterPresetTile({
+    required this.preset,
+    required this.clip,
+    required this.previews,
+    required this.isSelected,
+    required this.accent,
+    required this.onTap,
+  });
+
+  // The preset this tile stands for.
+  final VideoFilterPreset preset;
+
+  // The clip whose frame the preview grades (null = no clip, so no
+  // preview is possible and the tile is name-only).
+  final Clip? clip;
+
+  // The preview renderer (the screen's shared service).
+  final FilterPreviewService previews;
+
+  // True when this preset is the project's applied grade.
+  final bool isSelected;
+
+  // The theme accent, for the selection outline.
+  final Color accent;
+
+  // Tapping the tile applies (or, for None, clears) the preset.
+  final VoidCallback onTap;
+
+  @override
+  State<_FilterPresetTile> createState() => _FilterPresetTileState();
+}
+
+class _FilterPresetTileState extends State<_FilterPresetTile> {
+  // The rendered preview picture. Null = not loaded yet, or no
+  // preview could be made — the tile shows its name-only look.
+  File? _preview;
+
+  // The clip + trim + preset the current load belongs to, so a
+  // late answer for an old state never overwrites a newer tile.
+  String _loadKey = '';
+
+  // The identity of one load: the clip and both trim ends (a
+  // re-trim shows a different frame) plus the preset itself.
+  String _keyFor(Clip? clip) => clip == null
+      ? 'noclip|${widget.preset.name}'
+      : '${clip.id}|${clip.trimStart.inMicroseconds}|'
+          '${clip.trimEnd.inMicroseconds}|${widget.preset.name}';
+
+  @override
+  void initState() {
+    super.initState();
+    // Start pulling this tile's preview right away.
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(_FilterPresetTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A different clip (or the same clip re-trimmed): the picture
+    // on show belongs to the old frame — load the new one.
+    if (_keyFor(widget.clip) != _loadKey) _load();
+  }
+
+  // Asks the service for the current preview and swaps it in when
+  // it lands. The None tile never asks (its look is the dark tile
+  // itself), and neither does a tile with no clip to grade.
+  void _load() {
+    // Remember which state this load answers for.
+    final key = _keyFor(widget.clip);
+    _loadKey = key;
+    // Back to "not loaded yet" while the new preview comes.
+    _preview = null;
+    // The two no-preview cases settle immediately.
+    final clip = widget.clip;
+    if (clip == null || widget.preset == VideoFilterPreset.none) return;
+    widget.previews.previewFor(clip, widget.preset).then((file) {
+      // A newer load (or a disposed tile) makes this answer stale.
+      if (!mounted || _loadKey != key) return;
+      setState(() => _preview = file);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // The preset this tile stands for.
+    final preset = widget.preset;
+    // The rendered preview, when one has landed.
+    final preview = _preview;
+    return InkWell(
+      onTap: widget.onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        decoration: BoxDecoration(
+          // The None tile is plain dark; the others sit on the
+          // panel's neutral fill until (and unless) their picture
+          // covers them.
+          color: preset == VideoFilterPreset.none
+              ? Colors.black38
+              : Colors.white10,
+          border: Border.all(
+            color: widget.isSelected ? widget.accent : Colors.white24,
+            width: widget.isSelected ? 2 : 1,
+          ),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: ClipRRect(
+          // The picture and the name bar follow the tile's rounding.
+          borderRadius: BorderRadius.circular(9),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              // The graded frame itself, cropped to fill the tile.
+              if (preview != null)
+                Image.file(
+                  preview,
+                  fit: BoxFit.cover,
+                  // A preview file that vanished or cannot decode
+                  // shows as the plain tile, never an error box.
+                  errorBuilder: (_, _, _) =>
+                      const ColoredBox(color: Colors.white10),
+                ),
+              // The None tile's no-entry mark, centred.
+              if (preset == VideoFilterPreset.none)
+                const Center(
+                  child: Icon(Icons.block, size: 30, color: Colors.white54),
+                ),
+              // The name bar: the preset's name on a dark strip at
+              // the tile's bottom (CapCut's card presentation).
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                  color: Colors.black.withValues(alpha: 0.65),
+                  child: Text(
+                    preset.label,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// The Text panel's style choices as LIVE preview chips: one chip
+// per title style, each showing a small sample of the title — the
+// words being edited, or "Title" while the field is empty —
+// rendered by the title PNG renderer in that style and the
+// currently chosen colour. The samples re-render whenever the
+// words or the colour change, so what the chip shows is what the
+// export will draw. Until a sample lands (and if one fails), the
+// chip shows the words as plain text — it is never blank, and
+// tapping it works from the first moment.
+class _TitleStylePreviews extends StatefulWidget {
+  const _TitleStylePreviews({
+    required this.renderer,
+    required this.sampleText,
+    required this.color,
+    required this.selected,
+    required this.onSelected,
+  });
+
+  // The PNG renderer the export itself uses.
+  final TitlePngRenderer renderer;
+
+  // The words to sample (the title's words, or "Title").
+  final String sampleText;
+
+  // The title colour the samples are drawn in.
+  final TitleColor color;
+
+  // The style currently stored on the project (outlined chip).
+  final TitleStyle selected;
+
+  // Tapping a chip chooses its style.
+  final ValueChanged<TitleStyle> onSelected;
+
+  @override
+  State<_TitleStylePreviews> createState() => _TitleStylePreviewsState();
+}
+
+class _TitleStylePreviewsState extends State<_TitleStylePreviews> {
+  // The rendered sample PNG path per style (absent = still
+  // rendering, or the render failed and the text stand-in stays).
+  final Map<TitleStyle, String> _paths = {};
+
+  // The render inputs the current samples belong to: the words +
+  // the colour. A change in either re-renders every chip.
+  String _renderKey = '';
+
+  // The identity of one round of renders.
+  String get _key => '${widget.sampleText}|${widget.color.name}';
+
+  @override
+  void initState() {
+    super.initState();
+    // Render the first round of samples right away.
+    _render();
+  }
+
+  @override
+  void didUpdateWidget(_TitleStylePreviews oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // New words or a new colour: the samples on show are stale.
+    if (_key != _renderKey) _render();
+  }
+
+  // Renders one sample per style at a small width, each into its
+  // own temp file, swapping them in as they land.
+  void _render() {
+    // Remember which inputs this round answers for.
+    final key = _key;
+    _renderKey = key;
+    // The old round's samples no longer apply.
+    _paths.clear();
+    for (final style in TitleStyle.values) {
+      widget.renderer
+          .render(
+        settings: TitleSettings(
+          text: widget.sampleText,
+          color: widget.color,
+          style: style,
+          size: TitleSize.medium,
+        ),
+        exportWidth: 360,
+        // One file per style + inputs, so the four renders of a
+        // round never overwrite each other. (The inputs' hash only
+        // needs to separate rounds within a session.)
+        outputPath: '${Directory.systemTemp.path}'
+            '/editor_stylechip_${style.name}_${key.hashCode}.png',
+      )
+          .then((path) {
+        // A newer round (or a disposed panel) makes this stale.
+        if (!mounted || _renderKey != key) return;
+        setState(() => _paths[style] = path);
+      }).catchError((Object _) {
+        // A failed sample just leaves the text stand-in in place.
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // The theme accent, used to outline the chosen style's chip.
+    final accent = Theme.of(context).colorScheme.primary;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final style in TitleStyle.values) ...[
+          // A gap between neighbouring chips.
+          if (style != TitleStyle.values.first)
+            const SizedBox(width: 8),
+          // One chip per style, sharing the row evenly.
+          Expanded(child: _chip(style, accent)),
+        ],
+      ],
+    );
+  }
+
+  // One style's chip: its rendered sample (or the text stand-in)
+  // over the style's name, outlined in the accent while chosen.
+  Widget _chip(TitleStyle style, Color accent) {
+    // True when this style is the project's chosen one.
+    final isSelected = style == widget.selected;
+    // This style's rendered sample, when it has landed.
+    final path = _paths[style];
+    return InkWell(
+      onTap: () => widget.onSelected(style),
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        padding: const EdgeInsets.all(6),
+        decoration: BoxDecoration(
+          color:
+              isSelected ? accent.withValues(alpha: 0.25) : Colors.white10,
+          border: Border.all(
+            color: isSelected ? accent : Colors.white24,
+            width: isSelected ? 2 : 1,
+          ),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Column(
+          children: [
+            // The sample picture, in a fixed-height slot so the
+            // chips line up whatever the style's canvas height.
+            SizedBox(
+              height: 34,
+              child: path != null
+                  ? Image.file(
+                      File(path),
+                      fit: BoxFit.contain,
+                      // A sample that cannot decode shows the
+                      // stand-in instead of an error box.
+                      errorBuilder: (_, _, _) => _standIn(),
+                    )
+                  : _standIn(),
+            ),
+            const SizedBox(height: 2),
+            // The style's name under its sample.
+            Text(style.label, style: const TextStyle(fontSize: 11)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // The stand-in shown while a sample renders (and if it fails):
+  // the sample words as plain bold text — the chip is never blank.
+  Widget _standIn() {
+    return Center(
+      child: Text(
+        widget.sampleText,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontWeight: FontWeight.bold),
       ),
     );
   }
