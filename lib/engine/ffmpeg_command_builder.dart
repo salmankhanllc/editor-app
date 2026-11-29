@@ -15,10 +15,13 @@
 //      picture's shape, padding with black — never stretching), applies
 //      the clip's speed (setpts on video, atempo on audio) when it is not
 //      1x, normalises frame rate / pixel format, applies the project's
-//      colour look (filter preset + adjustments) when one is set, and
-//      normalises audio to 48 kHz stereo. Clips WITHOUT audio get a
-//      generated silent track of the same length, so every clip has
-//      both streams and the joins below can treat them uniformly.
+//      colour look (filter preset + adjustments) when one is set — a
+//      preset below full intensity is blended with the original
+//      picture at that strength — then applies the clip's own effect
+//      when it has one, and normalises audio to 48 kHz stereo. Clips
+//      WITHOUT audio get a generated silent track of the same length,
+//      so every clip has both streams and the joins below can treat
+//      them uniformly.
 //   3. The prepared clips are joined in timeline order. With no
 //      transition chosen this is the plain `concat` join, byte-for-byte
 //      the graph this builder has always produced. With a transition,
@@ -27,20 +30,25 @@
 //      audio mirrors it with `acrossfade`, so picture and sound blend
 //      over the same span and the total shrinks by one transition
 //      length per join.
-//   4. When the project has a title, its PNG (drawn by title_png.dart)
-//      is added as one more looped input and overlaid on the JOINED
-//      video — after the concat/xfade and after the per-segment look —
-//      so the title sits on the final picture whichever join was used.
+//   4. When the project has a title and/or a sticker, their PNGs
+//      (drawn by title_png.dart) are added as looped inputs after the
+//      clips and overlaid on the JOINED video in order — title first,
+//      sticker second — after the concat/xfade and after the
+//      per-segment look, so they sit on the final picture whichever
+//      join was used.
 //   5. When the project has background music (or its own sound is
 //      muted), the joined audio is finished AFTER the join: the clips'
 //      sound is set to its level (zero when muted) and, with music,
 //      mixed with the music file — added as a looped input after the
-//      title PNG and trimmed in the graph to the video's exact
-//      length. With neither music nor mute the graph is exactly the
-//      one this builder has always produced.
+//      overlay PNGs and trimmed in the graph to the video's exact
+//      length, with the music's optional 1-second fade in/out applied
+//      on its branch. With neither music nor mute the graph is
+//      exactly the one this builder has always produced.
 //   6. The result is encoded as H.264 + AAC in an MP4 with faststart
 //      (metadata first, so players start quickly).
 
+import '../models/clip.dart';
+import '../models/clip_effect.dart';
 import '../models/project.dart';
 import '../models/title_settings.dart';
 import '../models/transition.dart';
@@ -60,6 +68,29 @@ class TitleOverlay {
   final TitleTiming timing;
 
   const TitleOverlay({
+    required this.pngPath,
+    required this.position,
+    required this.timing,
+  });
+}
+
+// Everything the builder needs to overlay a sticker: the PNG file
+// the renderer drew (an emoji glyph or a graphic badge — the builder
+// neither knows nor cares which), plus the placement and timing
+// choices from the project's StickerSettings. It rides exactly the
+// same overlay step as the title; when both are present the title
+// goes on first and the sticker over it.
+class StickerOverlay {
+  // Path of the PNG file holding the drawn sticker.
+  final String pngPath;
+
+  // Where on the frame the sticker sits.
+  final TitlePosition position;
+
+  // How long the sticker stays on screen.
+  final TitleTiming timing;
+
+  const StickerOverlay({
     required this.pngPath,
     required this.position,
     required this.timing,
@@ -124,20 +155,28 @@ class FfmpegCommandBuilder {
     return duration;
   }
 
-  // The overlay filter statement that puts the title PNG (input
-  // [pngIndex]) over the joined video stream [vjoined] and names the
-  // result [vout]. x centres the PNG; y follows the position choice —
-  // 6% of the frame height in from the top/bottom edge, or centred.
-  // The timed choices add an enable window over the opening seconds;
-  // wholeVideo adds none, so the title stays to the last frame.
+  // The overlay filter statement that puts one PNG (input
+  // [pngIndex]) over the video stream [inLabel] and names the result
+  // [outLabel]. The title and the sticker share this statement —
+  // only their input indexes, placements and labels differ. x
+  // centres the PNG; y follows the position choice — 6% of the
+  // frame height in from the top/bottom edge, or centred. The
+  // timed choices add an enable window over the opening seconds;
+  // wholeVideo adds none, so the overlay stays to the last frame.
   // shortest=1 is load-bearing: overlay's frame sync otherwise keeps
   // producing frames until the LONGER input ends, and the looped PNG
   // input runs for the pre-transition total length — with transitions
   // the video would grow back by the blended time (verified against
   // the real ffmpeg: 3.97s instead of 3.5s without it).
-  String _titleOverlayStatement(int pngIndex, TitleOverlay title) {
+  String _pngOverlayStatement({
+    required String inLabel,
+    required int pngIndex,
+    required TitlePosition position,
+    required TitleTiming timing,
+    required String outLabel,
+  }) {
     // The vertical placement expression for the chosen position.
-    final y = switch (title.position) {
+    final y = switch (position) {
       TitlePosition.top => 'H*0.06',
       TitlePosition.center => '(H-h)/2',
       TitlePosition.bottom => 'H-h-H*0.06',
@@ -145,13 +184,45 @@ class FfmpegCommandBuilder {
     // The enable window for the chosen timing ('' = always enabled).
     // The quotes are part of the filter syntax: they protect the
     // commas inside between() from the filter-graph parser.
-    final enable = switch (title.timing) {
+    final enable = switch (timing) {
       TitleTiming.wholeVideo => '',
       TitleTiming.first3s => ":enable='between(t,0,3)'",
       TitleTiming.first5s => ":enable='between(t,0,5)'",
     };
-    return '[vjoined][$pngIndex:v]overlay=x=(W-w)/2:y=$y$enable'
-        ':shortest=1[vout]';
+    return '[$inLabel][$pngIndex:v]overlay=x=(W-w)/2:y=$y$enable'
+        ':shortest=1[$outLabel]';
+  }
+
+  // The filter chain (leading comma included) for one clip's
+  // effect, appended to its segment chain right after the filter
+  // step — '' when the clip has no effect, so an effect-free
+  // segment stays byte-identical to the graph this builder has
+  // always produced.
+  //
+  // Slow Zoom is composed here rather than read from the model: its
+  // growth is animated, so the chain is built from the clip's own
+  // length and the canvas size. The picture is scaled UP a little
+  // more on every frame (scale's eval=frame re-reads its size
+  // expressions per frame — crop's size expressions, by contrast,
+  // are read once at setup and cannot animate; verified against
+  // the real ffmpeg), growing to about 130% over the clip, and a
+  // fixed centre crop then brings every frame back to exactly the
+  // canvas size, so the joined video's dimensions never move.
+  String _effectChain(Clip clip, ({int width, int height}) size) {
+    // The clip's chosen effect.
+    final effect = clip.effect;
+    // No effect: the segment chain stays untouched.
+    if (effect == ClipEffect.none) return '';
+    // Slow Zoom: the animated chain, sized to this clip + canvas.
+    if (effect.isSlowZoom) {
+      // The clip's length in the export (the zoom's time span).
+      final span = seconds(clip.effectiveDuration);
+      return ",scale=w='iw*(1+0.3*t/$span)':h='ih*(1+0.3*t/$span)'"
+          ':eval=frame'
+          ',crop=${size.width}:${size.height},setsar=1';
+    }
+    // Every other effect is a fixed chain from the model.
+    return ',${effect.chain}';
   }
 
   // The filter statements that finish the joined audio ([aclip] in,
@@ -182,11 +253,29 @@ class FfmpegCommandBuilder {
     }
     // The clips' sound at its chosen level, ready for mixing.
     statements.add('[aclip]volume=$clipVolume[aclipv]');
+    // The music's fades, appended after its volume when chosen: a
+    // 1-second fade in from the very start, and/or a 1-second fade
+    // out ending exactly with the video. They sit AFTER the atrim,
+    // so the fade-out's start is measured on the already-trimmed
+    // music — it is the fade the listener actually hears at the
+    // end of the finished video. A video of a second or less fades
+    // out from its start (the whole track is one short fade).
+    var fades = '';
+    if (audio.musicFadeIn) {
+      fades += ',afade=t=in:st=0:d=1';
+    }
+    if (audio.musicFadeOut) {
+      // Where the fade out begins: one second before the end.
+      final fadeOutStart = totalEffective > const Duration(seconds: 1)
+          ? totalEffective - const Duration(seconds: 1)
+          : Duration.zero;
+      fades += ',afade=t=out:st=${seconds(fadeOutStart)}:d=1';
+    }
     // The music: the looped input trimmed to the video's exact
-    // length and set to the chosen music volume.
+    // length, set to the chosen music volume, faded as chosen.
     statements.add(
       '[$musicIndex:a]atrim=0:${seconds(totalEffective)}'
-      ',volume=${_volumeText(audio.musicVolume)}[amusic]',
+      ',volume=${_volumeText(audio.musicVolume)}$fades[amusic]',
     );
     // The mix: the clips' sound decides the length (duration=first,
     // so the mix is exactly as long as the joined video's audio),
@@ -201,13 +290,16 @@ class FfmpegCommandBuilder {
 
   // Builds the full ffmpeg argument list for exporting [project] to
   // [outputPath]. The first argument is '-y' (overwrite the output).
-  // [title] carries the drawn title PNG when the project has a title.
+  // [title] carries the drawn title PNG when the project has a title;
+  // [sticker] the drawn sticker PNG when it has a sticker. The two
+  // are independent — either, both or neither may be present.
   // Throws ArgumentError when the project has no clips — the UI disables
   // Export in that case, and this guard keeps the engine honest too.
   List<String> build({
     required Project project,
     required String outputPath,
     TitleOverlay? title,
+    StickerOverlay? sticker,
   }) {
     if (project.clips.isEmpty) {
       throw ArgumentError('Cannot export a project with no clips.');
@@ -242,11 +334,22 @@ class FfmpegCommandBuilder {
         ..addAll(['-i', title.pngPath]);
     }
 
+    // The sticker PNG becomes the input right after the title PNG
+    // (or right after the clips when there is no title), looped the
+    // same way — the overlays chain in step 4 read the two inputs
+    // in exactly this order.
+    if (sticker != null) {
+      args
+        ..addAll(['-loop', '1'])
+        ..addAll(['-t', seconds(project.totalDuration)])
+        ..addAll(['-i', sticker.pngPath]);
+    }
+
     // The project's background-audio choices (music file + levels).
     final audio = project.audio;
 
-    // The music file becomes the input right after the title PNG (or
-    // right after the clips when there is no title), looped forever:
+    // The music file becomes the input right after the overlay PNGs
+    // (or right after the clips when there are none), looped forever:
     // the filter graph trims the loop to the video's exact length, so
     // a short song covers a long video and a long song is cut short.
     if (audio.hasMusic) {
@@ -256,9 +359,16 @@ class FfmpegCommandBuilder {
     }
 
     // The music input's index in the command, used by its filter
-    // chain below: one past the clips, plus one when the title PNG
-    // input sits between the clips and the music.
-    final musicIndex = project.clips.length + (title != null ? 1 : 0);
+    // chain below: one past the clips, plus one for each overlay
+    // PNG input sitting between the clips and the music.
+    final musicIndex = project.clips.length +
+        (title != null ? 1 : 0) +
+        (sticker != null ? 1 : 0);
+
+    // True when any overlay still has to be laid over the joined
+    // video: the joins then hand their video out as [vjoined] and
+    // step 4's overlay chain produces the final [vout].
+    final hasOverlay = title != null || sticker != null;
 
     // The finished video's exact length: the clips' total, minus one
     // transition length per join when transitions apply. The music
@@ -278,10 +388,21 @@ class FfmpegCommandBuilder {
     // [aclip] when finishing applies, otherwise the final [aout].
     final joinedAudioLabel = finishAudio ? 'aclip' : 'aout';
 
-    // The project's colour look as one filter chain (null when the
-    // project has no preset and neutral sliders — then segments stay
-    // exactly as they were before filters existed).
-    final lookChain = project.filter.ffmpegChain;
+    // The project's colour look, in the pieces the segment chains
+    // compose: the whole chain for the plain path (null when the
+    // project has no preset and neutral adjustments — then segments
+    // stay exactly as they were before filters existed), and the
+    // preset / adjustment chains separately for the intensity blend.
+    final look = project.filter;
+    final lookChain = look.ffmpegChain;
+    final presetChain = look.presetChain;
+    final adjustChain = look.adjustChain;
+    // True when the preset must be BLENDED with the original
+    // picture instead of applied outright: a preset is chosen and
+    // the intensity sits below full. At full intensity (or with no
+    // preset) the plain path below produces exactly the chain this
+    // builder has always produced.
+    final blendLook = presetChain != null && look.intensity < 1;
 
     // Step 2: the per-segment filter chains.
     final filter = StringBuffer();
@@ -293,23 +414,48 @@ class FfmpegCommandBuilder {
           clip.speed != 1 ? ',setpts=PTS/${_speedText(clip.speed)}' : '';
       final atempo =
           clip.speed != 1 ? ',atempo=${_speedText(clip.speed)}' : '';
-      // The colour look, appended to this segment's video chain when
-      // the project has one — exactly once per segment.
-      final look = lookChain != null ? ',$lookChain' : '';
       // When transitions are on, xfade also demands one shared
       // timebase on every segment: settb=AVTB at the very end of the
       // video chain normalises it. With plain cuts the chain is left
       // exactly as it has always been.
       final settb = fade != null ? ',settb=AVTB' : '';
-      // Video: fit into the canvas without distortion, pad black, apply
-      // speed, normalise so every clip has identical stream properties,
-      // then apply the project's colour look.
-      filter.write(
-        '[$i:v]scale=${size.width}:${size.height}'
-        ':force_original_aspect_ratio=decrease'
-        ',pad=${size.width}:${size.height}:(ow-iw)/2:(oh-ih)/2:color=black'
-        ',setsar=1$setpts,fps=30,format=yuv420p$look$settb[v$i];',
-      );
+      // This clip's effect chain ('' when it has none), applied
+      // after the colour look — the filter step — in both paths.
+      final effect = _effectChain(clip, size);
+      // The part of the video chain every path shares: fit into the
+      // canvas without distortion, pad black, apply speed, normalise
+      // so every clip has identical stream properties.
+      final base = '[$i:v]scale=${size.width}:${size.height}'
+          ':force_original_aspect_ratio=decrease'
+          ',pad=${size.width}:${size.height}:(ow-iw)/2:(oh-ih)/2:color=black'
+          ',setsar=1$setpts,fps=30,format=yuv420p';
+      if (blendLook) {
+        // The intensity blend: the normalised picture splits in two
+        // — the preset chain grades one branch, the other stays the
+        // original — and blend mixes them at the chosen strength.
+        // The branch order is load-bearing and was verified against
+        // the real ffmpeg: blend's normal mode lays its SECOND
+        // input under its first at (1 - all_opacity), so the GRADED
+        // branch goes first and all_opacity is the intensity itself
+        // (1 = fully graded, 0 = fully original, 0.5 = halfway).
+        // The hand adjustments then apply AFTER the blend, in full,
+        // exactly as they compose after the preset on the plain
+        // path; the clip's effect and the timebase follow.
+        filter.write(
+          '$base,split=2[org$i][grd$i];'
+          '[grd$i]$presetChain[prs$i];'
+          '[prs$i][org$i]blend=all_mode=normal'
+          ':all_opacity=${_volumeText(look.intensity)}'
+          '${adjustChain != null ? ',$adjustChain' : ''}'
+          '$effect$settb[v$i];',
+        );
+      } else {
+        // The plain path: the project's colour look appended to the
+        // segment's video chain when the project has one — exactly
+        // once per segment — then the clip's effect.
+        final lookPart = lookChain != null ? ',$lookChain' : '';
+        filter.write('$base$lookPart$effect$settb[v$i];');
+      }
       // Audio: real track normalised (and tempo-shifted with the
       // video), or generated silence of exactly the clip's trim length
       // when the source has no audio — tempo-shifted too, so a silent
@@ -333,10 +479,10 @@ class FfmpegCommandBuilder {
     final joins = <String>[];
     if (fade == null) {
       // Plain cuts: interleave the prepared [v][a] pairs in timeline
-      // order into one concat. With no title and no audio finishing
+      // order into one concat. With no overlay and no audio finishing
       // this writes [vout][aout] directly — the exact graph this
-      // builder has always produced. With a title the video leaves
-      // as [vjoined] so the overlay statement below can consume it;
+      // builder has always produced. With an overlay the video leaves
+      // as [vjoined] so the overlay statements below can consume it;
       // with audio finishing the audio leaves as [aclip] so the
       // finisher below can consume it (the video is already final).
       final concat = StringBuffer();
@@ -344,7 +490,7 @@ class FfmpegCommandBuilder {
         concat.write('[v$i][a$i]');
       }
       concat.write('concat=n=${project.clips.length}:v=1:a=1');
-      concat.write(title == null ? '[vout]' : '[vjoined]');
+      concat.write(hasOverlay ? '[vjoined]' : '[vout]');
       concat.write('[$joinedAudioLabel]');
       joins.add(concat.toString());
     } else {
@@ -362,10 +508,10 @@ class FfmpegCommandBuilder {
         // accumulated stream would end.
         final offset = running - fade;
         // The last join names the finished video ([vout], or
-        // [vjoined] when a title overlay still has to consume it);
+        // [vjoined] when an overlay still has to consume it);
         // earlier joins get working labels.
         final outLabel = i == project.clips.length - 1
-            ? (title == null ? 'vout' : 'vjoined')
+            ? (hasOverlay ? 'vjoined' : 'vout')
             : 'xv$i';
         joins.add(
           '[$videoLabel][v$i]xfade=transition=${project.transition.xfadeName}'
@@ -392,11 +538,45 @@ class FfmpegCommandBuilder {
       }
     }
 
-    // Step 4: the title overlay, on the joined video, when the
-    // project has a title. Its input index is the one right after the
-    // clips (the looped PNG input added in step 1).
-    if (title != null) {
-      joins.add(_titleOverlayStatement(project.clips.length, title));
+    // Step 4: the overlays, on the joined video, when the project
+    // has a title and/or a sticker. Their input indexes are the
+    // ones right after the clips, in the order the inputs were
+    // added in step 1 (title first, sticker second), and the
+    // statements chain: the first consumes [vjoined], each later
+    // one consumes the previous overlay's output, and the last one
+    // names the final [vout]. With exactly one overlay this writes
+    // exactly the statement this builder has always written.
+    if (hasOverlay) {
+      // The overlays to lay down, in order: (input index, position,
+      // timing) for each PNG that was added as an input.
+      final overlays = <(int, TitlePosition, TitleTiming)>[
+        if (title != null)
+          (project.clips.length, title.position, title.timing),
+        if (sticker != null)
+          (
+            project.clips.length + (title != null ? 1 : 0),
+            sticker.position,
+            sticker.timing,
+          ),
+      ];
+      // The label the next overlay reads; the first reads [vjoined].
+      var inLabel = 'vjoined';
+      for (var k = 0; k < overlays.length; k++) {
+        // This overlay's input index and placement choices.
+        final (pngIndex, position, timing) = overlays[k];
+        // The last overlay produces the final video; any earlier
+        // one hands its picture to the next under a working label.
+        final outLabel = k == overlays.length - 1 ? 'vout' : 'vov$k';
+        joins.add(_pngOverlayStatement(
+          inLabel: inLabel,
+          pngIndex: pngIndex,
+          position: position,
+          timing: timing,
+          outLabel: outLabel,
+        ));
+        // The next overlay consumes this one's output.
+        inLabel = outLabel;
+      }
     }
 
     // Step 5: the audio finishing, on the joined audio, when the
