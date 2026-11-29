@@ -7,8 +7,9 @@
 //     installer for it.
 //   - "editor/media" (export delivery): Dart renders an export into
 //     the app's private temp folder, then asks here to save it into
-//     the phone's Gallery (Movies/Editor album) and to open the
-//     Android share chooser for it (see lib/storage/media_saver.dart).
+//     the phone's Gallery (Movies/Editor album for videos,
+//     Pictures/Editor for finished photos) and to open the Android
+//     share chooser for it (see lib/storage/media_saver.dart).
 
 package com.sal.editor
 
@@ -62,8 +63,19 @@ class MainActivity : FlutterActivity() {
                         call.argument<String>("name"),
                         result
                     )
+                    // Save a finished photo into the phone's Gallery.
+                    "saveImageToGallery" -> saveImageToGallery(
+                        call.argument<String>("path"),
+                        call.argument<String>("name"),
+                        result
+                    )
                     // Open the share chooser for a finished export.
                     "shareVideo" -> shareVideo(call.argument<String>("path"), result)
+                    // Open the share chooser for a finished photo.
+                    "shareImage" -> shareImage(call.argument<String>("path"), result)
+                    // Open the share chooser for any other file (the
+                    // "Download my data" export).
+                    "shareFile" -> shareFile(call.argument<String>("path"), result)
                     else -> result.notImplemented()
                 }
             }
@@ -245,6 +257,110 @@ class MainActivity : FlutterActivity() {
         return target.absolutePath
     }
 
+    // Saves the finished photo at [srcPath] into the phone's Gallery
+    // under [displayName], inside a "Pictures/Editor" album, and
+    // answers with a human location for the saved copy. This is
+    // saveToGallery mirrored for pictures: same two routes (a
+    // MediaStore insert on API 29+, a public-folder copy + media
+    // scan on API 24-28), with the Images collection, the JPEG
+    // type and the Pictures folder in place of their video twins.
+    // Every failure answers with the real problem (LESSONS.md rule 3).
+    private fun saveImageToGallery(srcPath: String?, displayName: String?, result: MethodChannel.Result) {
+        try {
+            // Dart must hand over the finished photo and its new name.
+            if (srcPath.isNullOrEmpty()) {
+                result.error("NO_PATH", "No photo file path was given", null)
+                return
+            }
+            if (displayName.isNullOrEmpty()) {
+                result.error("NO_NAME", "No file name was given for the photo", null)
+                return
+            }
+            // The finished photo must actually be there.
+            val source = File(srcPath)
+            if (!source.exists()) {
+                result.error("FILE_MISSING", "Photo file not found: $srcPath", null)
+                return
+            }
+            // Pick the route for this Android version and do the save.
+            val location = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                saveImageToGalleryMediaStore(source, displayName)
+            } else {
+                saveImageToGalleryLegacy(source, displayName)
+            }
+            result.success(location)
+        } catch (e: Exception) {
+            result.error("SAVE_FAILED", e.message ?: e.toString(), null)
+        }
+    }
+
+    // API 29+ route: a MediaStore insert into the Pictures/Editor
+    // album. The entry is created as IS_PENDING (invisible) while
+    // the bytes are copied, then published by clearing the flag —
+    // so the Gallery never shows a half-written photo. Returns
+    // "Pictures/Editor/<displayName>".
+    private fun saveImageToGalleryMediaStore(source: File, displayName: String): String {
+        // The new Gallery entry: name, type, album, still pending.
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Editor")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        // Insert the entry; the resolver hands back its content URI.
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("The Gallery refused the new photo entry")
+        try {
+            // Stream-copy the finished bytes into the Gallery entry.
+            val output = contentResolver.openOutputStream(uri)
+                ?: throw IllegalStateException("Could not open the Gallery entry for writing")
+            output.use { out ->
+                source.inputStream().use { input -> input.copyTo(out) }
+            }
+            // All bytes are in: publish the entry to the Gallery.
+            val publish = ContentValues().apply {
+                put(MediaStore.Images.Media.IS_PENDING, 0)
+            }
+            contentResolver.update(uri, publish, null, null)
+        } catch (e: Exception) {
+            // Never leave a broken pending entry behind in the Gallery.
+            contentResolver.delete(uri, null, null)
+            throw e
+        }
+        // The human location Dart shows/logs for the saved photo.
+        return "Pictures/Editor/$displayName"
+    }
+
+    // API 24-28 route: a plain file copy into the public
+    // Pictures/Editor folder, then a media scan so the Gallery app
+    // sees it. Returns the public file's full path.
+    private fun saveImageToGalleryLegacy(source: File, displayName: String): String {
+        // The public Pictures folder, with our own "Editor" album inside.
+        val picturesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+        val albumDir = File(picturesDir, "Editor")
+        // Create the album folder on first use.
+        if (!albumDir.exists()) albumDir.mkdirs()
+        if (!albumDir.exists()) {
+            throw IllegalStateException("Could not create the folder: ${albumDir.absolutePath}")
+        }
+        // The destination file inside the album.
+        val target = File(albumDir, displayName)
+        // Stream-copy the finished bytes into the public folder.
+        target.outputStream().use { out ->
+            source.inputStream().use { input -> input.copyTo(out) }
+        }
+        // Tell the media scanner about the new file right away, so it
+        // appears in the Gallery without waiting for a rescan/reboot.
+        MediaScannerConnection.scanFile(
+            this,
+            arrayOf(target.absolutePath),
+            arrayOf("image/jpeg"),
+            null
+        )
+        // The human location Dart shows/logs for the saved photo.
+        return target.absolutePath
+    }
+
     // Opens Android's share chooser for the exported video at [srcPath]
     // (WhatsApp, Facebook, ... — wherever the user wants to send it).
     //
@@ -285,6 +401,108 @@ class MainActivity : FlutterActivity() {
             }
             // Wrap in a chooser titled "Share video" and show it.
             val chooser = Intent.createChooser(sendIntent, "Share video")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(chooser)
+            result.success(null)
+        } catch (e: Exception) {
+            // The real reason, never a generic message (rule 3).
+            result.error("SHARE_FAILED", e.message ?: e.toString(), null)
+        }
+    }
+
+    // Opens Android's share chooser for the finished photo at
+    // [srcPath] — shareVideo mirrored for pictures: the file is
+    // first copied into the app cache and handed out as a
+    // content:// URI through the same FileProvider, with the JPEG
+    // type instead of the video type.
+    private fun shareImage(srcPath: String?, result: MethodChannel.Result) {
+        try {
+            // Dart must hand over the finished photo.
+            if (srcPath.isNullOrEmpty()) {
+                result.error("NO_PATH", "No photo file path was given", null)
+                return
+            }
+            // The finished photo must actually be there.
+            val source = File(srcPath)
+            if (!source.exists()) {
+                result.error("FILE_MISSING", "Photo file not found: $srcPath", null)
+                return
+            }
+            // The shareable copy in the cache, clearly named as a share.
+            val shareFile = File(cacheDir, "share_${source.name}")
+            // Copy only when the source is not already that very file
+            // (copying a file onto itself would corrupt it).
+            if (shareFile.absolutePath != source.absolutePath) {
+                shareFile.outputStream().use { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                }
+            }
+            // A content:// URI other apps may read (with our grant).
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", shareFile)
+            // ACTION_SEND with the photo attached IS the share sheet's
+            // data; the chooser lets the user pick the receiving app.
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/jpeg"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            // Wrap in a chooser titled "Share photo" and show it.
+            val chooser = Intent.createChooser(sendIntent, "Share photo")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(chooser)
+            result.success(null)
+        } catch (e: Exception) {
+            // The real reason, never a generic message (rule 3).
+            result.error("SHARE_FAILED", e.message ?: e.toString(), null)
+        }
+    }
+
+    // Opens the share chooser for ANY file (today: the "Download my
+    // data" JSON export from Settings). Same route as shareVideo —
+    // copy into the app cache, hand out a content:// URI through the
+    // same FileProvider — but the intent's type follows the file
+    // instead of claiming everything is a video.
+    private fun shareFile(srcPath: String?, result: MethodChannel.Result) {
+        try {
+            // Dart must hand over the file.
+            if (srcPath.isNullOrEmpty()) {
+                result.error("NO_PATH", "No file path was given", null)
+                return
+            }
+            // The file must actually be there.
+            val source = File(srcPath)
+            if (!source.exists()) {
+                result.error("FILE_MISSING", "File not found: $srcPath", null)
+                return
+            }
+            // The shareable copy in the cache, clearly named as a share.
+            val shareFile = File(cacheDir, "share_${source.name}")
+            // Copy only when the source is not already that very file
+            // (copying a file onto itself would corrupt it).
+            if (shareFile.absolutePath != source.absolutePath) {
+                shareFile.outputStream().use { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                }
+            }
+            // A content:// URI other apps may read (with our grant).
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", shareFile)
+            // The type follows the file: JSON data reads as JSON,
+            // text as text, anything else as a generic file — never
+            // as a video it is not.
+            val type = when (source.extension.lowercase()) {
+                "json" -> "application/json"
+                "txt" -> "text/plain"
+                else -> "*/*"
+            }
+            // ACTION_SEND with the file attached IS the share sheet's
+            // data; the chooser lets the user pick the receiving app.
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                this.type = type
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            // Wrap in a chooser titled "Share file" and show it.
+            val chooser = Intent.createChooser(sendIntent, "Share file")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivity(chooser)
             result.success(null)
