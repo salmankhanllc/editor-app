@@ -21,7 +21,9 @@ import 'package:editor/engine/media_probe.dart';
 import 'package:editor/engine/title_png.dart';
 import 'package:editor/models/audio_settings.dart';
 import 'package:editor/models/clip.dart';
+import 'package:editor/models/clip_effect.dart';
 import 'package:editor/models/project.dart';
+import 'package:editor/models/sticker_settings.dart';
 import 'package:editor/models/title_settings.dart';
 import 'package:editor/models/transition.dart';
 import 'package:editor/models/video_filter.dart';
@@ -729,6 +731,450 @@ void main() {
       // -inf, and anything under -50 dB is inaudible either way.
       final mean = await meanVolumeDb(ffmpeg, outputPath);
       expect(mean, lessThan(-50), reason: 'mean volume was $mean dB');
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  // ── Library wave (filters intensity, effects, sticker, fades) ──
+
+  // Exports [project] through the app's builder + runner (with
+  // optional title/sticker overlays) and expects success.
+  Future<void> exportOk(
+    String ffmpeg,
+    Project project,
+    String outputPath, {
+    TitleOverlay? title,
+    StickerOverlay? sticker,
+  }) async {
+    final args = FfmpegCommandBuilder().build(
+      project: project,
+      outputPath: outputPath,
+      title: title,
+      sticker: sticker,
+    );
+    final result = await ProcessFfmpegRunner(ffmpegPath: ffmpeg).run(
+      args,
+      outputPath: outputPath,
+      totalDuration: project.totalDuration,
+    );
+    expect(result.success, isTrue,
+        reason: 'export failed: ${result.errorMessage}');
+  }
+
+  // ffprobes [path] for (width, height, durationSeconds).
+  Future<(int, int, double)> probeDims(
+      String ffprobe, String path) async {
+    final run = await Process.run(ffprobe, [
+      '-v', 'error',
+      '-select_streams', 'v:0',
+      '-show_entries', 'stream=width,height',
+      '-show_entries', 'format=duration',
+      '-of', 'json',
+      path,
+    ]);
+    expect(run.exitCode, 0);
+    final json =
+        jsonDecode(run.stdout as String) as Map<String, dynamic>;
+    final stream =
+        (json['streams'] as List).first as Map<String, dynamic>;
+    final duration = double.parse(
+        (json['format'] as Map<String, dynamic>)['duration']);
+    return (
+      stream['width'] as int,
+      stream['height'] as int,
+      duration,
+    );
+  }
+
+  test(
+    'library: filter intensity 0.5 export probes right',
+    () async {
+      const ffmpeg = '/usr/bin/ffmpeg';
+      const ffprobe = '/usr/bin/ffprobe';
+      if (!File(ffmpeg).existsSync() || !File(ffprobe).existsSync()) {
+        // ignore: avoid_print
+        print('SKIP: ffmpeg/ffprobe not found at /usr/bin.');
+        return;
+      }
+      final dir = await Directory.systemTemp.createTemp('editor_int_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final samplePath = await makeSample(ffmpeg, dir);
+      // One 2s clip, the vivid preset at HALF intensity — the
+      // split/blend graph must run on the real ffmpeg and produce
+      // the usual 720x1280, ~2s export.
+      final project = Project(
+        canvas: CanvasPreset.portrait916,
+        quality: ExportQuality.p720,
+        filter: const FilterSettings(
+          preset: VideoFilterPreset.vivid,
+          intensity: 0.5,
+        ),
+        clips: [sampleClip('one', samplePath, 0, 2)],
+      );
+      final outputPath = '${dir.path}/export.mp4';
+      await exportOk(ffmpeg, project, outputPath);
+      final (w, h, duration) = await probeDims(ffprobe, outputPath);
+      expect((w, h), (720, 1280));
+      expect(duration, closeTo(2.0, 0.3));
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'library: every static effect exports at the right size',
+    () async {
+      const ffmpeg = '/usr/bin/ffmpeg';
+      const ffprobe = '/usr/bin/ffprobe';
+      if (!File(ffmpeg).existsSync() || !File(ffprobe).existsSync()) {
+        // ignore: avoid_print
+        print('SKIP: ffmpeg/ffprobe not found at /usr/bin.');
+        return;
+      }
+      final dir = await Directory.systemTemp.createTemp('editor_fx_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final samplePath = await makeSample(ffmpeg, dir);
+      // Each effect the panel offers (Slow Zoom has its own test
+      // below) on a 1s clip: the export must succeed and keep the
+      // canvas size.
+      for (final effect in ClipEffect.values) {
+        if (effect == ClipEffect.none ||
+            effect == ClipEffect.slowZoom) {
+          continue;
+        }
+        final project = Project(
+          canvas: CanvasPreset.portrait916,
+          quality: ExportQuality.p720,
+          clips: [
+            sampleClip('one', samplePath, 0, 1)
+                .copyWith(effect: effect),
+          ],
+        );
+        final outputPath = '${dir.path}/export_${effect.name}.mp4';
+        await exportOk(ffmpeg, project, outputPath);
+        final (w, h, duration) = await probeDims(ffprobe, outputPath);
+        expect((w, h), (720, 1280), reason: 'effect: $effect');
+        expect(duration, closeTo(1.0, 0.3), reason: 'effect: $effect');
+      }
+    },
+    timeout: const Timeout(Duration(minutes: 5)),
+  );
+
+  test(
+    'library: slow zoom keeps its frame size and visibly zooms',
+    () async {
+      const ffmpeg = '/usr/bin/ffmpeg';
+      const ffprobe = '/usr/bin/ffprobe';
+      if (!File(ffmpeg).existsSync() || !File(ffprobe).existsSync()) {
+        // ignore: avoid_print
+        print('SKIP: ffmpeg/ffprobe not found at /usr/bin.');
+        return;
+      }
+      final dir = await Directory.systemTemp.createTemp('editor_zoom_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      // A static pattern: a white 80x80 square centred on black,
+      // 320x240. Zooming must GROW the square while the frame
+      // itself never changes size.
+      final patternPath = '${dir.path}/pattern.mp4';
+      final gen = await Process.run(ffmpeg, [
+        '-y',
+        '-f', 'lavfi',
+        '-i',
+        'color=c=black:size=320x240:duration=3:rate=30,'
+            'drawbox=x=120:y=80:w=80:h=80:color=white:t=fill',
+        '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        patternPath,
+      ]);
+      expect(gen.exitCode, 0,
+          reason: 'pattern generation failed: ${gen.stderr}');
+      final clip = Clip(
+        id: 'one',
+        sourcePath: patternPath,
+        fileName: 'pattern.mp4',
+        sourceDuration: const Duration(seconds: 3),
+        trimStart: Duration.zero,
+        trimEnd: const Duration(seconds: 3),
+        sourceWidth: 320,
+        sourceHeight: 240,
+        // The pattern was generated silent (-an): say so, or the
+        // builder would look for an audio stream that is not there.
+        hasAudio: false,
+        effect: ClipEffect.slowZoom,
+      );
+      final project = Project(
+        canvas: CanvasPreset.original,
+        clips: [clip],
+      );
+      final outputPath = '${dir.path}/export.mp4';
+      await exportOk(ffmpeg, project, outputPath);
+      final (w, h, duration) = await probeDims(ffprobe, outputPath);
+      expect((w, h), (320, 240));
+      expect(duration, closeTo(3.0, 0.3));
+
+      // Measures the white square's width on the middle row of the
+      // frame at [seconds]: extract one raw greyscale frame and
+      // count the bright run through the centre.
+      Future<int> squareWidthAt(double seconds) async {
+        final run = await Process.run(
+          ffmpeg,
+          [
+            '-i', outputPath,
+            '-ss', '$seconds',
+            '-frames:v', '1',
+            '-f', 'rawvideo', '-pix_fmt', 'gray',
+            '-',
+          ],
+          stdoutEncoding: null,
+        );
+        final bytes = run.stdout as List<int>;
+        // A full 320x240 greyscale frame — the size never jittered.
+        expect(bytes.length, 320 * 240);
+        final row = 120 * 320;
+        var first = -1;
+        var last = -1;
+        for (var x = 0; x < 320; x++) {
+          if (bytes[row + x] > 200) {
+            if (first < 0) first = x;
+            last = x;
+          }
+        }
+        expect(first, greaterThanOrEqualTo(0),
+            reason: 'no white square at t=$seconds');
+        return last - first + 1;
+      }
+
+      final start = await squareWidthAt(0);
+      final mid = await squareWidthAt(1.5);
+      final end = await squareWidthAt(2.9);
+      // The square starts at 80px and must clearly grow, twice.
+      expect(start, closeTo(80, 3));
+      expect(mid, greaterThan(start + 4),
+          reason: 'widths: $start -> $mid -> $end');
+      expect(end, greaterThan(mid + 4),
+          reason: 'widths: $start -> $mid -> $end');
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'library: badge sticker overlay lands its pixels on the video',
+    () async {
+      const ffmpeg = '/usr/bin/ffmpeg';
+      const ffprobe = '/usr/bin/ffprobe';
+      if (!File(ffmpeg).existsSync() || !File(ffprobe).existsSync()) {
+        // ignore: avoid_print
+        print('SKIP: ffmpeg/ffprobe not found at /usr/bin.');
+        return;
+      }
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final dir = await Directory.systemTemp.createTemp('editor_stk_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final samplePath = await makeSample(ffmpeg, dir);
+      // The REAL badge PNG through the app's own renderer (the red
+      // SUBSCRIBE pill — vector-drawn, so its colours are real in
+      // every environment, unlike emoji glyphs).
+      final badgePath = await TitlePngRenderer().renderBadge(
+        badge: StickerBadge.subscribe,
+        size: TitleSize.medium,
+        exportWidth: 720,
+        outputPath: '${dir.path}/badge.png',
+      );
+      Project project() => Project(
+            canvas: CanvasPreset.portrait916,
+            quality: ExportQuality.p720,
+            clips: [sampleClip('one', samplePath, 0, 2)],
+          );
+      // Counts red pixels in the bottom 200 rows of the frame at
+      // t=1 of [video] — where a bottom sticker sits.
+      Future<int> bottomReds(String video) async {
+        final run = await Process.run(
+          ffmpeg,
+          [
+            '-i', video,
+            '-ss', '1',
+            '-frames:v', '1',
+            '-f', 'rawvideo', '-pix_fmt', 'rgb24',
+            '-',
+          ],
+          stdoutEncoding: null,
+        );
+        final bytes = run.stdout as List<int>;
+        expect(bytes.length, 720 * 1280 * 3);
+        var reds = 0;
+        for (var y = 1080; y < 1280; y++) {
+          for (var x = 0; x < 720; x++) {
+            final at = (y * 720 + x) * 3;
+            if (bytes[at] > 180 &&
+                bytes[at + 1] < 110 &&
+                bytes[at + 2] < 110) {
+              reds++;
+            }
+          }
+        }
+        return reds;
+      }
+
+      // Control: the plain export's bottom band.
+      final plainPath = '${dir.path}/plain.mp4';
+      await exportOk(ffmpeg, project(), plainPath);
+      final plainReds = await bottomReds(plainPath);
+      // The sticker export: the red pill must add thousands of red
+      // pixels to that band.
+      final stuckPath = '${dir.path}/stuck.mp4';
+      await exportOk(
+        ffmpeg,
+        project(),
+        stuckPath,
+        sticker: StickerOverlay(
+          pngPath: badgePath,
+          position: TitlePosition.bottom,
+          timing: TitleTiming.wholeVideo,
+        ),
+      );
+      final stuckReds = await bottomReds(stuckPath);
+      expect(stuckReds, greaterThan(plainReds + 1000),
+          reason: 'plain reds $plainReds vs sticker reds $stuckReds');
+      final (_, _, duration) = await probeDims(ffprobe, stuckPath);
+      expect(duration, closeTo(2.0, 0.3));
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'library: title and sticker together export at full length',
+    () async {
+      const ffmpeg = '/usr/bin/ffmpeg';
+      const ffprobe = '/usr/bin/ffprobe';
+      if (!File(ffmpeg).existsSync() || !File(ffprobe).existsSync()) {
+        // ignore: avoid_print
+        print('SKIP: ffmpeg/ffprobe not found at /usr/bin.');
+        return;
+      }
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final dir = await Directory.systemTemp.createTemp('editor_both_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final samplePath = await makeSample(ffmpeg, dir);
+      // Both PNGs through the app's own renderers: a title on top,
+      // a badge sticker at the bottom — the chained two-overlay
+      // graph must run and keep the length.
+      final titlePath = await TitlePngRenderer().render(
+        settings: const TitleSettings(text: 'Hello'),
+        exportWidth: 720,
+        outputPath: '${dir.path}/title.png',
+      );
+      final badgePath = await TitlePngRenderer().renderBadge(
+        badge: StickerBadge.like,
+        size: TitleSize.medium,
+        exportWidth: 720,
+        outputPath: '${dir.path}/badge.png',
+      );
+      final project = Project(
+        canvas: CanvasPreset.portrait916,
+        quality: ExportQuality.p720,
+        clips: [sampleClip('one', samplePath, 0, 2)],
+      );
+      final outputPath = '${dir.path}/export.mp4';
+      await exportOk(
+        ffmpeg,
+        project,
+        outputPath,
+        title: TitleOverlay(
+          pngPath: titlePath,
+          position: TitlePosition.top,
+          timing: TitleTiming.wholeVideo,
+        ),
+        sticker: StickerOverlay(
+          pngPath: badgePath,
+          position: TitlePosition.bottom,
+          timing: TitleTiming.wholeVideo,
+        ),
+      );
+      final (w, h, duration) = await probeDims(ffprobe, outputPath);
+      expect((w, h), (720, 1280));
+      expect(duration, closeTo(2.0, 0.3));
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'library: music fades make the ends quieter than the middle',
+    () async {
+      const ffmpeg = '/usr/bin/ffmpeg';
+      const ffprobe = '/usr/bin/ffprobe';
+      if (!File(ffmpeg).existsSync() || !File(ffprobe).existsSync()) {
+        // ignore: avoid_print
+        print('SKIP: ffmpeg/ffprobe not found at /usr/bin.');
+        return;
+      }
+      final dir = await Directory.systemTemp.createTemp('editor_fade_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final samplePath = await makeSample(ffmpeg, dir);
+      // A loud, steady music file (a 1 kHz tone in a WAV).
+      final musicPath = '${dir.path}/music.wav';
+      final gen = await Process.run(ffmpeg, [
+        '-y',
+        '-f', 'lavfi', '-i', 'sine=frequency=1000:duration=4',
+        '-c:a', 'pcm_s16le',
+        musicPath,
+      ]);
+      expect(gen.exitCode, 0,
+          reason: 'music generation failed: ${gen.stderr}');
+      // 3s of video, its own sound muted, music with BOTH fades.
+      final project = Project(
+        canvas: CanvasPreset.portrait916,
+        quality: ExportQuality.p720,
+        audio: AudioSettings(
+          musicPath: musicPath,
+          musicName: 'music.wav',
+          originalMuted: true,
+          musicFadeIn: true,
+          musicFadeOut: true,
+        ),
+        clips: [sampleClip('one', samplePath, 0, 3)],
+      );
+      final outputPath = '${dir.path}/export.mp4';
+      await exportOk(ffmpeg, project, outputPath);
+
+      // The mean volume of a 0.4s window starting at [start].
+      Future<double> windowDb(double start) async {
+        final run = await Process.run(ffmpeg, [
+          '-ss', '$start',
+          '-t', '0.4',
+          '-i', outputPath,
+          '-af', 'volumedetect',
+          '-f', 'null', '-',
+        ]);
+        final stderr = run.stderr as String;
+        final match =
+            RegExp(r'mean_volume:\s*(-inf|[-\d.]+)').firstMatch(stderr);
+        expect(match, isNotNull,
+            reason: 'no mean_volume for window $start: $stderr');
+        final text = match!.group(1)!;
+        return text == '-inf'
+            ? double.negativeInfinity
+            : double.parse(text);
+      }
+
+      final startDb = await windowDb(0);
+      final middleDb = await windowDb(1.3);
+      final endDb = await windowDb(2.6);
+      // The fade-in window and the fade-out window must both sit
+      // clearly below the steady middle.
+      expect(startDb, lessThan(middleDb - 4),
+          reason: 'start $startDb vs middle $middleDb');
+      expect(endDb, lessThan(middleDb - 4),
+          reason: 'end $endDb vs middle $middleDb');
     },
     timeout: const Timeout(Duration(minutes: 3)),
   );
