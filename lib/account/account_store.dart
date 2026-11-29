@@ -225,4 +225,89 @@ class AccountStore {
   Future<void> signOut() async {
     await _kv.remove(_sessionKey);
   }
+
+  // Changes the signed-in account's display name (Settings →
+  // Account → Edit name). The email — the account's identity — does
+  // not change, so the session stays valid.
+  //
+  // Returns null on success, or the plain-words reason it refused:
+  // nobody signed in, or an empty name.
+  Future<String?> updateName(String newName) async {
+    // The session's account must exist to be renamed.
+    final email = await _kv.getString(_sessionKey);
+    if (email == null) return 'You are not signed in';
+    // The name is required — it is how the app greets the user.
+    final cleanName = newName.trim();
+    if (cleanName.isEmpty) return 'Please enter your name';
+    // Rewrite the one record, keeping its salt and hash untouched.
+    final accounts = await _loadAccounts();
+    final index = accounts.indexWhere((a) => a.email == email);
+    if (index < 0) return 'You are not signed in';
+    final old = accounts[index];
+    accounts[index] = _StoredAccount(
+      name: cleanName,
+      email: old.email,
+      salt: old.salt,
+      passwordHash: old.passwordHash,
+    );
+    await _saveAccounts(accounts);
+    return null;
+  }
+
+  // Changes the signed-in account's password (Settings → Account →
+  // Change password). The CURRENT password must be given and must
+  // match — nobody can change the password just by holding the
+  // unlocked phone — and the new one gets a FRESH salt + hash, so
+  // the old hash is gone from storage entirely.
+  //
+  // Returns null on success, or the plain-words reason it refused:
+  // nobody signed in, the current password is wrong, or the new
+  // password is too short.
+  Future<String?> changePassword(
+    String currentPassword,
+    String newPassword,
+  ) async {
+    // The session's account must exist to be re-keyed.
+    final email = await _kv.getString(_sessionKey);
+    if (email == null) return 'You are not signed in';
+    final accounts = await _loadAccounts();
+    final index = accounts.indexWhere((a) => a.email == email);
+    if (index < 0) return 'You are not signed in';
+    final stored = accounts[index];
+    // Verify the current password against the stored hash, exactly
+    // like sign-in does.
+    if (_hash(stored.salt, currentPassword) != stored.passwordHash) {
+      return 'Your current password is wrong';
+    }
+    // The same minimum length as sign-up.
+    if (newPassword.length < 6) {
+      return 'Password must be at least 6 characters';
+    }
+    // Fresh salt + hash for the new password; name/email unchanged.
+    final salt = _newSalt();
+    accounts[index] = _StoredAccount(
+      name: stored.name,
+      email: stored.email,
+      salt: salt,
+      passwordHash: _hash(salt, newPassword),
+    );
+    await _saveAccounts(accounts);
+    return null;
+  }
+
+  // Deletes the signed-in account from THIS PHONE (Settings →
+  // Account → Delete account): its record leaves the stored list
+  // and the session ends, so the user comes back signed out. Other
+  // accounts on the phone are untouched. A no-op when signed out.
+  Future<void> deleteCurrentAccount() async {
+    // The session's email names the record to remove.
+    final email = await _kv.getString(_sessionKey);
+    if (email == null) return;
+    // Drop just that record from the list and save the rest back.
+    final accounts = await _loadAccounts();
+    accounts.removeWhere((a) => a.email == email);
+    await _saveAccounts(accounts);
+    // Deleting the account also ends its session.
+    await _kv.remove(_sessionKey);
+  }
 }
