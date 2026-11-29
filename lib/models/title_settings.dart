@@ -78,8 +78,9 @@ enum TitleColor {
 }
 
 // How the title text is styled when it is drawn: plain letters, or
-// letters given a backing bar or a drop shadow. The PNG renderer
-// (engine/title_png.dart) does the actual drawing for each style.
+// letters given a backing bar, a drop shadow, or a coloured outline.
+// The PNG renderer (engine/title_png.dart) does the actual drawing
+// for each style.
 enum TitleStyle {
   // Just the letters, exactly as titles have always been drawn.
   plain('Plain'),
@@ -90,7 +91,12 @@ enum TitleStyle {
 
   // The letters cast a soft dark shadow, lifting them off the
   // picture without a bar.
-  shadow('Shadow');
+  shadow('Shadow'),
+
+  // The letters are drawn as a coloured outline (a stroke in the
+  // title's chosen colour) over a dark, see-through fill — the
+  // hollow-letters look of sports and music titles.
+  outline('Outline');
 
   // Enums with fields need a const constructor.
   const TitleStyle(this.label);
