@@ -15,13 +15,26 @@
 // The Settings screen (signed out and signed in) and the Updates
 // screen get the same treatment at 320×568: those pages may scroll,
 // but nothing on them may overflow either.
+//
+// The QA wave (pre-v2.1.0) extends the sweep: Settings at 360×640
+// too, and every Settings SUB-screen — the Help Center, the
+// Beginner's Guide, the FAQ, Terms and Policies with its Terms
+// and Privacy pages, and What's New — at BOTH sizes, scrolled to
+// the bottom, since a sub-screen is exactly where a long line of
+// beginner text would overflow unnoticed. (The third-party
+// notices page itself stays untested, as in the Settings wave:
+// its licence loading is asynchronous and flaky under the test
+// binding; its ROW is asserted here instead.)
 
 import 'package:editor/account/account_store.dart';
 import 'package:editor/settings/editor_defaults.dart';
 import 'package:editor/state/editor_state.dart';
+import 'package:editor/ui/help_center_screen.dart';
 import 'package:editor/ui/home_screen.dart';
+import 'package:editor/ui/legal_screen.dart';
 import 'package:editor/ui/settings_screen.dart';
 import 'package:editor/ui/updates_screen.dart';
+import 'package:editor/ui/whats_new_screen.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -108,7 +121,7 @@ void main() {
       useScreen(tester, size);
       // The editor, with two clips already on the timeline.
       await tester.pumpWidget(
-        MaterialApp(home: HomeScreen(state: twoClipState())),
+        MaterialApp(home: HomeScreen(state: twoClipState(), thumbnailService: FakeThumbnailService())),
       );
       await tester.pump();
       // The plain editor (preview + timeline + tool line) must fit.
@@ -122,9 +135,11 @@ void main() {
         'Trim',
         'Size',
         'Filters',
+        'Effects',
         'Speed',
         'Transition',
         'Text',
+        'Sticker',
         'Audio',
         'Quality',
       ]) {
@@ -226,4 +241,90 @@ void main() {
     expect(find.text('Check for updates'), findsOneWidget);
     expect(tester.takeException(), isNull, reason: 'Updates at 320×568');
   });
+
+  // The QA wave's extension: Settings at the second size, and
+  // every Settings sub-screen at both sizes, each scrolled to
+  // its bottom so the last rows lay out too.
+  for (final size in [const Size(320, 568), const Size(360, 640)]) {
+    testWidgets('Settings and its sub-screens fit at '
+        '${size.width}×${size.height}', (tester) async {
+      // Shrink the stage to the small phone.
+      useScreen(tester, size);
+
+      // Pumps one screen, scrolls it to the bottom (when it
+      // scrolls), and requires a clean layout throughout.
+      Future<void> checkScreen(Widget screen, String name) async {
+        await tester.pumpWidget(MaterialApp(home: screen));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '$name at $size');
+        // Scroll to the very bottom, if the screen scrolls: the
+        // last rows must lay out at this size too.
+        final scrollable = find.byType(Scrollable);
+        if (scrollable.evaluate().isNotEmpty) {
+          await tester.fling(
+            scrollable.first,
+            const Offset(0, -400),
+            800,
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull,
+              reason: '$name scrolled at $size');
+        }
+      }
+
+      // Settings itself at this size (signed out is its longest
+      // shape: both entry buttons and all six sections).
+      final kv = MemoryKeyValueStore();
+      await checkScreen(
+        SettingsScreen(
+          accountStore: AccountStore(kv),
+          defaultsStore: DefaultsStore(kv),
+        ),
+        'Settings',
+      );
+
+      // The Help Center doorway, then the two screens behind it.
+      await checkScreen(const HelpCenterScreen(), 'Help Center');
+      await checkScreen(const BeginnersGuideScreen(), "Beginner's Guide");
+      await checkScreen(const FaqScreen(), 'FAQ');
+
+      // Terms and Policies: the list, then the Terms and Privacy
+      // pages behind its rows (the notices page is the one
+      // documented exception — see this file's header).
+      await checkScreen(
+        const LegalScreen(versionLabel: '2.1.0 (build 5)'),
+        'Terms and Policies',
+      );
+      expect(find.text('Third-party software notices'), findsOneWidget);
+      await tester.tap(find.text('Terms of Service'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull,
+          reason: 'Terms of Service at $size');
+      // Its text runs long; scroll it to the end as well.
+      await tester.fling(
+        find.byType(Scrollable).first,
+        const Offset(0, -400),
+        800,
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull,
+          reason: 'Terms of Service scrolled at $size');
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Privacy Policy'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull,
+          reason: 'Privacy Policy at $size');
+
+      // What's New with no manifest to read: its fallback line
+      // must fit like everything else.
+      await checkScreen(
+        WhatsNewScreen(
+          versionLabel: '2.1.0 (build 5)',
+          loadManifest: () async => null,
+        ),
+        "What's New",
+      );
+    });
+  }
 }
