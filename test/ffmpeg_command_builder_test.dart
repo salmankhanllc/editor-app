@@ -5,6 +5,7 @@
 import 'package:editor/engine/ffmpeg_command_builder.dart';
 import 'package:editor/models/audio_settings.dart';
 import 'package:editor/models/clip.dart';
+import 'package:editor/models/clip_effect.dart';
 import 'package:editor/models/project.dart';
 import 'package:editor/models/title_settings.dart';
 import 'package:editor/models/transition.dart';
@@ -322,6 +323,12 @@ void main() {
         TransitionKind.circleOpen: 'circleopen',
         TransitionKind.fadeWhite: 'fadewhite',
         TransitionKind.pixelize: 'pixelize',
+        // The library wave's additions — all four verified against
+        // this ffmpeg's xfade before being added to the enum.
+        TransitionKind.circleClose: 'circleclose',
+        TransitionKind.wipeUp: 'wipeup',
+        TransitionKind.slideDown: 'slidedown',
+        TransitionKind.zoomIn: 'zoomin',
       };
       for (final entry in names.entries) {
         final filter = filterOf(
@@ -452,6 +459,214 @@ void main() {
       );
       expect(filter, isNot(contains('xfade')));
       expect(filter, contains('concat=n=1:v=1:a=1'));
+    });
+  });
+
+  // One clip of [seconds] used length from a 10s source — the
+  // library-wave groups below build their projects from it.
+  Clip oneClip(int seconds) {
+    return Clip(
+      id: 'a',
+      sourcePath: '/videos/a.mp4',
+      fileName: 'a.mp4',
+      sourceDuration: const Duration(seconds: 10),
+      trimStart: Duration.zero,
+      trimEnd: Duration(seconds: seconds),
+    );
+  }
+
+  group('filter intensity', () {
+    // The blend project's shape: one 5s clip, the vivid preset,
+    // and the given intensity.
+    Project blendProject(double intensity) {
+      return Project(
+        clips: [oneClip(5)],
+        filter: FilterSettings(
+          preset: VideoFilterPreset.vivid,
+          intensity: intensity,
+        ),
+      );
+    }
+
+    test('intensity 1.0 keeps the plain legacy graph byte-identical',
+        () {
+      // The same project at the default (no intensity field set)
+      // and at an explicit 1.0 must produce the SAME command, and
+      // the segment must carry the plain chain with no blend.
+      final legacy = builder.build(
+        project: Project(
+          clips: [oneClip(5)],
+          filter:
+              const FilterSettings(preset: VideoFilterPreset.vivid),
+        ),
+        outputPath: '/out.mp4',
+      );
+      final full = builder.build(
+        project: blendProject(1.0),
+        outputPath: '/out.mp4',
+      );
+      expect(full, legacy);
+      expect(
+        filterOf(full),
+        contains(',eq=contrast=1.15:saturation=1.45[v0];'),
+      );
+      expect(filterOf(full), isNot(contains('blend=')));
+    });
+
+    test('below 1.0 the preset runs on a split branch and blends back',
+        () {
+      final args = builder.build(
+        project: blendProject(0.5),
+        outputPath: '/out.mp4',
+      );
+      final g = filterOf(args);
+      // The scaled base forks: original + graded branches.
+      expect(g, contains('split=2[org0][grd0]'));
+      // The graded branch carries ONLY the preset chain...
+      expect(g, contains('[grd0]eq=contrast=1.15:saturation=1.45[prs0]'));
+      // ...and blends over the original at the intensity — the
+      // graded branch is the blend's FIRST input (verified
+      // semantics: opacity 0 = first input fully).
+      expect(
+        g,
+        contains('[prs0][org0]blend=all_mode=normal:all_opacity=0.5'),
+      );
+    });
+
+    test('intensity 0 asks for the fully original picture', () {
+      final g = filterOf(
+        builder.build(project: blendProject(0), outputPath: '/out.mp4'),
+      );
+      expect(g, contains('all_opacity=0'));
+    });
+
+    test('adjustments still apply AFTER the blend', () {
+      // Brightness moved as well: the eq step must sit after the
+      // blend in the same segment statement, not inside the branch.
+      final project = Project(
+        clips: [oneClip(5)],
+        filter: const FilterSettings(
+          preset: VideoFilterPreset.vivid,
+          intensity: 0.5,
+          brightness: 0.1,
+        ),
+      );
+      final g = filterOf(builder.build(project: project, outputPath: '/out.mp4'));
+      final blendAt = g.indexOf('blend=all_mode=normal:all_opacity=0.5');
+      final eqAt = g.indexOf(
+        ',eq=brightness=0.1:contrast=1:saturation=1[v0];',
+      );
+      expect(blendAt, greaterThanOrEqualTo(0));
+      expect(eqAt, greaterThan(blendAt));
+    });
+
+    test('no preset means no blend, whatever the intensity', () {
+      // Intensity only matters with a preset: with none, the
+      // segment is the bare legacy chain (nothing to blend).
+      final project = Project(
+        clips: [oneClip(5)],
+        filter: const FilterSettings(intensity: 0.5),
+      );
+      final g = filterOf(builder.build(project: project, outputPath: '/out.mp4'));
+      expect(g, isNot(contains('blend=')));
+      expect(g, isNot(contains('split=2')));
+    });
+  });
+
+  group('clip effects', () {
+    // A one-clip project carrying the given effect.
+    Project effectProject(ClipEffect effect) {
+      return Project(clips: [
+        oneClip(5).copyWith(effect: effect),
+      ]);
+    }
+
+    test('each static effect chain appears in the segment', () {
+      final chains = {
+        ClipEffect.vignette: 'vignette=PI/4',
+        ClipEffect.mirror: 'hflip',
+        ClipEffect.negative: 'negate',
+        ClipEffect.softBlur: 'gblur=sigma=1.5',
+        ClipEffect.extraSharp: 'unsharp=7:7:1.5:7:7:0.0',
+      };
+      for (final entry in chains.entries) {
+        final g = filterOf(
+          builder.build(
+            project: effectProject(entry.key),
+            outputPath: '/out.mp4',
+          ),
+        );
+        expect(g, contains(',${entry.value}[v0];'),
+            reason: '${entry.key} should end its segment with its chain');
+      }
+    });
+
+    test('no effect keeps the segment byte-identical to legacy', () {
+      final g = filterOf(
+        builder.build(
+          project: effectProject(ClipEffect.none),
+          outputPath: '/out.mp4',
+        ),
+      );
+      expect(
+        g,
+        contains(
+          '[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,'
+          'pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,'
+          'fps=30,format=yuv420p[v0];',
+        ),
+      );
+    });
+
+    test('the effect composes after the filter chain', () {
+      // Preset + mirror: preset first, effect second, in one chain.
+      final project = Project(
+        clips: [oneClip(5).copyWith(effect: ClipEffect.mirror)],
+        filter: const FilterSettings(preset: VideoFilterPreset.dark),
+      );
+      final g = filterOf(builder.build(project: project, outputPath: '/out.mp4'));
+      expect(
+        g,
+        contains(
+          'eq=brightness=-0.07:contrast=1.15:saturation=0.95,hflip[v0];',
+        ),
+      );
+    });
+
+    test('slow zoom scales per frame then crops back to the canvas',
+        () {
+      final g = filterOf(
+        builder.build(
+          project: effectProject(ClipEffect.slowZoom),
+          outputPath: '/out.mp4',
+        ),
+      );
+      // The verified chain: per-frame scale growth over the clip's
+      // 5 export seconds, centre crop back to exactly 1280x720,
+      // aspect reset — so the output size never changes.
+      expect(
+        g,
+        contains(
+          ",scale=w='iw*(1+0.3*t/5.000)':h='ih*(1+0.3*t/5.000)'"
+          ':eval=frame,crop=1080:1920,setsar=1[v0];',
+        ),
+      );
+    });
+
+    test('slow zoom span is the EXPORT duration (speed-aware)', () {
+      // A 10s trim at 2x speed exports as 5 seconds — the zoom
+      // must span those 5, not the 10 trimmed.
+      final sped = oneClip(10).copyWith(
+        speed: 2,
+        effect: ClipEffect.slowZoom,
+      );
+      final g = filterOf(
+        builder.build(
+          project: Project(clips: [sped]),
+          outputPath: '/out.mp4',
+        ),
+      );
+      expect(g, contains('t/5.000'));
     });
   });
 
@@ -769,6 +984,225 @@ void main() {
         filterOf(args),
         contains('[3:a]atrim=0:5.000,volume=0.5[amusic]'),
       );
+    });
+  });
+
+  group('sticker overlay', () {
+    // A sticker over the two-clip spec project (total length 5s).
+    const sticker = StickerOverlay(
+      pngPath: '/tmp/sticker.png',
+      position: TitlePosition.bottom,
+      timing: TitleTiming.wholeVideo,
+    );
+    const title = TitleOverlay(
+      pngPath: '/tmp/title.png',
+      position: TitlePosition.top,
+      timing: TitleTiming.wholeVideo,
+    );
+
+    test('sticker only: one looped PNG input after the clips', () {
+      final args = builder.build(
+        project: twoClipProject(),
+        outputPath: '/out/f.mp4',
+        sticker: sticker,
+      );
+      // Two clip inputs, then the sticker's looped PNG input.
+      expect(args.where((a) => a == '-i').length, 3);
+      expect(
+        args.sublist(args.indexOf('/videos/b.mp4') + 1),
+        containsAllInOrder(
+            ['-loop', '1', '-t', '5.000', '-i', '/tmp/sticker.png']),
+      );
+      // The single overlay lands straight on [vout], bottom centre
+      // with the standard margin.
+      expect(
+        filterOf(args),
+        contains(
+          '[vjoined][2:v]overlay=x=(W-w)/2:'
+          'y=H-h-H*0.06:shortest=1[vout]',
+        ),
+      );
+    });
+
+    test('title AND sticker: two overlays chain in order', () {
+      final args = builder.build(
+        project: twoClipProject(),
+        outputPath: '/out/f.mp4',
+        title: title,
+        sticker: sticker,
+      );
+      // Two clip inputs + two PNG inputs.
+      expect(args.where((a) => a == '-i').length, 4);
+      final g = filterOf(args);
+      // The title (input 2) lands first, onto [vov0]...
+      expect(
+        g,
+        contains('[vjoined][2:v]overlay=x=(W-w)/2:y=H*0.06'
+            ':shortest=1[vov0]'),
+      );
+      // ...and the sticker (input 3) lands on that result, [vout].
+      expect(
+        g,
+        contains('[vov0][3:v]overlay=x=(W-w)/2:'
+            'y=H-h-H*0.06:shortest=1[vout]'),
+      );
+      // The final video map reads [vout].
+      final mapAt = args.indexOf('-map');
+      expect(args[mapAt + 1], '[vout]');
+    });
+
+    test('sticker timing gates like the title timing', () {
+      // First 3 seconds: the same enable window the title uses.
+      final args = builder.build(
+        project: twoClipProject(),
+        outputPath: '/out/f.mp4',
+        sticker: const StickerOverlay(
+          pngPath: '/tmp/sticker.png',
+          position: TitlePosition.bottom,
+          timing: TitleTiming.first3s,
+        ),
+      );
+      expect(
+        filterOf(args),
+        contains("overlay=x=(W-w)/2:"
+            "y=H-h-H*0.06:enable='between(t,0,3)':shortest=1"),
+      );
+    });
+
+    test('sticker + music: the music input follows the sticker PNG',
+        () {
+      // One clip + sticker: music must be input 2, not 1.
+      final project = Project(
+        clips: [oneClip(5)],
+        audio: const AudioSettings(
+          musicPath: '/music/song.mp3',
+          musicName: 'song.mp3',
+        ),
+      );
+      final args = builder.build(
+        project: project,
+        outputPath: '/out/f.mp4',
+        sticker: sticker,
+      );
+      expect(
+        filterOf(args),
+        contains('[2:a]atrim=0:5.000,volume=0.5[amusic]'),
+      );
+    });
+
+    test('title + sticker + music: music is the last input', () {
+      // One clip + title + sticker: music must be input 3.
+      final project = Project(
+        clips: [oneClip(5)],
+        audio: const AudioSettings(
+          musicPath: '/music/song.mp3',
+          musicName: 'song.mp3',
+        ),
+      );
+      final args = builder.build(
+        project: project,
+        outputPath: '/out/f.mp4',
+        title: title,
+        sticker: sticker,
+      );
+      expect(
+        filterOf(args),
+        contains('[3:a]atrim=0:5.000,volume=0.5[amusic]'),
+      );
+      expect(
+        filterOf(args),
+        contains('[vov0][2:v]'),
+      );
+    });
+  });
+
+  group('music fades', () {
+    // A 5s one-clip project with music and the given fade toggles.
+    Project fadeProject({bool fadeIn = false, bool fadeOut = false}) {
+      return Project(
+        clips: [oneClip(5)],
+        audio: AudioSettings(
+          musicPath: '/music/song.mp3',
+          musicName: 'song.mp3',
+          musicFadeIn: fadeIn,
+          musicFadeOut: fadeOut,
+        ),
+      );
+    }
+
+    test('no toggles: the music chain is the legacy one', () {
+      final g = filterOf(
+        builder.build(project: fadeProject(), outputPath: '/out.mp4'),
+      );
+      expect(g, contains('[1:a]atrim=0:5.000,volume=0.5[amusic]'));
+      expect(g, isNot(contains('afade')));
+    });
+
+    test('fade in appends a 1s fade after trim and volume', () {
+      final g = filterOf(
+        builder.build(
+          project: fadeProject(fadeIn: true),
+          outputPath: '/out.mp4',
+        ),
+      );
+      expect(
+        g,
+        contains(
+          '[1:a]atrim=0:5.000,volume=0.5,afade=t=in:st=0:d=1[amusic]',
+        ),
+      );
+    });
+
+    test('fade out starts one second before the music ends', () {
+      final g = filterOf(
+        builder.build(
+          project: fadeProject(fadeOut: true),
+          outputPath: '/out.mp4',
+        ),
+      );
+      expect(
+        g,
+        contains(
+          '[1:a]atrim=0:5.000,volume=0.5'
+          ',afade=t=out:st=4.000:d=1[amusic]',
+        ),
+      );
+    });
+
+    test('both fades compose in order: in, then out', () {
+      final g = filterOf(
+        builder.build(
+          project: fadeProject(fadeIn: true, fadeOut: true),
+          outputPath: '/out.mp4',
+        ),
+      );
+      expect(
+        g,
+        contains(
+          ',afade=t=in:st=0:d=1,afade=t=out:st=4.000:d=1[amusic]',
+        ),
+      );
+    });
+
+    test('a sub-second video fades out from the very start', () {
+      // Total 0.8s: end-1s would be negative, so the fade starts
+      // at 0 and simply spans the whole (short) music.
+      final project = Project(
+        clips: [oneClip(1)],
+        audio: const AudioSettings(
+          musicPath: '/music/song.mp3',
+          musicName: 'song.mp3',
+          musicFadeOut: true,
+        ),
+      );
+      // Trim the clip to 0.8s via copyWith on the trim end.
+      final short = project.copyWith(clips: [
+        project.clips.single.copyWith(
+          trimEnd: const Duration(milliseconds: 800),
+        ),
+      ]);
+      final g = filterOf(builder.build(project: short, outputPath: '/out.mp4'));
+      expect(g, contains('afade=t=out:st=0.000:d=1'));
     });
   });
 }
