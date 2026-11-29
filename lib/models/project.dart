@@ -2,13 +2,15 @@
 //
 // A project is an ordered list of clips plus the canvas (output frame)
 // settings, the project-wide colour look, the transition applied at
-// every join, the one text title, and the background-music choices.
+// every join, the one text title, the background-music choices, and
+// the one sticker (emoji or badge) overlaid on the video.
 // The project itself does not know how to edit — EditorState performs
 // operations and produces new Project values, which is what makes
 // undo simple (keep the old Project, restore it on undo).
 
 import 'audio_settings.dart';
 import 'clip.dart';
+import 'sticker_settings.dart';
 import 'title_settings.dart';
 import 'transition.dart';
 import 'video_filter.dart';
@@ -53,6 +55,11 @@ class Project {
   // the clips' sound alone, exactly as before music existed.
   final AudioSettings audio;
 
+  // The one sticker (an emoji or a graphic badge) drawn over the
+  // exported video (no emoji and no badge = no sticker at all). It
+  // rides the same PNG-overlay step as the title.
+  final StickerSettings sticker;
+
   const Project({
     required this.clips,
     this.canvas = CanvasPreset.portrait916,
@@ -61,6 +68,7 @@ class Project {
     this.transition = TransitionKind.none,
     this.title = const TitleSettings(),
     this.audio = const AudioSettings(),
+    this.sticker = const StickerSettings(),
   });
 
   // The project the app starts with: no clips yet.
@@ -118,6 +126,7 @@ class Project {
       'transition': transition.name,
       'title': title.toJson(),
       'audio': audio.toJson(),
+      'sticker': sticker.toJson(),
       'clips': [for (final clip in clips) clip.toJson()],
     };
   }
@@ -166,6 +175,14 @@ class Project {
       audio: AudioSettings.fromJson(
         (json['audio'] as Map).cast<String, dynamic>(),
       ),
+      // The sticker key is read leniently: saves written before
+      // stickers existed carry no 'sticker' key at all, and they
+      // must still load — with no sticker, as they were saved.
+      sticker: json['sticker'] is Map
+          ? StickerSettings.fromJson(
+              (json['sticker'] as Map).cast<String, dynamic>(),
+            )
+          : const StickerSettings(),
     );
   }
 
@@ -178,6 +195,7 @@ class Project {
     TransitionKind? transition,
     TitleSettings? title,
     AudioSettings? audio,
+    StickerSettings? sticker,
   }) {
     return Project(
       clips: clips ?? this.clips,
@@ -187,6 +205,7 @@ class Project {
       transition: transition ?? this.transition,
       title: title ?? this.title,
       audio: audio ?? this.audio,
+      sticker: sticker ?? this.sticker,
     );
   }
 }
