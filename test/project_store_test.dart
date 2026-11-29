@@ -12,7 +12,9 @@ import 'dart:io';
 
 import 'package:editor/models/audio_settings.dart';
 import 'package:editor/models/clip.dart';
+import 'package:editor/models/clip_effect.dart';
 import 'package:editor/models/project.dart';
+import 'package:editor/models/sticker_settings.dart';
 import 'package:editor/models/title_settings.dart';
 import 'package:editor/models/transition.dart';
 import 'package:editor/models/video_filter.dart';
@@ -23,11 +25,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'fakes.dart';
 
 void main() {
-  // A project with EVERYTHING set: two clips with trims and speeds,
-  // a filter preset plus moved sliders, a transition, a styled
-  // title, and music with a volume and the original sound muted.
-  // If a field exists on a model, it is non-default here, so the
-  // round-trip tests below prove that field survives.
+  // A project with EVERYTHING set: two clips with trims, speeds
+  // and an effect, a filter preset at partial intensity plus all
+  // five sliders moved, a transition, a styled title, music with
+  // a volume, the original sound muted and both fades on, and a
+  // badge sticker. If a field exists on a model, it is non-default
+  // here, so the round-trip tests below prove that field survives.
   Project fullyLoadedProject({
     String firstPath = '/videos/a.mp4',
     String secondPath = '/videos/b.mp4',
@@ -37,9 +40,12 @@ void main() {
       quality: ExportQuality.p720,
       filter: const FilterSettings(
         preset: VideoFilterPreset.sepia,
+        intensity: 0.6,
         brightness: 0.12,
         contrast: 1.25,
         saturation: 0.6,
+        sharpen: 40,
+        warmth: -20,
       ),
       transition: TransitionKind.pixelize,
       title: const TitleSettings(
@@ -55,6 +61,14 @@ void main() {
         musicName: 'song.mp3',
         musicVolume: 0.35,
         originalMuted: true,
+        musicFadeIn: true,
+        musicFadeOut: true,
+      ),
+      sticker: const StickerSettings(
+        badge: StickerBadge.subscribe,
+        position: TitlePosition.top,
+        size: TitleSize.large,
+        timing: TitleTiming.first3s,
       ),
       clips: [
         Clip(
@@ -68,6 +82,7 @@ void main() {
           sourceHeight: 1080,
           hasAudio: true,
           speed: 1.5,
+          effect: ClipEffect.slowZoom,
         ),
         Clip(
           id: 'clip-2',
@@ -103,6 +118,63 @@ void main() {
       expect(restored.audio.originalMuted, isTrue);
       expect(restored.transition, TransitionKind.pixelize);
       expect(restored.filter.preset, VideoFilterPreset.sepia);
+      // And the library wave's fields: the first clip's effect,
+      // the filter's intensity/sharpen/warmth, the music fades and
+      // the badge sticker.
+      expect(restored.clips[0].effect, ClipEffect.slowZoom);
+      expect(restored.clips[1].effect, ClipEffect.none);
+      expect(restored.filter.intensity, 0.6);
+      expect(restored.filter.sharpen, 40);
+      expect(restored.filter.warmth, -20);
+      expect(restored.audio.musicFadeIn, isTrue);
+      expect(restored.audio.musicFadeOut, isTrue);
+      expect(restored.sticker.badge, StickerBadge.subscribe);
+      expect(restored.sticker.hasSticker, isTrue);
+    });
+
+    test('a save from before the library wave loads with defaults',
+        () {
+      // The pre-wave JSON shape: no sticker key on the project, no
+      // effect key on the clips, no intensity/sharpen/warmth in
+      // the filter, no fade keys in the audio. Loading it must
+      // succeed and fill the new fields with their defaults — a
+      // project saved by the previous version keeps working.
+      final oldSave = fullyLoadedProject().toJson();
+      oldSave.remove('sticker');
+      (oldSave['filter'] as Map<String, dynamic>)
+        ..remove('intensity')
+        ..remove('sharpen')
+        ..remove('warmth');
+      (oldSave['audio'] as Map<String, dynamic>)
+        ..remove('musicFadeIn')
+        ..remove('musicFadeOut');
+      for (final raw in oldSave['clips'] as List<dynamic>) {
+        (raw as Map<String, dynamic>).remove('effect');
+      }
+      final restored = Project.fromJson(oldSave);
+      expect(restored.sticker.hasSticker, isFalse);
+      expect(restored.clips[0].effect, ClipEffect.none);
+      expect(restored.filter.intensity, 1.0);
+      expect(restored.filter.sharpen, 0);
+      expect(restored.filter.warmth, 0);
+      expect(restored.audio.musicFadeIn, isFalse);
+      expect(restored.audio.musicFadeOut, isFalse);
+      // The old fields survive untouched.
+      expect(restored.filter.preset, VideoFilterPreset.sepia);
+      expect(restored.title.text, 'My Holiday');
+    });
+
+    test('an emoji sticker round-trips', () {
+      // The badge case rides the fully-loaded project above; the
+      // emoji case is a different field of the same model.
+      const project = Project(
+        clips: [],
+        sticker: StickerSettings(emoji: '🔥'),
+      );
+      final restored = Project.fromJson(project.toJson());
+      expect(restored.sticker.emoji, '🔥');
+      expect(restored.sticker.badge, isNull);
+      expect(restored.sticker.hasSticker, isTrue);
     });
 
     test('the JSON text itself round-trips (encode -> decode)', () {
