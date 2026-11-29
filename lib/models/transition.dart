@@ -47,7 +47,20 @@ enum TransitionKind {
   fadeWhite('Fade White', 'fadewhite'),
 
   // The picture breaks into big blocks and re-forms as the new clip.
-  pixelize('Pixelize', 'pixelize');
+  pixelize('Pixelize', 'pixelize'),
+
+  // The old clip shrinks away inside a closing circle, revealing
+  // the new one — the mirror of Circle Open.
+  circleClose('Circle Close', 'circleclose'),
+
+  // The new clip wipes over the old one from the bottom.
+  wipeUp('Wipe Up', 'wipeup'),
+
+  // The new clip slides in from the top, pushing the old one down.
+  slideDown('Slide Down', 'slidedown'),
+
+  // The old clip zooms in and gives way to the new one.
+  zoomIn('Zoom In', 'zoomin');
 
   // Enums with fields need a const constructor.
   const TransitionKind(this.label, this.xfadeName);
