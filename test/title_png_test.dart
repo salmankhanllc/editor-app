@@ -7,6 +7,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:editor/engine/title_png.dart';
+import 'package:editor/models/sticker_settings.dart';
 import 'package:editor/models/title_settings.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -195,5 +196,138 @@ void main() {
       expect(bytes.length, greaterThan(100), reason: path);
       expect(pngSize(File(path)).$1, 720, reason: path);
     }
+  });
+
+  // Decodes a PNG to its raw RGBA bytes + dimensions, for the
+  // pixel-level proofs below. Runs inside runAsync (real codec).
+  Future<(List<int>, int, int)> decodeRgba(String path) async {
+    final bytes = await File(path).readAsBytes();
+    final codec = await ui.instantiateImageCodec(bytes);
+    final frame = await codec.getNextFrame();
+    final image = frame.image;
+    final data =
+        await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    final rgba = data!.buffer.asUint8List().toList();
+    final size = (image.width, image.height);
+    image.dispose();
+    codec.dispose();
+    return (rgba, size.$1, size.$2);
+  }
+
+  testWidgets('outline style draws a coloured stroke and a dark fill',
+      (tester) async {
+    // Yellow outline title: the pixel proof looks for yellow-ish
+    // pixels (the stroke, drawn by a Paint — present whatever font
+    // drew the glyphs) and dark translucent pixels (the fill),
+    // which plain white text would never produce.
+    final result = await tester.runAsync(() async {
+      final dir = await Directory.systemTemp.createTemp('editor_outl_');
+      final path = await renderer.render(
+        settings: const TitleSettings(
+          text: 'Hello',
+          style: TitleStyle.outline,
+          color: TitleColor.yellow,
+        ),
+        exportWidth: 720,
+        outputPath: '${dir.path}/outline.png',
+      );
+      final (rgba, w, h) = await decodeRgba(path);
+      var yellow = 0;
+      var darkFill = 0;
+      for (var i = 0; i < rgba.length; i += 4) {
+        final r = rgba[i], g = rgba[i + 1], b = rgba[i + 2], a = rgba[i + 3];
+        if (a < 40) continue;
+        // The chosen yellow (0xFFFFEB3B), tolerating antialiasing.
+        if (r > 200 && g > 180 && b < 130) yellow++;
+        // The dark translucent fill (black at 50% over nothing).
+        if (r < 70 && g < 70 && b < 70) darkFill++;
+      }
+      return (dir.path, yellow, darkFill, w, h);
+    });
+    final (dirPath, yellow, darkFill, w, h) = result!;
+    addTearDown(() {
+      final dir = Directory(dirPath);
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    expect(w, 720);
+    expect(h, greaterThan(0));
+    expect(yellow, greaterThan(50),
+        reason: 'the yellow stroke must really be drawn');
+    expect(darkFill, greaterThan(50),
+        reason: 'the dark fill must really be drawn');
+  });
+
+  testWidgets('a badge renders its coloured pill and white label',
+      (tester) async {
+    // The SUBSCRIBE badge: a red pill (0xFFE53935) with white
+    // bold text. The pill is drawn by a Paint, so its pixels are
+    // provable in any environment: lots of red, some white (the
+    // letters), sane strip dimensions.
+    final result = await tester.runAsync(() async {
+      final dir = await Directory.systemTemp.createTemp('editor_badge_');
+      final path = await renderer.renderBadge(
+        badge: StickerBadge.subscribe,
+        size: TitleSize.medium,
+        exportWidth: 720,
+        outputPath: '${dir.path}/badge.png',
+      );
+      final (rgba, w, h) = await decodeRgba(path);
+      var red = 0;
+      var white = 0;
+      for (var i = 0; i < rgba.length; i += 4) {
+        final r = rgba[i], g = rgba[i + 1], b = rgba[i + 2], a = rgba[i + 3];
+        if (a < 200) continue;
+        if (r > 180 && g < 110 && b < 110) red++;
+        if (r > 230 && g > 230 && b > 230) white++;
+      }
+      return (dir.path, red, white, w, h);
+    });
+    final (dirPath, red, white, w, h) = result!;
+    addTearDown(() {
+      final dir = Directory(dirPath);
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    // A wide, short strip — a pill, not a square.
+    expect(w, greaterThan(h * 2), reason: 'badge is ${w}x$h');
+    expect(red, greaterThan(1000), reason: 'the red pill fill');
+    expect(white, greaterThan(50), reason: 'the white label letters');
+  });
+
+  testWidgets('a sticker renders a real PNG with drawn pixels',
+      (tester) async {
+    // HONEST SCOPE: this environment's Flutter test engine cannot
+    // rasterise colour emoji (verified: even an explicit
+    // 'Noto Color Emoji' family yields the placeholder box) — on
+    // the phone, Android's own emoji font draws the real glyph
+    // through the same text layout. What this test proves is the
+    // part this machine CAN prove: renderSticker produces a real
+    // PNG, hugging the glyph, with actually-drawn (non-transparent)
+    // pixels — the drawing pipeline the export overlays.
+    final result = await tester.runAsync(() async {
+      final dir = await Directory.systemTemp.createTemp('editor_stkr_');
+      final path = await renderer.renderSticker(
+        emoji: '🔥',
+        size: TitleSize.large,
+        exportWidth: 720,
+        outputPath: '${dir.path}/sticker.png',
+      );
+      final bytes = await File(path).readAsBytes();
+      final (rgba, w, h) = await decodeRgba(path);
+      var drawn = 0;
+      for (var i = 3; i < rgba.length; i += 4) {
+        if (rgba[i] > 30) drawn++;
+      }
+      return (dir.path, bytes.length, drawn, w, h);
+    });
+    final (dirPath, byteCount, drawn, w, h) = result!;
+    addTearDown(() {
+      final dir = Directory(dirPath);
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    expect(byteCount, greaterThan(100));
+    expect(w, greaterThan(0));
+    expect(h, greaterThan(0));
+    expect(drawn, greaterThan(100),
+        reason: 'the sticker canvas must carry drawn pixels');
   });
 }
