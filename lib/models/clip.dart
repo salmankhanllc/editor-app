@@ -7,6 +7,8 @@
 // clips are immutable so the undo history in EditorState can safely keep
 // old copies.
 
+import 'clip_effect.dart';
+
 // One trimmed piece of a source video.
 class Clip {
   // The speeds the Speed tool offers, slowest to fastest. 1.0 is normal
@@ -48,6 +50,13 @@ class Clip {
   // enforces that).
   final double speed;
 
+  // The one visual effect applied to THIS clip in the export (none
+  // for most clips). Per-clip, unlike the project's filter look:
+  // the Effects tool sets it on the selected clip only, and the
+  // command builder applies its chain right after the filter step
+  // of this clip's segment.
+  final ClipEffect effect;
+
   const Clip({
     required this.id,
     required this.sourcePath,
@@ -59,6 +68,7 @@ class Clip {
     this.sourceHeight = 0,
     this.hasAudio = true,
     this.speed = 1.0,
+    this.effect = ClipEffect.none,
   });
 
   // The length of the used window measured in SOURCE time: how much of
@@ -90,13 +100,16 @@ class Clip {
       'sourceHeight': sourceHeight,
       'hasAudio': hasAudio,
       'speed': speed,
+      'effect': effect.name,
     };
   }
 
   // Rebuilds a clip from its toJson map. Throws when a field is
   // missing or of the wrong type — the project store catches that
   // and treats the whole saved project as unreadable rather than
-  // resuming from half a clip.
+  // resuming from half a clip. The ONE exception is the effect: it
+  // is read leniently (absent or unknown = no effect), because saves
+  // written before effects existed must still load.
   factory Clip.fromJson(Map<String, dynamic> json) {
     return Clip(
       id: json['id'] as String,
@@ -111,6 +124,10 @@ class Clip {
       sourceHeight: (json['sourceHeight'] as num).toInt(),
       hasAudio: json['hasAudio'] as bool,
       speed: (json['speed'] as num).toDouble(),
+      effect: ClipEffect.values.firstWhere(
+        (e) => e.name == json['effect'],
+        orElse: () => ClipEffect.none,
+      ),
     );
   }
 
@@ -122,6 +139,7 @@ class Clip {
     Duration? trimStart,
     Duration? trimEnd,
     double? speed,
+    ClipEffect? effect,
   }) {
     return Clip(
       id: id ?? this.id,
@@ -134,6 +152,7 @@ class Clip {
       sourceHeight: sourceHeight,
       hasAudio: hasAudio,
       speed: speed ?? this.speed,
+      effect: effect ?? this.effect,
     );
   }
 }
