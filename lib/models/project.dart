@@ -128,6 +128,21 @@ class Project {
   // Off (the default) leaves the audio exactly as mixed.
   final bool evenOutLoudness;
 
+  // The file name the user last chose for this project's main
+  // export, exactly as typed in the Export panel's File name
+  // field (wave 69) — the base name, without the ".mp4" the
+  // panel shows as the field's suffix. Empty (the default)
+  // means "no name chosen": exports are named the way they
+  // always were (a preset's pattern, or the dated name). The
+  // name is cleaned and uniquified at export time (see
+  // storage/export_name.dart), never here — what is stored is
+  // the user's own words, so the field can show them back
+  // exactly as typed when the project is opened again. Like
+  // the loudness choice it is export furniture, not an edit:
+  // changing it is not an undo step (see
+  // EditorState.setExportName).
+  final String exportName;
+
   // The timeline MARKERS (wave 34): bookmarks the user drops at
   // moments they mean to cut at, each stored as seconds along the
   // PROJECT timeline in export time — the same clock
@@ -171,6 +186,7 @@ class Project {
     this.background = const BackgroundSettings(),
     this.evenOutLoudness = false,
     this.markers = const [],
+    this.exportName = '',
   });
 
   // Brings raw marker values into the stored shape: non-finite
@@ -279,6 +295,9 @@ class Project {
       // JSON as it stands); the key is always present, so the
       // map's shape never changes.
       'markers': markers,
+      // The chosen export file name rides as the plain string
+      // it is; the key is always present, same habit.
+      'exportName': exportName,
       'clips': [for (final clip in clips) clip.toJson()],
     };
   }
@@ -422,6 +441,13 @@ class Project {
               totalSeconds,
             )
           : const [],
+      // The export-name key is read leniently the same way:
+      // saves written before the File name field existed carry
+      // no key, and they must still load — with no name chosen,
+      // as they were saved. A non-string value reads the same.
+      exportName: json['exportName'] is String
+          ? json['exportName'] as String
+          : '',
     );
   }
 
@@ -443,6 +469,7 @@ class Project {
     BackgroundSettings? background,
     bool? evenOutLoudness,
     List<double>? markers,
+    String? exportName,
   }) {
     return Project(
       clips: clips ?? this.clips,
@@ -461,6 +488,7 @@ class Project {
       background: background ?? this.background,
       evenOutLoudness: evenOutLoudness ?? this.evenOutLoudness,
       markers: markers ?? this.markers,
+      exportName: exportName ?? this.exportName,
     );
   }
 }
