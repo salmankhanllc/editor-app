@@ -55,4 +55,73 @@ enum ClipEffect {
   // True only for Slow Zoom, whose animated chain the builder must
   // compose from the clip's size and length.
   bool get isSlowZoom => this == ClipEffect.slowZoom;
+
+  // True when this effect has a STRENGTH the Amount slider can
+  // dose (Clip.effectAmount): its one parameter scales linearly
+  // from nothing at 0 to the full [chain] at 100. Mirror and
+  // Negative are NOT doseable — a flip and an inversion are on
+  // or off, with no halfway state — and None has nothing to dose.
+  bool get isDoseable =>
+      this == ClipEffect.vignette ||
+      this == ClipEffect.softBlur ||
+      this == ClipEffect.extraSharp ||
+      this == ClipEffect.slowZoom;
+
+  // This effect's static chain at the given Amount dose
+  // (0–100): each doseable effect's own parameter scaled
+  // linearly — Vignette's angle, Soft Blur's sigma, Extra
+  // Sharp's luma amount — so 100 returns [chain] EXACTLY as it
+  // has always been spelled (the byte-identity the export tests
+  // pin) and 0 returns '' (the effect leaves no trace in the
+  // segment). The binary effects (Mirror, Negative) return
+  // [chain] at every dose: the dose never reaches them. Slow
+  // Zoom returns '' at every dose — its chain is animated, so
+  // the command builder composes it from the dose itself.
+  String chainForAmount(int amount) {
+    switch (this) {
+      // Nothing to apply, at any dose.
+      case ClipEffect.none:
+      // Animated: the builder composes this one (see above).
+      case ClipEffect.slowZoom:
+        return '';
+      // Binary effects: the dose is ignored by design.
+      case ClipEffect.mirror:
+      case ClipEffect.negative:
+        return chain;
+      // Darkened corners: the angle is PI/4 at full dose.
+      case ClipEffect.vignette:
+        if (amount <= 0) return '';
+        if (amount >= 100) return chain;
+        // PI/4 × dose = PI × (amount / 400).
+        return 'vignette=PI*${_doseText(amount / 400)}';
+      // Overall blur: the sigma is 1.5 at full dose.
+      case ClipEffect.softBlur:
+        if (amount <= 0) return '';
+        if (amount >= 100) return chain;
+        return 'gblur=sigma=${_doseText(1.5 * amount / 100)}';
+      // Sharpening: the luma amount is 1.5 at full dose (the
+      // 7:7 kernel and the 0.0 chroma amount never change).
+      case ClipEffect.extraSharp:
+        if (amount <= 0) return '';
+        if (amount >= 100) return chain;
+        return 'unsharp=7:7:${_doseText(1.5 * amount / 100)}:7:7:0.0';
+    }
+  }
+}
+
+// Formats a dose-scaled parameter for an ffmpeg chain: at most
+// four decimals and no trailing-zero dust (0.125 -> "0.125",
+// 0.75 -> "0.75"), so generated commands stay short and stable.
+// Four decimals is far finer than any of the scaled parameters
+// can visibly differ by. (The command builder keeps its own
+// copy of this habit for its expressions.)
+String _doseText(double value) {
+  // Four decimals at most, then strip the padding zeros and a
+  // possibly orphaned decimal point.
+  var text = value.toStringAsFixed(4);
+  if (text.contains('.')) {
+    text = text.replaceAll(RegExp(r'0+$'), '');
+    if (text.endsWith('.')) text = text.substring(0, text.length - 1);
+  }
+  return text;
 }
