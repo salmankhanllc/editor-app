@@ -9,6 +9,7 @@
 
 import 'audio_fix.dart';
 import 'clip_effect.dart';
+import 'facecam_box.dart';
 
 // A named speed CURVE for one clip: instead of one constant speed,
 // the clip's used window plays as a short list of pieces, each at
@@ -263,6 +264,18 @@ class Clip {
   final Duration fadeInDuration;
   final Duration fadeOutDuration;
 
+  // Where this clip's facecam sits in its frame, for the
+  // Clipper Layout bake (wave 67, models/facecam_box.dart):
+  // the rectangle the Layout sheet shows over the frame and
+  // the bake crops as the tall video's top region. It is a
+  // SETTING, not an edit: moving it changes no file and no
+  // duration — it only steers the next Layout bake — and it
+  // rides through a bake untouched (the baked file's own
+  // facecam IS this box's crop, full-frame at the top, so a
+  // re-bake of a baked clip is refused by the bake's
+  // already-tall rule, never silently double-applied).
+  final FacecamBox facecamBox;
+
   const Clip({
     required this.id,
     required this.sourcePath,
@@ -283,6 +296,7 @@ class Clip {
     this.freezeDuration = Duration.zero,
     this.fadeInDuration = Duration.zero,
     this.fadeOutDuration = Duration.zero,
+    this.facecamBox = FacecamBox.defaultBox,
   });
 
   // The length of the used window measured in SOURCE time: how much of
@@ -459,6 +473,7 @@ class Clip {
       'freezeUs': freezeDuration.inMicroseconds,
       'fadeInUs': fadeInDuration.inMicroseconds,
       'fadeOutUs': fadeOutDuration.inMicroseconds,
+      'facecam': facecamBox.toJson(),
     };
   }
 
@@ -467,11 +482,11 @@ class Clip {
   // and treats the whole saved project as unreadable rather than
   // resuming from half a clip. The exceptions are the effect, the
   // effect's amount, the speed curve, the Voice Fix, the
-  // ignored flag, the backwards flag, the freeze and the two
-  // sound fades: all nine are read leniently (absent or
-  // unknown = none / full strength / unfixed / not ignored /
-  // forwards / no hold / no fades), because saves written
-  // before they existed must still load.
+  // ignored flag, the backwards flag, the freeze, the two
+  // sound fades and the facecam box: all ten are read leniently
+  // (absent or unknown = none / full strength / unfixed / not
+  // ignored / forwards / no hold / no fades / the default box),
+  // because saves written before they existed must still load.
   factory Clip.fromJson(Map<String, dynamic> json) {
     // The stored curve, read first: the backwards flag below
     // defers to it (the two never stand together — see
@@ -550,6 +565,16 @@ class Clip {
             .clamp(0, fadeChoices.last.inMicroseconds)
             .toInt(),
       ),
+      // Lenient like the fades: a save from before the Layout
+      // bake existed carries no key, and its clips all wear
+      // the default streamer-corner box. A stored map is read
+      // by FacecamBox.fromJson, which pins it inside the
+      // frame field by field.
+      facecamBox: json['facecam'] is Map
+          ? FacecamBox.fromJson(
+              (json['facecam'] as Map).cast<String, dynamic>(),
+            )
+          : FacecamBox.defaultBox,
     );
   }
 
@@ -581,6 +606,7 @@ class Clip {
     Duration? freezeDuration,
     Duration? fadeInDuration,
     Duration? fadeOutDuration,
+    FacecamBox? facecamBox,
   }) {
     return Clip(
       id: id ?? this.id,
@@ -602,6 +628,7 @@ class Clip {
       freezeDuration: freezeDuration ?? this.freezeDuration,
       fadeInDuration: fadeInDuration ?? this.fadeInDuration,
       fadeOutDuration: fadeOutDuration ?? this.fadeOutDuration,
+      facecamBox: facecamBox ?? this.facecamBox,
     );
   }
 }
