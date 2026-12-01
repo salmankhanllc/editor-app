@@ -26,9 +26,12 @@ import 'package:material_ui/material_ui.dart';
 import 'account/key_value_store.dart';
 import 'engine/filter_preview_service.dart';
 import 'engine/photo_preview_service.dart';
+import 'engine/photo_video_service.dart';
+import 'engine/project_package.dart';
 import 'engine/thumbnail_service.dart';
 import 'settings/editor_defaults.dart';
 import 'ui/app_shell.dart';
+import 'ui/app_theme.dart';
 
 Future<void> main() async {
   // Storage must be readable before runApp, so the binding is
@@ -63,6 +66,10 @@ class EditorApp extends StatefulWidget {
     this.thumbnailService,
     this.filterPreviewService,
     this.photoPreviewService,
+    this.packageService,
+    this.packagePicker,
+    this.photoVideoService,
+    this.photoVideoPicker,
   });
 
   // The string store behind accounts + defaults + the project
@@ -72,8 +79,9 @@ class EditorApp extends StatefulWidget {
   // itself.
   final KeyValueStore? keyValueStore;
 
-  // The accent seed colour (ARGB) the theme starts with: the user's
-  // saved pick, read at start-up. Null = the app's original green.
+  // The shell accent colour (ARGB) the theme starts with: the
+  // user's saved pick, read at start-up. Null = the design cyan
+  // default.
   final int? initialAccentArgb;
 
   // The LIVE auto-save switch the start-up created, handed down to
@@ -95,6 +103,25 @@ class EditorApp extends StatefulWidget {
   // through it to the photo editor). Null = the real one.
   final PhotoPreviewService? photoPreviewService;
 
+  // Optional project-package service, handed on to the shell
+  // (tests pass one working over temp folders). Null = the real
+  // platform one.
+  final ProjectPackageService? packageService;
+
+  // Optional package-file picker, handed on to the shell (tests
+  // answer a prepared package path). Null = the real file picker.
+  final Future<String?> Function()? packagePicker;
+
+  // Optional photo-to-video renderer, handed on to the shell
+  // (tests pass a fake that "renders" into a temp folder). Null =
+  // the real platform one.
+  final PhotoToVideoService? photoVideoService;
+
+  // Optional photo picker for the shell's Photo to Video door,
+  // handed on to the shell (tests answer a prepared photo path).
+  // Null = the real file picker.
+  final Future<String?> Function()? photoVideoPicker;
+
   @override
   State<EditorApp> createState() => _EditorAppState();
 }
@@ -110,14 +137,16 @@ class _EditorAppState extends State<EditorApp> {
   late final AutoSaveSwitch _autoSaveSwitch =
       widget.autoSaveSwitch ?? AutoSaveSwitch(true);
 
-  // The accent seed colour currently in force, as an ARGB integer.
-  // Starts at the saved pick (or the original green) and changes
-  // when Settings reports a new pick.
+  // The shell accent colour currently in force, as an ARGB
+  // integer. Starts at the saved pick (or the design cyan) and
+  // changes when Settings reports a new pick.
   late int _accentArgb =
       widget.initialAccentArgb ?? EditorDefaults.defaultAccentArgb;
 
-  // A new accent pick from Settings: rebuild with the new seed, so
-  // every button and highlight in the app changes colour at once.
+  // A new accent pick from Settings: rebuild the shell theme
+  // around it, so the shell's buttons and highlights change
+  // colour at once. The editor keeps its fixed design cyan
+  // either way (wave 28's accent scoping, see app_theme.dart).
   // (The pick is also persisted by Settings itself; this callback
   // is only the live half.)
   void _onAccentChanged(int argb) {
@@ -128,23 +157,26 @@ class _EditorAppState extends State<EditorApp> {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: 'Editor',
-      // Dark professional editor theme: near-black surfaces, one bright
-      // accent for the important actions — the accent the user picked.
-      theme: ThemeData(
-        useMaterial3: true,
-        brightness: Brightness.dark,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: Color(_accentArgb),
-          brightness: Brightness.dark,
-        ),
-        scaffoldBackgroundColor: const Color(0xFF0F1115),
-      ),
+      // No debug banner ribbon (Wave 21): it only ever showed
+      // in debug builds, and the design screenshots are captured
+      // in one — the ribbon is not part of the design.
+      debugShowCheckedModeBanner: false,
+      // The app's root theme is the LIGHT shell theme (wave 28's
+      // two-world design): the shell and every non-editor screen
+      // live in it. The video and photo editors are wrapped in
+      // the dark editor theme at their route pushes (app_shell),
+      // so the accent picked here tints shell highlights only.
+      theme: buildShellTheme(_accentArgb),
       home: AppShell(
         keyValueStore: _kv,
         autoSaveSwitch: _autoSaveSwitch,
         thumbnailService: widget.thumbnailService,
         filterPreviewService: widget.filterPreviewService,
         photoPreviewService: widget.photoPreviewService,
+        packageService: widget.packageService,
+        packagePicker: widget.packagePicker,
+        photoVideoService: widget.photoVideoService,
+        photoVideoPicker: widget.photoVideoPicker,
         onAccentChanged: _onAccentChanged,
       ),
     );
