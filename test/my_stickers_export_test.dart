@@ -205,8 +205,9 @@ void main() {
     );
     // The plain success wording, with NO sticker gap line.
     expect(
-      find.text('Saved to your Gallery — look in the album '
-          'Movies/Editor'),
+      find.textContaining(RegExp(
+          r'^Saved as Editor_.+\.mp4 — look in the album '
+          r'Movies/Editor$')),
       findsOneWidget,
     );
     expect(find.textContaining('sticker photo could not be found'),
@@ -243,10 +244,11 @@ void main() {
     // The result line names the gap in the exact words, under
     // the saved line.
     expect(
-      find.text('Saved to your Gallery — look in the album '
-          'Movies/Editor\n'
-          'The sticker photo could not be found, so the video '
-          'was made without it.'),
+      find.textContaining(RegExp(
+          r'^Saved as Editor_.+\.mp4 — look in the album '
+          r'Movies/Editor\n'
+          r'The sticker photo could not be found, so the video '
+          r'was made without it\.$')),
       findsOneWidget,
     );
   });
@@ -271,8 +273,9 @@ void main() {
       hasLength(1),
     );
     expect(
-      find.text('Saved to your Gallery — look in the album '
-          'Movies/Editor'),
+      find.textContaining(RegExp(
+          r'^Saved as Editor_.+\.mp4 — look in the album '
+          r'Movies/Editor$')),
       findsOneWidget,
     );
   });
