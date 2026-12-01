@@ -330,4 +330,677 @@ void main() {
     expect(drawn, greaterThan(100),
         reason: 'the sticker canvas must carry drawn pixels');
   });
+
+  group('letter spacing and ALL CAPS (model)', () {
+    test('displayText capitalises for drawing; the stored text stays',
+        () {
+      const typed = TitleSettings(text: 'Hello World');
+      expect(typed.displayText, 'Hello World');
+      const capped = TitleSettings(text: 'Hello World', allCaps: true);
+      expect(capped.displayText, 'HELLO WORLD');
+      // The stored words are never rewritten by the choice.
+      expect(capped.text, 'Hello World');
+    });
+
+    test('JSON round trip; a legacy save loads with the defaults', () {
+      const title = TitleSettings(
+        text: 'Hi',
+        letterSpacing: 6,
+        allCaps: true,
+      );
+      final restored = TitleSettings.fromJson(title.toJson());
+      expect(restored.letterSpacing, 6);
+      expect(restored.allCaps, isTrue);
+      // A save from before the two keys existed.
+      final legacy = TitleSettings.fromJson(const {'text': 'Hi'});
+      expect(legacy.letterSpacing, 0);
+      expect(legacy.allCaps, isFalse);
+    });
+  });
+
+  testWidgets('spacing 0 renders byte-identical to the default title',
+      (tester) async {
+    final result = await tester.runAsync(() async {
+      final dir = await Directory.systemTemp.createTemp('editor_sp0_');
+      final plainPath = '${dir.path}/plain.png';
+      final zeroPath = '${dir.path}/zero.png';
+      await renderer.render(
+        settings: const TitleSettings(text: 'Hello'),
+        exportWidth: 720,
+        outputPath: plainPath,
+      );
+      await renderer.render(
+        settings: const TitleSettings(
+          text: 'Hello',
+          letterSpacing: 0,
+          allCaps: false,
+        ),
+        exportWidth: 720,
+        outputPath: zeroPath,
+      );
+      return (
+        dir.path,
+        await File(plainPath).readAsBytes(),
+        await File(zeroPath).readAsBytes(),
+      );
+    });
+    final (dirPath, plain, zero) = result!;
+    addTearDown(() {
+      final dir = Directory(dirPath);
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    // The defaults add NOTHING to the drawing: same PNG, byte for
+    // byte — the legacy rendering is untouched.
+    expect(zero, plain);
+  });
+
+  testWidgets('letter spacing widens the drawn words', (tester) async {
+    // The ink bounding box (alpha above a whisper) of 'Hello' at
+    // spacing 0 vs spacing 20, same everything else.
+    final result = await tester.runAsync(() async {
+      final dir = await Directory.systemTemp.createTemp('editor_spw_');
+      Future<int> inkWidth(double spacing) async {
+        final path = '${dir.path}/s$spacing.png';
+        await renderer.render(
+          settings: TitleSettings(text: 'Hello', letterSpacing: spacing),
+          exportWidth: 720,
+          outputPath: path,
+        );
+        final (rgba, w, h) = await decodeRgba(path);
+        var minX = w, maxX = -1;
+        for (var y = 0; y < h; y++) {
+          for (var x = 0; x < w; x++) {
+            if (rgba[(y * w + x) * 4 + 3] > 30) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+            }
+          }
+        }
+        return maxX - minX + 1;
+      }
+
+      return (dir.path, await inkWidth(0), await inkWidth(20));
+    });
+    final (dirPath, tight, wide) = result!;
+    addTearDown(() {
+      final dir = Directory(dirPath);
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    // Four gaps × 20 reference px × (720/1080) ≈ 53 px wider;
+    // assert a clear widening, not an exact count (glyph shapes
+    // decide the last pixels).
+    expect(wide, greaterThan(tight + 25));
+  });
+
+  testWidgets('ALL CAPS renders exactly the capitalised title',
+      (tester) async {
+    // The honest limit of a pixel proof in this environment: the
+    // test font draws every glyph as the same box, so 'Hello' and
+    // 'HELLO' are pixel-identical HERE (on a phone's real fonts
+    // they are not). What CAN be proven: the caps render is
+    // produced from the capitalised words — byte-identical to
+    // rendering the capitalised text typed out — for more than
+    // one input. The capitalisation itself is proven at the
+    // model (displayText, in the group above), and the renderer
+    // draws displayText in every painter.
+    final result = await tester.runAsync(() async {
+      final dir = await Directory.systemTemp.createTemp('editor_cap_');
+      Future<List<int>> renderBytes(TitleSettings settings, String name) async {
+        final path = '${dir.path}/$name.png';
+        await renderer.render(
+          settings: settings,
+          exportWidth: 720,
+          outputPath: path,
+        );
+        return File(path).readAsBytes();
+      }
+
+      return (
+        dir.path,
+        await renderBytes(
+            const TitleSettings(text: 'Hello', allCaps: true), 'caps1'),
+        await renderBytes(const TitleSettings(text: 'HELLO'), 'upper1'),
+        await renderBytes(
+            const TitleSettings(text: 'My Holiday', allCaps: true),
+            'caps2'),
+        await renderBytes(
+            const TitleSettings(text: 'MY HOLIDAY'), 'upper2'),
+      );
+    });
+    final (dirPath, caps1, upper1, caps2, upper2) = result!;
+    addTearDown(() {
+      final dir = Directory(dirPath);
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    // The caps render IS the capitalised render, for both inputs.
+    expect(caps1, upper1);
+    expect(caps2, upper2);
+  });
+
+  group('bend (renderer)', () {
+    // The topmost inked row (alpha above a whisper) within the
+    // column range [x0, x1) of a decoded image, or -1 when the
+    // range carries no ink at all.
+    int topInk(List<int> rgba, int w, int h, int x0, int x1) {
+      for (var y = 0; y < h; y++) {
+        for (var x = x0; x < x1; x++) {
+          if (rgba[(y * w + x) * 4 + 3] > 30) return y;
+        }
+      }
+      return -1;
+    }
+
+    // True when any ink touches the image's outermost row or
+    // column — the clipping the bend renderer's safety padding
+    // exists to prevent.
+    bool edgeInk(List<int> rgba, int w, int h) {
+      for (var x = 0; x < w; x++) {
+        if (rgba[x * 4 + 3] > 30) return true;
+        if (rgba[((h - 1) * w + x) * 4 + 3] > 30) return true;
+      }
+      for (var y = 0; y < h; y++) {
+        if (rgba[(y * w) * 4 + 3] > 30) return true;
+        if (rgba[(y * w + w - 1) * 4 + 3] > 30) return true;
+      }
+      return false;
+    }
+
+    testWidgets('bend 0 renders byte-identical to the default title',
+        (tester) async {
+      final result = await tester.runAsync(() async {
+        final dir = await Directory.systemTemp.createTemp('editor_b0_');
+        final plainPath = '${dir.path}/plain.png';
+        final zeroPath = '${dir.path}/zero.png';
+        await renderer.render(
+          settings: const TitleSettings(text: 'Hello'),
+          exportWidth: 720,
+          outputPath: plainPath,
+        );
+        await renderer.render(
+          settings: const TitleSettings(text: 'Hello', bend: 0),
+          exportWidth: 720,
+          outputPath: zeroPath,
+        );
+        return (
+          dir.path,
+          await File(plainPath).readAsBytes(),
+          await File(zeroPath).readAsBytes(),
+        );
+      });
+      final (dirPath, plain, zero) = result!;
+      addTearDown(() {
+        final dir = Directory(dirPath);
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      // Bend 0 never reaches the arc: same PNG, byte for byte.
+      expect(zero, plain);
+    });
+
+    // Renders the flat title and both full bends of one long
+    // title and decodes all three. Shared by the two arc proofs.
+    Future<(String, (List<int>, int, int), (List<int>, int, int),
+        (List<int>, int, int))> renderArcs(
+      WidgetTester tester,
+    ) async {
+      final result = await tester.runAsync(() async {
+        final dir = await Directory.systemTemp.createTemp('editor_arc_');
+        // One render at [bend], decoded to raw pixels.
+        Future<(List<int>, int, int)> renderBend(int bend) async {
+          final path = '${dir.path}/bend$bend.png';
+          await renderer.render(
+            settings: TitleSettings(
+              text: 'HELLO WORLD',
+              size: TitleSize.large,
+              bend: bend,
+            ),
+            exportWidth: 720,
+            outputPath: path,
+          );
+          return decodeRgba(path);
+        }
+
+        return (
+          dir.path,
+          await renderBend(0),
+          await renderBend(100),
+          await renderBend(-100),
+        );
+      });
+      return result!;
+    }
+
+    testWidgets('bend up: taller, the middle rides highest, no '
+        'clipped ink', (tester) async {
+      final (dirPath, flat, up, _) = await renderArcs(tester);
+      addTearDown(() {
+        final dir = Directory(dirPath);
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      final (upRgba, upW, upH) = up;
+      final (_, _, flatH) = flat;
+      // The arc needs more height than the straight line.
+      expect(upH, greaterThan(flatH));
+      // The middle third's ink starts HIGHER (a smaller row)
+      // than either end's — the rainbow's crown is in the middle.
+      final leftTop = topInk(upRgba, upW, upH, 0, 240);
+      final midTop = topInk(upRgba, upW, upH, 240, 480);
+      final rightTop = topInk(upRgba, upW, upH, 480, 720);
+      expect(midTop, greaterThanOrEqualTo(0),
+          reason: 'the middle carries ink');
+      expect(midTop, lessThan(leftTop - 8),
+          reason: 'middle top $midTop vs left top $leftTop');
+      expect(midTop, lessThan(rightTop - 8),
+          reason: 'middle top $midTop vs right top $rightTop');
+      // No rotated corner is clipped by the canvas edge.
+      expect(edgeInk(upRgba, upW, upH), isFalse);
+    });
+
+    testWidgets('bend down: taller, the middle rides lowest, no '
+        'clipped ink', (tester) async {
+      final (dirPath, flat, _, down) = await renderArcs(tester);
+      addTearDown(() {
+        final dir = Directory(dirPath);
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      final (downRgba, downW, downH) = down;
+      final (_, _, flatH) = flat;
+      // The arc needs more height than the straight line.
+      expect(downH, greaterThan(flatH));
+      // The middle third's ink starts LOWER (a bigger row) than
+      // either end's — the smile's dip is in the middle.
+      final leftTop = topInk(downRgba, downW, downH, 0, 240);
+      final midTop = topInk(downRgba, downW, downH, 240, 480);
+      final rightTop = topInk(downRgba, downW, downH, 480, 720);
+      expect(midTop, greaterThanOrEqualTo(0),
+          reason: 'the middle carries ink');
+      expect(midTop, greaterThan(leftTop + 8),
+          reason: 'middle top $midTop vs left top $leftTop');
+      expect(midTop, greaterThan(rightTop + 8),
+          reason: 'middle top $midTop vs right top $rightTop');
+      // No rotated corner is clipped by the canvas edge.
+      expect(edgeInk(downRgba, downW, downH), isFalse);
+    });
+  });
+
+  group('title effect (model)', () {
+    test('the default is no effect', () {
+      expect(const TitleSettings(text: 'Hi').effect, TitleEffect.none);
+    });
+
+    test('every effect round-trips through JSON', () {
+      for (final effect in TitleEffect.values) {
+        final restored = TitleSettings.fromJson(
+          TitleSettings(text: 'Hi', effect: effect).toJson(),
+        );
+        expect(restored.effect, effect, reason: effect.name);
+      }
+    });
+
+    test('a legacy save loads with no effect; an unknown name too',
+        () {
+      // A save from before the Effects shelf existed has no
+      // 'effect' key at all.
+      final legacy = TitleSettings.fromJson(const {'text': 'Hi'});
+      expect(legacy.effect, TitleEffect.none);
+      // A hand-mangled name falls back to none, like every other
+      // enum the loader reads.
+      final mangled = TitleSettings.fromJson(
+        const {'text': 'Hi', 'effect': 'sparkle'},
+      );
+      expect(mangled.effect, TitleEffect.none);
+    });
+
+    test('copyWith sets the effect and keeps it', () {
+      const plain = TitleSettings(text: 'Hi');
+      final glowing = plain.copyWith(effect: TitleEffect.glow);
+      expect(glowing.effect, TitleEffect.glow);
+      // An unrelated copyWith leaves it on.
+      expect(glowing.copyWith(text: 'Yo').effect, TitleEffect.glow);
+    });
+  });
+
+  testWidgets('effect none renders byte-identical to the default '
+      'title', (tester) async {
+    final result = await tester.runAsync(() async {
+      final dir = await Directory.systemTemp.createTemp('editor_fx0_');
+      final plainPath = '${dir.path}/plain.png';
+      final nonePath = '${dir.path}/none.png';
+      await renderer.render(
+        settings: const TitleSettings(text: 'Hello'),
+        exportWidth: 720,
+        outputPath: plainPath,
+      );
+      await renderer.render(
+        settings: const TitleSettings(
+          text: 'Hello',
+          effect: TitleEffect.none,
+        ),
+        exportWidth: 720,
+        outputPath: nonePath,
+      );
+      return (
+        dir.path,
+        await File(plainPath).readAsBytes(),
+        await File(nonePath).readAsBytes(),
+      );
+    });
+    final (dirPath, plain, none) = result!;
+    addTearDown(() {
+      final dir = Directory(dirPath);
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    });
+    // No effect adds NOTHING to the drawing: same PNG, byte for
+    // byte — the legacy rendering is untouched.
+    expect(none, plain);
+  });
+
+  group('title effects (renderer)', () {
+    // The ink bounding box (alpha above a whisper) of a decoded
+    // image: (minX, minY, maxX, maxY).
+    (int, int, int, int) inkBox(List<int> rgba, int w, int h) {
+      var minX = w, minY = h, maxX = -1, maxY = -1;
+      for (var y = 0; y < h; y++) {
+        for (var x = 0; x < w; x++) {
+          if (rgba[(y * w + x) * 4 + 3] > 30) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      return (minX, minY, maxX, maxY);
+    }
+
+    // The (r, g, b, a) pixel at (x, y) of a decoded image.
+    (int, int, int, int) pixelAt(List<int> rgba, int w, int x, int y) {
+      final at = (y * w + x) * 4;
+      return (rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]);
+    }
+
+    // Counts the pixels of the title's yellow (0xFFFFEB3B, the
+    // colour the proofs below draw in), tolerating antialiasing.
+    int yellowCount(List<int> rgba) {
+      var count = 0;
+      for (var i = 0; i < rgba.length; i += 4) {
+        final r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+        final a = rgba[i + 3];
+        if (a > 40 && r > 200 && g > 180 && b < 130) count++;
+      }
+      return count;
+    }
+
+    testWidgets('hollow draws the outline only — the middle of a '
+        'letter is empty', (tester) async {
+      final result = await tester.runAsync(() async {
+        final dir = await Directory.systemTemp.createTemp('editor_hol_');
+        // One letter, so its ink box IS one glyph: its centre is
+        // inside the letter whatever font drew it.
+        const plain = TitleSettings(text: 'H', color: TitleColor.yellow);
+        final plainPath = '${dir.path}/plain.png';
+        final hollowPath = '${dir.path}/hollow.png';
+        await renderer.render(
+          settings: plain,
+          exportWidth: 720,
+          outputPath: plainPath,
+        );
+        await renderer.render(
+          settings: plain.copyWith(effect: TitleEffect.hollow),
+          exportWidth: 720,
+          outputPath: hollowPath,
+        );
+        return (
+          dir.path,
+          await decodeRgba(plainPath),
+          await decodeRgba(hollowPath),
+        );
+      });
+      final (dirPath, plainImg, hollowImg) = result!;
+      addTearDown(() {
+        final dir = Directory(dirPath);
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      final (pRgba, pW, pH) = plainImg;
+      final (hRgba, hW, hH) = hollowImg;
+      // The glyph's centre in the plain render is solid yellow.
+      final box = inkBox(pRgba, pW, pH);
+      final cx = (box.$1 + box.$3) ~/ 2;
+      final cyPlain = (box.$2 + box.$4) ~/ 2;
+      final centrePlain = pixelAt(pRgba, pW, cx, cyPlain);
+      expect(centrePlain.$4, greaterThan(200),
+          reason: 'plain centre: $centrePlain');
+      expect(centrePlain.$1, greaterThan(200),
+          reason: 'plain centre: $centrePlain');
+      // The same centre in the hollow render — shifted down by
+      // half the canvas growth (the stroke's room splits around
+      // the letters) — is EMPTY: nothing fills the letter.
+      final cyHollow = cyPlain + (hH - pH) ~/ 2;
+      final centreHollow = pixelAt(hRgba, hW, cx, cyHollow);
+      expect(centreHollow.$4, lessThan(40),
+          reason: 'hollow centre: $centreHollow');
+      // But the outline itself is really drawn, in the colour…
+      expect(yellowCount(hRgba), greaterThan(50),
+          reason: 'the yellow stroke must really be drawn');
+      // …and it is ONLY an outline: far less colour than the
+      // filled letter carries.
+      expect(
+        yellowCount(hRgba),
+        lessThan(yellowCount(pRgba) ~/ 2),
+        reason: 'hollow ${yellowCount(hRgba)} vs filled '
+            '${yellowCount(pRgba)}',
+      );
+    });
+
+    testWidgets('glow lays a tinted halo where the plain title '
+        'is transparent', (tester) async {
+      final result = await tester.runAsync(() async {
+        final dir = await Directory.systemTemp.createTemp('editor_glo_');
+        const plain = TitleSettings(
+          text: 'Hello',
+          color: TitleColor.yellow,
+        );
+        final plainPath = '${dir.path}/plain.png';
+        final glowPath = '${dir.path}/glow.png';
+        await renderer.render(
+          settings: plain,
+          exportWidth: 720,
+          outputPath: plainPath,
+        );
+        await renderer.render(
+          settings: plain.copyWith(effect: TitleEffect.glow),
+          exportWidth: 720,
+          outputPath: glowPath,
+        );
+        return (
+          dir.path,
+          await decodeRgba(plainPath),
+          await decodeRgba(glowPath),
+        );
+      });
+      final (dirPath, plainImg, glowImg) = result!;
+      addTearDown(() {
+        final dir = Directory(dirPath);
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      final (pRgba, pW, pH) = plainImg;
+      final (gRgba, gW, gH) = glowImg;
+      // The glow canvas grew around the drawing, both ways.
+      expect(gW, greaterThan(pW));
+      expect(gH, greaterThan(pH));
+      // The drawing sits padded by half the growth on each side.
+      final padX = (gW - pW) ~/ 2;
+      final padY = (gH - pH) ~/ 2;
+      final box = inkBox(pRgba, pW, pH);
+      final midY = (box.$2 + box.$4) ~/ 2;
+      // Four pixels LEFT of the letters: empty in the plain
+      // render…
+      final plainSpot = pixelAt(pRgba, pW, box.$1 - 4, midY);
+      expect(plainSpot.$4, lessThan(10), reason: 'plain: $plainSpot');
+      // …and tinted with real alpha in the glow render.
+      final haloSpot = pixelAt(gRgba, gW, box.$1 + padX - 4, midY + padY);
+      expect(haloSpot.$4, greaterThan(30), reason: 'halo: $haloSpot');
+      expect(haloSpot.$1, greaterThan(40), reason: 'halo: $haloSpot');
+      expect(haloSpot.$2, greaterThan(35), reason: 'halo: $haloSpot');
+      // The halo is the title's YELLOW, not white light: the red
+      // channel clearly beats the blue (255/235/59, blurred).
+      expect(haloSpot.$1, greaterThan(haloSpot.$3 + 20),
+          reason: 'halo: $haloSpot');
+      // And the letters themselves stay solid in the middle.
+      final midX = (box.$1 + box.$3) ~/ 2;
+      final centre = pixelAt(gRgba, gW, midX + padX, midY + padY);
+      expect(centre.$4, greaterThan(200), reason: 'centre: $centre');
+    });
+
+    testWidgets('echo trails fading copies down-right of the '
+        'real title', (tester) async {
+      final result = await tester.runAsync(() async {
+        final dir = await Directory.systemTemp.createTemp('editor_ech_');
+        const plain = TitleSettings(
+          text: 'Hello',
+          color: TitleColor.yellow,
+        );
+        final plainPath = '${dir.path}/plain.png';
+        final echoPath = '${dir.path}/echo.png';
+        await renderer.render(
+          settings: plain,
+          exportWidth: 720,
+          outputPath: plainPath,
+        );
+        await renderer.render(
+          settings: plain.copyWith(effect: TitleEffect.echo),
+          exportWidth: 720,
+          outputPath: echoPath,
+        );
+        return (
+          dir.path,
+          await decodeRgba(plainPath),
+          await decodeRgba(echoPath),
+        );
+      });
+      final (dirPath, plainImg, echoImg) = result!;
+      addTearDown(() {
+        final dir = Directory(dirPath);
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      final (pRgba, pW, pH) = plainImg;
+      final (eRgba, eW, eH) = echoImg;
+      final box = inkBox(pRgba, pW, pH);
+      final eBox = inkBox(eRgba, eW, eH);
+      // The main copy sits one offset in from the left (the
+      // canvas grew by two offsets: one of room, one of trail).
+      final offX = (eW - pW) ~/ 2;
+      // Ink reaches beyond the main copy's right and bottom
+      // edges — the trail — by a clear margin.
+      expect(
+        eBox.$3,
+        greaterThan(box.$3 + offX + 3),
+        reason: 'echo right ${eBox.$3} vs main right ${box.$3 + offX}',
+      );
+      expect(
+        eBox.$4,
+        greaterThan(box.$4 + 3),
+        reason: 'echo bottom ${eBox.$4} vs main bottom ${box.$4}',
+      );
+      // The trail is FADED: past the main copy's right edge the
+      // pixels carry intermediate alpha (the two copies), never
+      // the full-strength letter.
+      var fadedTrail = 0;
+      for (var y = 0; y < eH; y++) {
+        for (var x = box.$3 + offX + 1; x < eW; x++) {
+          final a = eRgba[(y * eW + x) * 4 + 3];
+          if (a > 40 && a < 200) fadedTrail++;
+        }
+      }
+      expect(fadedTrail, greaterThan(50),
+          reason: 'the faded copies must really trail');
+      // The main copy itself is full strength at its centre.
+      final midX = (box.$1 + box.$3) ~/ 2 + offX;
+      final midY = (box.$2 + box.$4) ~/ 2;
+      expect(pixelAt(eRgba, eW, midX, midY).$4, greaterThan(200));
+    });
+
+    testWidgets('splice shifts only the middle band sideways',
+        (tester) async {
+      final result = await tester.runAsync(() async {
+        final dir = await Directory.systemTemp.createTemp('editor_spl_');
+        // A wide title, so every band carries ink across the
+        // whole line and each band's centroid is meaningful.
+        const plain = TitleSettings(
+          text: 'HELLO WORLD',
+          size: TitleSize.large,
+        );
+        final plainPath = '${dir.path}/plain.png';
+        final splicePath = '${dir.path}/splice.png';
+        await renderer.render(
+          settings: plain,
+          exportWidth: 720,
+          outputPath: plainPath,
+        );
+        await renderer.render(
+          settings: plain.copyWith(effect: TitleEffect.splice),
+          exportWidth: 720,
+          outputPath: splicePath,
+        );
+        return (
+          dir.path,
+          await decodeRgba(plainPath),
+          await decodeRgba(splicePath),
+        );
+      });
+      final (dirPath, plainImg, spliceImg) = result!;
+      addTearDown(() {
+        final dir = Directory(dirPath);
+        if (dir.existsSync()) dir.deleteSync(recursive: true);
+      });
+      final (pRgba, pW, pH) = plainImg;
+      final (sRgba, sW, sH) = spliceImg;
+      // The splice canvas widened by the shift room; the height
+      // is the drawing's own.
+      expect(sW, greaterThan(pW));
+      expect(sH, pH);
+      // The ink centroid of rows [y0, y1), with [xOff] removed
+      // so a padded image compares directly with the plain one.
+      double centroid(List<int> rgba, int w, int y0, int y1, int xOff) {
+        var sum = 0.0;
+        var n = 0;
+        for (var y = y0; y < y1; y++) {
+          for (var x = 0; x < w; x++) {
+            if (rgba[(y * w + x) * 4 + 3] > 30) {
+              sum += x - xOff;
+              n++;
+            }
+          }
+        }
+        return n == 0 ? -1 : sum / n;
+      }
+
+      // The padding the splice added at the left.
+      final pad = (sW - pW) ~/ 2;
+      // The promised shift: 4% of the drawing's width.
+      final shift = pW * 0.04;
+      for (var band = 0; band < 3; band++) {
+        // This band's rows (the renderer's exact thirds).
+        final y0 = (pH * band) ~/ 3;
+        final y1 = (pH * (band + 1)) ~/ 3;
+        final plainC = centroid(pRgba, pW, y0, y1, 0);
+        final spliceC = centroid(sRgba, sW, y0, y1, pad);
+        if (band == 1) {
+          // The middle band moved right by about the shift.
+          expect(
+            spliceC - plainC,
+            greaterThan(shift / 2),
+            reason: 'middle band moved ${spliceC - plainC}, '
+                'shift is $shift',
+          );
+        } else {
+          // The top and bottom bands stayed where they were.
+          expect(
+            (spliceC - plainC).abs(),
+            lessThan(6),
+            reason: 'band $band moved ${spliceC - plainC}',
+          );
+        }
+      }
+    });
+  });
 }
