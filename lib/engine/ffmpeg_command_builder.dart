@@ -89,6 +89,7 @@ import '../models/clip_effect.dart';
 import '../models/logo_settings.dart';
 import '../models/motion_track.dart';
 import '../models/overlay_settings.dart';
+import '../models/placed_sound.dart';
 import '../models/project.dart';
 import '../models/sticker_settings.dart';
 import '../models/title_settings.dart';
@@ -1621,16 +1622,21 @@ class FfmpegCommandBuilder {
 
   // The filter statements that finish the joined audio ([aclip] in,
   // [aout] out) for a project with background music and/or muted
-  // original sound. Only called when one of those applies — with
-  // neither, the join names [aout] itself and none of this exists.
+  // original sound and/or placed sound effects. Only called when
+  // one of those applies — with none, the join names [aout] itself
+  // and none of this exists.
   //
   // [musicIndex] is the music file's input index; [totalEffective]
   // is the finished video's exact length (transitions accounted
-  // for), which the looped music is trimmed to.
+  // for), which the looped music is trimmed to. [sounds] are the
+  // placed sounds that will be heard (see build()'s pinning) and
+  // [soundIndices] their input indices, in the same order.
   List<String> _audioFinishStatements({
     required Project project,
     required int musicIndex,
     required Duration totalEffective,
+    required List<PlacedSound> sounds,
+    required List<int> soundIndices,
   }) {
     // The project's background-audio choices.
     final audio = project.audio;
@@ -1639,81 +1645,123 @@ class FfmpegCommandBuilder {
     // The clips' own sound level in the final audio: zero when
     // muted, full otherwise.
     final clipVolume = _volumeText(audio.originalMuted ? 0 : 1);
+    // The label the clips-and-music mix below produces: the final
+    // [aout] when no placed sounds follow it, a working [amain]
+    // when they do — the sounds are mixed onto it at the end.
+    // With no sounds the statements stay byte-identical to the
+    // ones this builder has always emitted.
+    final mixedLabel = sounds.isEmpty ? 'aout' : 'amain';
     if (!audio.hasMusic) {
-      // Muted with no music: the clips' track itself, silenced, IS
-      // the final audio — a silent track, never a missing one.
-      statements.add('[aclip]volume=$clipVolume[aout]');
-      return statements;
-    }
-    // Ducking is live only when a strength is chosen; its parameter
-    // set comes from the model (null = off).
-    final duckParams = audio.ducking.sidechainParams;
-    // The clips' sound at its chosen level, ready for mixing. With
-    // ducking, the levelled sound SPLITS: one copy goes to the mix
-    // as always, the second becomes the compressor's key — the
-    // music dips in response to exactly the sound the listener
-    // hears in the mix (a muted original therefore never dips the
-    // music: its key copy is silent, honestly). The routing was
-    // verified against the real ffmpeg before it was written here:
-    // a steady music tone under a coming-and-going voice tone
-    // dipped by the strength's measured amount and recovered fully.
-    if (duckParams != null) {
-      statements.add('[aclip]volume=$clipVolume,asplit=2[aclipv][akey]');
+      // Muted with no music: the clips' track itself, levelled, IS
+      // the mix the sounds (if any) land on — a silent track when
+      // muted, never a missing one.
+      statements.add('[aclip]volume=$clipVolume[$mixedLabel]');
+      // Skip the whole music branch below; the placed sounds (if
+      // any) are appended after it.
+      if (sounds.isEmpty) return statements;
     } else {
-      statements.add('[aclip]volume=$clipVolume[aclipv]');
+      // Ducking is live only when a strength is chosen; its parameter
+      // set comes from the model (null = off).
+      final duckParams = audio.ducking.sidechainParams;
+      // The clips' sound at its chosen level, ready for mixing. With
+      // ducking, the levelled sound SPLITS: one copy goes to the mix
+      // as always, the second becomes the compressor's key — the
+      // music dips in response to exactly the sound the listener
+      // hears in the mix (a muted original therefore never dips the
+      // music: its key copy is silent, honestly). The routing was
+      // verified against the real ffmpeg before it was written here:
+      // a steady music tone under a coming-and-going voice tone
+      // dipped by the strength's measured amount and recovered fully.
+      if (duckParams != null) {
+        statements.add('[aclip]volume=$clipVolume,asplit=2[aclipv][akey]');
+      } else {
+        statements.add('[aclip]volume=$clipVolume[aclipv]');
+      }
+      // The music's fades, appended after its volume when chosen: a
+      // 1-second fade in from the very start, and/or a 1-second fade
+      // out ending exactly with the video. They sit AFTER the atrim,
+      // so the fade-out's start is measured on the already-trimmed
+      // music — it is the fade the listener actually hears at the
+      // end of the finished video. A video of a second or less fades
+      // out from its start (the whole track is one short fade).
+      var fades = '';
+      if (audio.musicFadeIn) {
+        fades += ',afade=t=in:st=0:d=1';
+      }
+      if (audio.musicFadeOut) {
+        // Where the fade out begins: one second before the end.
+        final fadeOutStart = totalEffective > const Duration(seconds: 1)
+            ? totalEffective - const Duration(seconds: 1)
+            : Duration.zero;
+        fades += ',afade=t=out:st=${seconds(fadeOutStart)}:d=1';
+      }
+      // The music's level: the flat chosen volume, or — with envelope
+      // points — the compiled per-frame expression INSTEAD of it (the
+      // points' levels are absolute: the envelope is the volume, the
+      // slider's flat value no longer applies). The expression is
+      // single-quoted because its if() calls carry commas the filter
+      // parser would otherwise split on; eval=frame makes the volume
+      // filter re-read it on every frame so the level can travel.
+      final envelopeExpr = audio.envelopeExpression;
+      final musicVolume = envelopeExpr != null
+          ? "volume='$envelopeExpr':eval=frame"
+          : 'volume=${_volumeText(audio.musicVolume)}';
+      // The music: the looped input trimmed to the video's exact
+      // length, set to its level (flat or envelope), faded as chosen.
+      // With ducking the branch stops at a working label and the
+      // compressor statement below finishes it into [amusic].
+      final musicLabel = duckParams != null ? 'amusicraw' : 'amusic';
+      statements.add(
+        '[$musicIndex:a]atrim=0:${seconds(totalEffective)}'
+        ',$musicVolume$fades[$musicLabel]',
+      );
+      if (duckParams != null) {
+        // The duck itself: the prepared music is the compressor's
+        // main input, the clips' sound copy its sidechain key.
+        statements
+            .add('[amusicraw][akey]sidechaincompress=$duckParams[amusic]');
+      }
+      // The mix: the clips' sound decides the length (duration=first,
+      // so the mix is exactly as long as the joined video's audio),
+      // and dropout_transition=0 keeps the levels steady — no fading
+      // dips where one side's frames end.
+      statements.add(
+        '[aclipv][amusic]amix=inputs=2:duration=first'
+        ':dropout_transition=0[$mixedLabel]',
+      );
     }
-    // The music's fades, appended after its volume when chosen: a
-    // 1-second fade in from the very start, and/or a 1-second fade
-    // out ending exactly with the video. They sit AFTER the atrim,
-    // so the fade-out's start is measured on the already-trimmed
-    // music — it is the fade the listener actually hears at the
-    // end of the finished video. A video of a second or less fades
-    // out from its start (the whole track is one short fade).
-    var fades = '';
-    if (audio.musicFadeIn) {
-      fades += ',afade=t=in:st=0:d=1';
+    // The placed sounds (wave 70): each one is resampled to the
+    // engine's 48 kHz, delayed to its moment on the timeline and
+    // trimmed to the video's end (a sound placed near the end is
+    // cut by the end, never past it), then all of them are mixed
+    // onto the clips-and-music mix at once. The final mix keeps
+    // the mix's own length (duration=first) and does NOT
+    // normalise: a placed sound is meant to sit ON TOP of the
+    // mix at its own level, not to push everything else down
+    // (amix's normalise would divide every side by the input
+    // count). The routing was verified against the real ffmpeg
+    // before it was written here (the wave-70 export smoke
+    // test: a silent clip with a pop at 1s and a custom sound at
+    // 2s measures quiet, loud, loud in its three windows).
+    if (sounds.isNotEmpty) {
+      // The mix's label followed by every sound's branch label.
+      final mixInputs = StringBuffer('[amain]');
+      for (var i = 0; i < sounds.length; i++) {
+        // This sound's branch: resample, delay, trim.
+        statements.add(
+          '[${soundIndices[i]}:a]aresample=48000'
+          ',adelay=${sounds[i].at.inMilliseconds}:all=1'
+          ',atrim=0:${seconds(totalEffective)}[asfx$i]',
+        );
+        mixInputs.write('[asfx$i]');
+      }
+      // The final mix onto [aout].
+      statements.add(
+        '$mixInputs'
+        'amix=inputs=${sounds.length + 1}:duration=first'
+        ':dropout_transition=0:normalize=0[aout]',
+      );
     }
-    if (audio.musicFadeOut) {
-      // Where the fade out begins: one second before the end.
-      final fadeOutStart = totalEffective > const Duration(seconds: 1)
-          ? totalEffective - const Duration(seconds: 1)
-          : Duration.zero;
-      fades += ',afade=t=out:st=${seconds(fadeOutStart)}:d=1';
-    }
-    // The music's level: the flat chosen volume, or — with envelope
-    // points — the compiled per-frame expression INSTEAD of it (the
-    // points' levels are absolute: the envelope is the volume, the
-    // slider's flat value no longer applies). The expression is
-    // single-quoted because its if() calls carry commas the filter
-    // parser would otherwise split on; eval=frame makes the volume
-    // filter re-read it on every frame so the level can travel.
-    final envelopeExpr = audio.envelopeExpression;
-    final musicVolume = envelopeExpr != null
-        ? "volume='$envelopeExpr':eval=frame"
-        : 'volume=${_volumeText(audio.musicVolume)}';
-    // The music: the looped input trimmed to the video's exact
-    // length, set to its level (flat or envelope), faded as chosen.
-    // With ducking the branch stops at a working label and the
-    // compressor statement below finishes it into [amusic].
-    final musicLabel = duckParams != null ? 'amusicraw' : 'amusic';
-    statements.add(
-      '[$musicIndex:a]atrim=0:${seconds(totalEffective)}'
-      ',$musicVolume$fades[$musicLabel]',
-    );
-    if (duckParams != null) {
-      // The duck itself: the prepared music is the compressor's
-      // main input, the clips' sound copy its sidechain key.
-      statements
-          .add('[amusicraw][akey]sidechaincompress=$duckParams[amusic]');
-    }
-    // The mix: the clips' sound decides the length (duration=first,
-    // so the mix is exactly as long as the joined video's audio),
-    // and dropout_transition=0 keeps the levels steady — no fading
-    // dips where one side's frames end.
-    statements.add(
-      '[aclipv][amusic]amix=inputs=2:duration=first'
-      ':dropout_transition=0[aout]',
-    );
     return statements;
   }
 
@@ -2000,6 +2048,33 @@ class FfmpegCommandBuilder {
     // overlay input itself when there is one.
     final captionIndex = overlayIndex + (overlay != null ? 1 : 0);
 
+    // The placed sounds that will actually be heard (wave 70):
+    // a sound whose moment sits at or past the video's end
+    // covers no moment at all, so it is dropped here — it never
+    // becomes an input and leaves no trace in the arguments
+    // (the captions' pinning rule, on the same clock). A
+    // project with no placed sounds adds nothing at all: the
+    // build stays byte-identical to one made before placed
+    // sounds existed (a builder test pins that).
+    final effectiveSounds = <PlacedSound>[
+      for (final sound in project.sounds)
+        if (sound.at < project.totalDuration) sound,
+    ];
+
+    // Each effective sound's file becomes an input AFTER the
+    // caption PNGs — LAST, so no earlier input's index moves
+    // (the title's and logo's rule). Read once, plainly: the
+    // audio finishing delays it to its moment and trims it to
+    // the video's end.
+    for (final sound in effectiveSounds) {
+      args.addAll(['-i', sound.path]);
+    }
+
+    // The first sound input's index in the command, used by
+    // the audio finishing below: the caption block's index,
+    // plus however many inputs the captions occupy.
+    final soundIndex = captionIndex + effectiveCaptions.length;
+
     // True when any overlay still has to be laid over the joined
     // video: the joins then hand their video out as [vjoined] and
     // step 4's overlay chain produces the final [vout].
@@ -2018,10 +2093,12 @@ class FfmpegCommandBuilder {
         : project.totalDuration - fade * (project.clips.length - 1);
 
     // True when the joined audio still needs finishing after the
-    // join: music to mix in, or the clips' own sound to mute. When
-    // neither applies, the join names the final [aout] itself and
-    // the graph stays byte-identical to the original builder.
-    final finishAudio = audio.hasMusic || audio.originalMuted;
+    // join: music to mix in, the clips' own sound to mute, or
+    // placed sounds to lay over it. When none applies, the join
+    // names the final [aout] itself and the graph stays
+    // byte-identical to the original builder.
+    final finishAudio =
+        audio.hasMusic || audio.originalMuted || effectiveSounds.isNotEmpty;
 
     // The label the join hands the clips' audio to: the finisher's
     // [aclip] when finishing applies, otherwise the final [aout].
@@ -2440,13 +2517,18 @@ class FfmpegCommandBuilder {
     }
 
     // Step 5: the audio finishing, on the joined audio, when the
-    // project has music or is muted. The join above named its audio
-    // [aclip] for exactly this; the finisher turns it into [aout].
+    // project has music, is muted, or carries placed sounds. The
+    // join above named its audio [aclip] for exactly this; the
+    // finisher turns it into [aout].
     if (finishAudio) {
       joins.addAll(_audioFinishStatements(
         project: project,
         musicIndex: musicIndex,
         totalEffective: totalEffective,
+        sounds: effectiveSounds,
+        soundIndices: [
+          for (var i = 0; i < effectiveSounds.length; i++) soundIndex + i,
+        ],
       ));
     }
 
