@@ -100,7 +100,16 @@ enum TitleStyle {
   // The letters are drawn as a coloured outline (a stroke in the
   // title's chosen colour) over a dark, see-through fill — the
   // hollow-letters look of sports and music titles.
-  outline('Outline');
+  outline('Outline'),
+
+  // The GTA6-clipper hook heading (wave 67): the words ALL
+  // uppercased in the Anton display face, white on a solid
+  // near-black rounded box with a thin yellow border — and any
+  // word the user typed in ALL CAPS drawn yellow instead of
+  // white (the renderer's word-colour rule, engine/title_png
+  // .dart). The style owns its whole look: the title's colour,
+  // letter spacing and ALL CAPS choices do not apply to it.
+  clipper('Clipper');
 
   // Enums with fields need a const constructor.
   const TitleStyle(this.label);
