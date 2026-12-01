@@ -23,6 +23,7 @@ import '../models/facecam_box.dart';
 import '../models/fix_settings.dart';
 import '../models/logo_settings.dart';
 import '../models/overlay_settings.dart';
+import '../models/placed_sound.dart';
 import '../models/polish_recipe.dart';
 import '../models/project.dart';
 import '../models/saved_setup.dart';
@@ -1470,6 +1471,63 @@ class EditorState extends ChangeNotifier {
           musicName: name,
           musicFromVideo: fromVideo,
         ),
+      ),
+    );
+  }
+
+  // Places ONE sound effect on the project at [at] (export
+  // time — the playhead moment the Audio panel hands in): the
+  // file at [path] (the placement's own copy, made by the
+  // sound service before this call), known by [name], running
+  // [duration]. The start is pinned into the project as it
+  // stands (never before its first frame, never past its
+  // end), the list stays sorted by start time, and the whole
+  // placement is ONE undo step (the _commit habit). Answers
+  // the placement as stored, so the caller can speak about
+  // exactly what landed ("Whoosh added at 0:12.").
+  PlacedSound addSound({
+    required String path,
+    required String name,
+    required Duration at,
+    required Duration duration,
+  }) {
+    // The start, pinned into the project: a playhead read a
+    // hair past the end (a paused-at-the-last-frame player)
+    // still lands the sound at the end, not beyond it.
+    var start = at;
+    if (start < Duration.zero) start = Duration.zero;
+    if (start > _project.totalDuration) start = _project.totalDuration;
+    // The placement itself, with a fresh id from the same
+    // counter the clips use (ids only need to be unique).
+    final sound = PlacedSound(
+      id: 'sound-${_nextId++}',
+      path: path,
+      name: name,
+      at: start,
+      duration: duration,
+    );
+    // The list with the new sound, kept in start order (the
+    // panel lists them in the order they will be heard).
+    final sounds = [..._project.sounds, sound]
+      ..sort((a, b) => a.at.compareTo(b.at));
+    _commit(_project.copyWith(sounds: sounds));
+    return sound;
+  }
+
+  // Removes the placed sound with [soundId] — one undo step,
+  // like its adding. The sound's file copy is NOT deleted:
+  // undo may bring the placement back, and an orphaned copy
+  // in the placed folder is harmless (the Layout bake's
+  // leftover rule). An unknown id changes nothing.
+  void removeSound(String soundId) {
+    // Nothing to remove: no commit, no phantom undo step.
+    if (!_project.sounds.any((sound) => sound.id == soundId)) return;
+    _commit(
+      _project.copyWith(
+        sounds: [
+          for (final sound in _project.sounds)
+            if (sound.id != soundId) sound,
+        ],
       ),
     );
   }
