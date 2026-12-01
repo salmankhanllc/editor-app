@@ -1,11 +1,12 @@
 // settings_widget_test.dart — widget tests for the Settings screen:
 // opening it from the shell's Me tab, the six sections, the
-// create-account → signed-in → sign-out flow, defaults taps
-// persisting, and the Settings-wave features (edit name, change
-// password, delete account, accent colour, auto-save switch, clear
-// cache, What's New, the help and legal pages). Everything runs
-// against the in-memory fake store, so no platform storage (and no
-// SharedPreferences mock) is involved.
+// create-account → signed-in → sign-out flow, the rule that
+// Settings carries NO size/quality choices (they live in the
+// editor's Size / Quality tools), and the Settings-wave features
+// (edit name, change password, delete account, accent colour,
+// auto-save switch, clear cache, What's New, the help and legal
+// pages). Everything runs against the in-memory fake store, so no
+// platform storage (and no SharedPreferences mock) is involved.
 
 import 'dart:io';
 
@@ -75,9 +76,11 @@ void main() {
       findsOneWidget,
     );
 
-    // Editing defaults: header, both labelled choices, and the
-    // auto-save switch (scrolled into view — a settings page may
-    // scroll, unlike the editor).
+    // Editing defaults: the header and the auto-save switch —
+    // and NO size/quality choices: those live in the editor's
+    // Size / Quality tools, so Settings must not repeat them
+    // (scrolled into view — a settings page may scroll, unlike
+    // the editor).
     await tester.scrollUntilVisible(
       find.text('Editing defaults'),
       100,
@@ -85,23 +88,13 @@ void main() {
     );
     expect(find.text('Editing defaults'), findsOneWidget);
     await tester.scrollUntilVisible(
-      find.text('Default video size'),
-      100,
-      scrollable: settingsScrollable(),
-    );
-    expect(find.text('Default video size'), findsOneWidget);
-    await tester.scrollUntilVisible(
-      find.text('Default quality'),
-      100,
-      scrollable: settingsScrollable(),
-    );
-    expect(find.text('Default quality'), findsOneWidget);
-    await tester.scrollUntilVisible(
       find.text('Auto-save project'),
       100,
       scrollable: settingsScrollable(),
     );
     expect(find.text('Auto-save project'), findsOneWidget);
+    expect(find.text('Default video size'), findsNothing);
+    expect(find.text('Default quality'), findsNothing);
 
     // Appearance: header and the accent colour line.
     await tester.scrollUntilVisible(
@@ -232,33 +225,41 @@ void main() {
     expect(find.textContaining('Signed in as'), findsNothing);
   });
 
-  testWidgets('defaults taps in Settings persist to the store',
-      (tester) async {
+  testWidgets(
+      'Settings offers no size or quality choice, and opening it '
+      'leaves the stored defaults untouched', (tester) async {
     // A fresh fake: nothing stored yet.
     final kv = MemoryKeyValueStore();
     await openSettings(tester, kv);
 
-    // Bring the size choice into view and pick 16:9.
+    // Scroll the Editing defaults section into view: the header
+    // and the auto-save switch are there…
     await tester.scrollUntilVisible(
-      find.text('16:9'),
+      find.text('Auto-save project'),
       100,
       scrollable: settingsScrollable(),
     );
-    await tester.tap(find.text('16:9'));
-    await tester.pumpAndSettle();
+    expect(find.text('Editing defaults'), findsOneWidget);
+    expect(find.text('Auto-save project'), findsOneWidget);
 
-    // The choice was saved under its key, by enum name.
-    expect(kv.data['defaults.canvas'], 'landscape169');
-
-    // Pick 720p as the quality and check that save too.
-    await tester.scrollUntilVisible(
-      find.text('720p'),
-      100,
-      scrollable: settingsScrollable(),
+    // …but neither size nor quality is chosen here any more —
+    // those choices live in the editor's Size / Quality tools,
+    // so the section carries no segmented choice control at all.
+    expect(find.text('Default video size'), findsNothing);
+    expect(find.text('Default quality'), findsNothing);
+    expect(
+      find.descendant(
+        of: find.byType(SettingsScreen),
+        matching: find.byWidgetPredicate((w) => w is SegmentedButton),
+      ),
+      findsNothing,
     );
-    await tester.tap(find.text('720p'));
-    await tester.pumpAndSettle();
-    expect(kv.data['defaults.quality'], 'p720');
+
+    // And merely opening Settings wrote nothing: the stored
+    // defaults (which still seed new projects, unchanged) hold
+    // no size/quality keys written by this screen.
+    expect(kv.data.containsKey('defaults.canvas'), isFalse);
+    expect(kv.data.containsKey('defaults.quality'), isFalse);
   });
 
   testWidgets('accent pick re-themes the whole app and persists',
@@ -267,16 +268,13 @@ void main() {
     final kv = MemoryKeyValueStore();
     await openSettings(tester, kv);
 
-    // The theme starts from the app's original green.
+    // The theme starts from the design cyan (wave 28: the
+    // shell theme's primary IS the picked accent itself, not a
+    // seed-derived tone — the redesign's themes assign the
+    // accent directly).
     final before =
         tester.widget<MaterialApp>(find.byType(MaterialApp)).theme!;
-    expect(
-      before.colorScheme.primary,
-      ColorScheme.fromSeed(
-        seedColor: const Color(0xFF2EE6A8),
-        brightness: Brightness.dark,
-      ).primary,
-    );
+    expect(before.colorScheme.primary, const Color(0xFF00D9C5));
 
     // Scroll until the Blue swatch itself is built and visible
     // (scrolling only to the section header can stop with the
@@ -297,17 +295,11 @@ void main() {
     expect(kv.data['defaults.accentArgb'], '${0xFF64B5F6}');
     // The section names the new current colour.
     expect(find.text('Accent colour: Blue'), findsOneWidget);
-    // And the whole app re-themed at once: the MaterialApp's theme
-    // now grows from the blue seed.
+    // And the whole app re-themed at once: the MaterialApp's
+    // (shell) theme primary is now the picked blue itself.
     final after =
         tester.widget<MaterialApp>(find.byType(MaterialApp)).theme!;
-    expect(
-      after.colorScheme.primary,
-      ColorScheme.fromSeed(
-        seedColor: const Color(0xFF64B5F6),
-        brightness: Brightness.dark,
-      ).primary,
-    );
+    expect(after.colorScheme.primary, const Color(0xFF64B5F6));
   });
 
   testWidgets('auto-save switch persists and flips the live switch',
@@ -663,6 +655,14 @@ void main() {
       find.text('Where do my finished videos go?'),
       findsOneWidget,
     );
+    // The TikTok question stands in the FAQ too (Wave 6), with its
+    // three-step answer under it.
+    await tester.scrollUntilVisible(
+      find.text('How do I post to TikTok?'),
+      100,
+      scrollable: find.byType(Scrollable),
+    );
+    expect(find.text('How do I post to TikTok?'), findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();
 
