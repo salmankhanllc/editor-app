@@ -19,6 +19,7 @@ import '../models/background_settings.dart';
 import '../models/captions.dart';
 import '../models/clip.dart';
 import '../models/clip_effect.dart';
+import '../models/facecam_box.dart';
 import '../models/fix_settings.dart';
 import '../models/logo_settings.dart';
 import '../models/overlay_settings.dart';
@@ -930,6 +931,28 @@ class EditorState extends ChangeNotifier {
     _commit(_project.copyWith(quality: quality));
   }
 
+  // Remembers the file name the user chose for this project's
+  // main export (the Export panel's File name field, wave 69).
+  //
+  // Deliberately NOT an undo step: a file name is export
+  // furniture, not an edit — undoing a trim must never reach
+  // back and rename the next export, and typing a name must
+  // never flood the undo history with one step per letter.
+  // The project IS replaced and the auto-save DOES hear about
+  // it (the _notifyProjectChanged call), so the name is still
+  // there when the project is opened again — which is the
+  // whole point of remembering it. An unchanged name is a
+  // no-op, so a field echoing its own seed costs nothing.
+  void setExportName(String name) {
+    // Nothing changed: no replacement, no save, no rebuild.
+    if (name == _project.exportName) return;
+    _project = _project.copyWith(exportName: name);
+    notifyListeners();
+    // The auto-save hears about it, exactly like a commit —
+    // only the undo history is skipped (see the note above).
+    _notifyProjectChanged();
+  }
+
   // Changes what fills the canvas space a clip does not cover
   // (black / the clip itself blurred / a flat colour — the Size
   // panel's Background row). One undo step, like every settings
@@ -1238,6 +1261,42 @@ class EditorState extends ChangeNotifier {
     // The clips with this one carrying its new freeze.
     final clips = [..._project.clips];
     clips[index] = clip.copyWith(freezeDuration: freeze);
+    // One commit = one undo step.
+    _commit(_project.copyWith(clips: clips));
+  }
+
+  // Sets one clip's facecam box (wave 67): where the
+  // streamer's camera sits in this clip's frame, steering
+  // the next Clipper Layout bake (engine/layout_service
+  // .dart). One undo step per change — the Ignore habit.
+  // The box is pinned inside the frame as it is stored
+  // (FacecamBox.clamped), so no caller — the sheet's drag,
+  // a test, a future tool — can store a box the bake would
+  // have to guess at. Setting the box the clip already has
+  // spends no step at all. The box is a SETTING, not an
+  // edit: it changes no file and no duration, and it rides
+  // through a bake untouched (see Clip.facecamBox).
+  void setClipFacecamBox(String clipId, FacecamBox box) {
+    // Where the clip sits on the timeline (nothing to set
+    // without it).
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return;
+    // The clip being boxed.
+    final clip = _project.clips[index];
+    // The box as it will be stored: pinned inside the frame.
+    final pinned = box.clamped();
+    // Nothing to change (spends no undo step). (Field by
+    // field: the box has no value equality, like the other
+    // models here.)
+    if (clip.facecamBox.x == pinned.x &&
+        clip.facecamBox.y == pinned.y &&
+        clip.facecamBox.w == pinned.w &&
+        clip.facecamBox.h == pinned.h) {
+      return;
+    }
+    // The clips with this one carrying its new box.
+    final clips = [..._project.clips];
+    clips[index] = clip.copyWith(facecamBox: pinned);
     // One commit = one undo step.
     _commit(_project.copyWith(clips: clips));
   }
