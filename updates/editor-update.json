@@ -1,6 +1,1 @@
-{
-  "apkUrl": "https://github.com/salmankhanllc/editor-app/releases/download/v2.2.0/app-release.apk",
-  "build": 6,
-  "notes": "New in 2.2.0:\n\u2022 Fresh new design \u2014 light app, dark editor\n\u2022 Overlay videos & pictures: chroma key, blend modes, free placement, moves\n\u2022 Captions you type yourself (.srt file saved with your export)\n\u2022 Reverse a clip, Freeze a frame, Replace a clip keeping your edits\n\u2022 Before/After: hold to see the original in Filters and Photos\n\u2022 Save any frame as a photo, Photo Frame borders\n\u2022 Export queue and export presets\n\u2022 My Setups, My Looks, My Stickers, My Brand\n\u2022 Project history, Takes, Library search & sort\n\u2022 Cut silences, per-clip voice fix, one-tap Polish",
-  "version": "2.2.0"
-}
+{"apkUrl":"https://github.com/salmankhanllc/editor-app/releases/download/v2.3.0/app-release.apk","build":7,"notes":"Cutroom is here — the app has a new name and a new icon, and everything you made stays exactly as it was. NEW PlayCut Clipper: paste a YouTube link and a stream becomes a new project, with quality up to 1080p and above, a Loud Moments finder, the facecam Layout, the Clipper heading style, and automatic captions in English, Urdu, Hindi, Punjabi, Arabic and Spanish — all on your phone, nothing uploaded. Plus: you can now name your exported file before you export. This installs as a normal update over the old app.","version":"2.3.0"}
