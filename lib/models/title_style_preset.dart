@@ -97,14 +97,16 @@ TitleStylePreset? titleStylePresetById(String id) {
   return null;
 }
 
-// The six built-in recipes, in the order the tiles show them.
-// Every value stays inside the title's existing choices — no new
-// enum value was needed for any of them. One naming note: the
-// renderer draws the Bar style's bar in semi-transparent black
-// whatever colour the letters take, and TitleColor has no black
-// (black letters on that dark bar would be invisible), so the
-// "Bar Dark" recipe is white tracked capitals on the dark bar —
-// the dark is the bar's, honestly named.
+// The built-in recipes, in the order the tiles show them.
+// The first six stay inside the title's existing choices; the
+// seventh (Clipper, wave 67) carries the one new style the
+// GTA6 hook heading needed (TitleStyle.clipper). One naming
+// note: the renderer draws the Bar style's bar in
+// semi-transparent black whatever colour the letters take, and
+// TitleColor has no black (black letters on that dark bar
+// would be invisible), so the "Bar Dark" recipe is white
+// tracked capitals on the dark bar — the dark is the bar's,
+// honestly named.
 const List<TitleStylePreset> titleStylePresets = [
   // The everyday heading: plain white letters, medium, nothing
   // extra — the look titles start with, one tap back to it.
@@ -175,6 +177,27 @@ const List<TitleStylePreset> titleStylePresets = [
     color: TitleColor.white,
     size: TitleSize.medium,
     letterSpacing: 4,
+    allCaps: true,
+    animation: TitleAnimation.none,
+  ),
+  // The GTA6 hook heading (wave 67): Anton capitals, white on
+  // the bordered black box, words typed in ALL CAPS in yellow
+  // (the renderer's Clipper drawing owns the look — see
+  // engine/title_png.dart). The recipe fields say what the
+  // style means in the shared vocabulary: the Clipper style
+  // itself, white letters, LARGE (the skill's 76px at 1080
+  // wide sits just over the medium fraction, and a hook
+  // heading must land with presence), no tracking (Anton's
+  // own spacing is the look), allCaps true in name — the
+  // renderer uppercases for this style regardless — and no
+  // entrance animation.
+  TitleStylePreset(
+    id: 'clipper',
+    name: 'Clipper',
+    style: TitleStyle.clipper,
+    color: TitleColor.white,
+    size: TitleSize.large,
+    letterSpacing: 0,
     allCaps: true,
     animation: TitleAnimation.none,
   ),
