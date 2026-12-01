@@ -154,8 +154,9 @@ void main() {
 
     // The export succeeded in plain words...
     expect(
-      find.text('Saved to your Gallery — look in the album '
-          'Movies/Editor'),
+      find.textContaining(RegExp(
+          r'^Saved as Editor_.+\.mp4 — look in the album '
+          r'Movies/Editor$')),
       findsOneWidget,
     );
     // ...and both ways out of the app stand under the result: the
