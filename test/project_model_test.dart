@@ -191,6 +191,29 @@ void main() {
       expect(restored.clips[1].ignored, isTrue);
       expect(restored.totalDuration, const Duration(seconds: 10));
     });
+
+    test('the chosen export name survives a round trip (wave 69)',
+        () {
+      // The File name field's remembered words ride the save
+      // exactly as typed, Urdu and all.
+      final project = Project(
+        clips: [fakeClip('a', sourceSeconds: 10)],
+        exportName: 'میری ویڈیو',
+      );
+      final restored = Project.fromJson(project.toJson());
+      expect(restored.exportName, 'میری ویڈیو');
+    });
+
+    test('a legacy project JSON loads with no export name', () {
+      // Saves written before the File name field existed
+      // carry no 'exportName' key: the project loads with no
+      // name chosen, exactly as it was saved.
+      final project = Project(clips: [
+        fakeClip('a', sourceSeconds: 10),
+      ]);
+      final json = project.toJson()..remove('exportName');
+      expect(Project.fromJson(json).exportName, '');
+    });
   });
 
   group('Project JSON and the Voice Fix', () {
