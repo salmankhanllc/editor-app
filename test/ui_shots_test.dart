@@ -297,6 +297,12 @@ void main() {
       sourceHeight: 720,
     );
     state.addClips([clip]);
+    // The project remembers a chosen export name (wave 69):
+    // the panel's File name field and the success line both
+    // speak it, which keeps this capture's words FIXED — the
+    // dated default they would otherwise show changes every
+    // second and could never match a stored golden.
+    state.setExportName('Beach Day');
 
     // The editor pumped the way the shell pushes it: wrapped in
     // the dark editor theme, with the fake engine.
