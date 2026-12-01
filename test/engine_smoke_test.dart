@@ -19,6 +19,7 @@ import 'dart:math';
 import 'package:editor/engine/ffmpeg_command_builder.dart';
 import 'package:editor/engine/ffmpeg_runner.dart';
 import 'package:editor/engine/media_probe.dart';
+import 'package:editor/engine/moment_finder.dart';
 import 'package:editor/engine/silence_finder.dart';
 import 'package:editor/engine/title_png.dart';
 import 'package:editor/state/editor_state.dart';
@@ -2642,6 +2643,73 @@ void main() {
               start: Duration.zero, duration: outInfo.duration);
       expect(leftovers, isEmpty,
           reason: 'the export still holds a silence: $leftovers');
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'loud moments end to end: measure, pick — the burst is '
+    'the moment',
+    () async {
+      const ffmpeg = '/usr/bin/ffmpeg';
+      const ffprobe = '/usr/bin/ffprobe';
+      if (!File(ffmpeg).existsSync() || !File(ffprobe).existsSync()) {
+        // Nothing to test with on this machine — say so and pass.
+        // ignore: avoid_print
+        print('SKIP: ffmpeg/ffprobe not found at /usr/bin.');
+        return;
+      }
+
+      final dir = await Directory.systemTemp.createTemp('editor_moments_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final samplePath = '${dir.path}/bursty.mp4';
+
+      // 1. Generate the fixture: 12s of test pattern with a
+      //    quiet tone throughout (volume 0.01) that jumps forty
+      //    times louder between 5s and 7s — one clear burst.
+      final gen = await Process.run(ffmpeg, [
+        '-y',
+        '-f', 'lavfi', '-i', 'testsrc2=duration=12:size=640x360:rate=30',
+        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=12',
+        '-af', "volume=0.01,volume=40:enable='between(t,5,7)'",
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-shortest',
+        samplePath,
+      ]);
+      expect(gen.exitCode, 0,
+          reason: 'sample generation failed: ${gen.stderr}');
+
+      // 2. MEASURE: the real finder hears one value per second
+      //    — twelve of them — and the burst's seconds stand far
+      //    above the quiet baseline. (AAC smears the burst's
+      //    edges into the neighbouring second, so the jump is
+      //    asserted at the burst's own seconds, not its edge.)
+      final series = await const FfmpegMomentFinder(ffmpegPath: ffmpeg)
+          .measure(
+        samplePath,
+        start: Duration.zero,
+        duration: const Duration(seconds: 12),
+      );
+      expect(series.length, 12, reason: 'series: $series');
+      expect(series[5], greaterThan(series[0] + 20),
+          reason: 'no burst at second 5: $series');
+      expect(series[6], greaterThan(series[0] + 20),
+          reason: 'no burst at second 6: $series');
+
+      // 3. PICK: exactly one moment, wrapped around the burst
+      //    (its peak is second 5 or 6 — the two burst seconds
+      //    measure within a hair of each other), clamped to
+      //    the window's end, and far above the usual loudness.
+      final moments = findLoudMoments(
+        series,
+        window: const Duration(seconds: 12),
+      );
+      expect(moments.length, 1, reason: 'moments: $moments');
+      expect(moments.single.start.inSeconds, inInclusiveRange(2, 3));
+      expect(moments.single.end, const Duration(seconds: 12));
+      expect(moments.single.louderDb, greaterThan(20));
     },
     timeout: const Timeout(Duration(minutes: 3)),
   );
