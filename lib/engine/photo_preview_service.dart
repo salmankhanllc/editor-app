@@ -9,7 +9,11 @@
 // the thumbnails use, so Settings' Clear cache covers them too),
 // keyed by everything that changes the picture: the source file
 // (path + size + modification time), the canvas, the turns, the
-// flip and the whole filter look. The title and sticker are NOT
+// flip, the straighten angle, the background fill, the whole
+// filter look, the fix, the deep-colour shelf, the double
+// exposure, and the Edits list's shut eyes (wave 47 — an eye
+// changes the picture without changing any value). The title
+// and sticker are NOT
 // in this render — the photo screen draws those itself, from the
 // same PNGs the export overlays, at the same placements.
 //
@@ -134,17 +138,32 @@ class FfmpegPhotoPreviewService implements PhotoPreviewService {
   // The stable cache key for one photo + look: an FNV-1a hash of
   // the source path, the source's size and modification stamp,
   // and every setting that changes the base picture (canvas,
-  // turns, flip, the whole filter look as JSON). Title and
-  // sticker are excluded on purpose — they are not in the render.
-  // (The hash is the same hand-rolled FNV-1a the thumbnail
-  // service uses; String.hashCode is not stable across restarts
-  // and this cache must be.)
+  // turns, flip, the straighten angle, the background fill, the
+  // whole filter look, the fix, the deep-colour shelf and the
+  // double exposure, as JSON) — PLUS the Edits list's shut eyes
+  // (wave 47): an eye changes the rendered picture without
+  // changing any stored value above, so the eyes themselves
+  // ride in the key, or a rested step would keep serving the
+  // preview rendered while it was awake. Title and sticker
+  // are excluded on purpose — they are
+  // not in the render. (The hash is the same hand-rolled FNV-1a
+  // the thumbnail service uses; String.hashCode is not stable
+  // across restarts and this cache must be.)
   static String _cacheKey(PhotoEdit edit, FileStat stat) {
+    // The shut eyes, sorted by name: the same set always
+    // spells the same key text.
+    final eyes = edit.disabledSteps.map((s) => s.name).toList()..sort();
     // The text being hashed: everything that changes the picture.
     final text = '${edit.sourcePath}|${stat.size}|'
         '${stat.modified.microsecondsSinceEpoch}|'
         '${edit.canvas.name}|${edit.quarterTurns}|${edit.flipH}|'
-        '${jsonEncode(edit.filter.toJson())}';
+        '${edit.straighten}|'
+        '${jsonEncode(edit.background.toJson())}|'
+        '${jsonEncode(edit.filter.toJson())}|'
+        '${jsonEncode(edit.fix.toJson())}|'
+        '${jsonEncode(edit.colour.toJson())}|'
+        '${jsonEncode(edit.doubleExposure.toJson())}|'
+        '${eyes.join(',')}';
     // FNV-1a 32-bit: xor each code unit in, then multiply by the
     // FNV prime, keeping to 32 bits.
     var hash = 0x811c9dc5;
