@@ -95,6 +95,8 @@ import '../engine/moment_finder.dart';
 import '../engine/noise_floor.dart';
 import '../engine/noise_residual.dart';
 import '../engine/scope_service.dart';
+import '../engine/sfx_preview.dart';
+import '../engine/sfx_service.dart';
 import '../engine/silence_finder.dart';
 import '../engine/sound_analyser.dart';
 import '../engine/thumbnail_service.dart';
@@ -132,12 +134,14 @@ import '../storage/export_preset_store.dart';
 import '../storage/look_file.dart';
 import '../storage/looks_store.dart';
 import '../storage/lut_store.dart';
+import '../storage/my_sounds_store.dart';
 import '../storage/my_stickers_store.dart';
 import '../storage/media_saver.dart';
 import '../storage/project_library.dart';
 import '../storage/setups_store.dart';
 import 'background_row.dart';
 import 'brand_widgets.dart';
+import 'sfx_library_sheet.dart';
 import 'my_sticker_tile.dart';
 import 'project_takes_screen.dart';
 import 'settings_screen.dart';
@@ -279,6 +283,10 @@ class HomeScreen extends StatefulWidget {
     this.myStickersStore,
     this.stickerImagePicker,
     this.fileExists,
+    this.sfxService,
+    this.mySoundsStore,
+    this.sfxSoundPicker,
+    this.sfxPreviewPlayerFactory,
   });
 
   // Optional ready-made editor state. The app's start-up passes one
@@ -502,6 +510,40 @@ class HomeScreen extends StatefulWidget {
   // real files — the overlayPicker seam, mirrored.
   final bool Function(String path)? fileExists;
 
+  // Optional sound-effects service for the Audio panel's
+  // Sound effects library (wave 70): renders the built-in
+  // effects and makes the copies placements keep. The app
+  // uses the real service over the screen's own runner;
+  // widget tests pass a fake that records the asks and writes
+  // dummy files, so the browse → add flow runs without a real
+  // render — the layoutService seam, mirrored. Null = the
+  // real service is created.
+  final SfxService? sfxService;
+
+  // Optional My Sounds shelf for the same library (wave 70):
+  // the user's own audio files, copied into the app's
+  // storage. The app leaves this null and the real shelf is
+  // created over the screen's string store; widget tests pass
+  // a fake, so the add / remove flow runs without the
+  // platform storage channel — the myStickersStore seam,
+  // mirrored.
+  final MySoundsStore? mySoundsStore;
+
+  // Optional audio picker for the library's "Add your own
+  // sound": answers the picked file (or null when the user
+  // cancels). The app leaves this null and the library uses
+  // the platform file picker; widget tests pass a fake that
+  // answers a canned pick — the overlayPicker seam, mirrored.
+  final Future<SfxFilePick?> Function()? sfxSoundPicker;
+
+  // Optional preview-player factory for the library's play
+  // buttons (wave 70): the sheet makes one player for its own
+  // lifetime. The app leaves this null and the sheet makes
+  // the real player; widget tests pass a factory handing back
+  // a fake that only records the asks, so no test ever makes
+  // a sound.
+  final SfxPreviewPlayer Function()? sfxPreviewPlayerFactory;
+
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
@@ -702,6 +744,21 @@ class _HomeScreenState extends State<HomeScreen> {
   // over a photo is waiting here too, and the other way round.
   late final MyStickersStore _myStickersStore =
       widget.myStickersStore ?? AppMyStickersStore(_kv);
+
+  // Sound-effects service for the Audio panel's Sound
+  // effects library (wave 70): the one handed in (tests) when
+  // there is one, otherwise the real service over this
+  // screen's own runner — the export's engine, so one screen
+  // never runs two engines.
+  late final SfxService _sfxService =
+      widget.sfxService ?? createDefaultSfxService(runner: _runner);
+
+  // The My Sounds shelf (the user's own sounds, wave 70) over
+  // the same string store — shared across every project by
+  // design: a sound shelved here is offered here for whichever
+  // project is open, like the My Stickers shelf.
+  late final MySoundsStore _mySoundsStore =
+      widget.mySoundsStore ?? AppMySoundsStore(_kv);
 
   // The user's own export presets (wave 27) over the same
   // string store — the Export panel's Presets row reads and
@@ -8837,6 +8894,88 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  // The playhead's position on the project timeline, in
+  // export time, for the Sound effects library's Add: the
+  // selected clip's start plus the playhead's offset inside
+  // it (the frame-save conversion — the bar's own reading of
+  // where the preview stands), pinned into the project. With
+  // no clip selected there is no playhead to speak of: the
+  // start of the project is the honest answer.
+  Duration _sfxPlayhead() {
+    // The clip the preview stands on.
+    final selected = _state.selectedClip;
+    if (selected == null) return Duration.zero;
+    // The clip's start plus the playhead inside it.
+    var at = _state.clipStartOffset(selected) +
+        _frameOutputOffsetFor(selected);
+    // Pinned into the project, like every position here.
+    if (at < Duration.zero) at = Duration.zero;
+    if (at > _state.project.totalDuration) {
+      at = _state.project.totalDuration;
+    }
+    return at;
+  }
+
+  // The platform route behind the library's own-sound picker
+  // seam: the system file picker in audio mode.
+  Future<SfxFilePick?> _pickSfxSoundFromFiles() async {
+    // file_picker with the audio type: audio files only.
+    final files = await FilePicker.pickFiles(type: FileType.audio);
+    // The user cancelled the picker: nothing to do.
+    if (files.isEmpty) return null;
+    // The one chosen file (single pick — one sound per add).
+    final file = files.first;
+    // Path of the picked file (null on platforms that stream
+    // bytes).
+    final path = file.path;
+    if (path == null) {
+      // No usable file came back: say so plainly instead of
+      // shelving a sound the app could never read (the
+      // _pickMusic wording, kept the same).
+      if (!mounted) return null;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not use ${file.name} as a sound')),
+      );
+      return null;
+    }
+    // The pick: path + display name (the probe runs in the
+    // sheet's flow).
+    return (path: path, name: file.name);
+  }
+
+  // The Sound effects library flow (wave 70): opens the
+  // library sheet over the Audio panel. The sheet owns the
+  // browsing — categories, search, previews, My Sounds — and
+  // places sounds through the callback handed in here, which
+  // lands them in the state at the playhead read NOW (one
+  // undo step per placement, EditorState.addSound). The
+  // panel's placed list below is the standing record of what
+  // the sheet added.
+  Future<void> _openSfxLibrary() async {
+    // The moment sounds will land at, read as the sheet opens.
+    final playhead = _sfxPlayhead();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => SfxLibrarySheet(
+        sfxService: _sfxService,
+        mySoundsStore: _mySoundsStore,
+        previewPlayerFactory:
+            widget.sfxPreviewPlayerFactory ?? VideoSfxPreviewPlayer.new,
+        pickSoundFile: widget.sfxSoundPicker ?? _pickSfxSoundFromFiles,
+        probe: _probe,
+        playhead: playhead,
+        onAdd: ({required path, required name, required duration}) =>
+            _state.addSound(
+          path: path,
+          name: name,
+          at: playhead,
+          duration: duration,
+        ),
+      ),
+    );
+  }
+
   // The Sticker panel: the project's ONE sticker, in three
   // groups — the emoji grid, the graphic "Badges" (LIKE /
   // SUBSCRIBE / SHARE pills, drawn by the same PNG renderer as
@@ -10570,9 +10709,85 @@ class _HomeScreenState extends State<HomeScreen> {
             // The section's live part: the gate lines and the
             // two chip rows for the selected clip.
             _buildSoundFadesBody(),
+            // Sound effects (wave 70): the library of short
+            // sounds — built-ins the app synthesises itself
+            // (whooshes, pops, hits, chimes) plus the user's
+            // own files — placed on the project at the
+            // playhead. The Browse button opens the library
+            // sheet; under it, the sounds already placed on
+            // THIS project stand as a list, each removable.
+            const SizedBox(height: 12),
+            const Text(
+              'Sound effects',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            // The section's scope in one line: what the
+            // library holds and where an added sound lands.
+            const Text(
+              'Short sounds dropped onto the video at the '
+              'playhead — a whoosh on a cut, a pop on a title. '
+              'The built-ins are made by the app itself, from '
+              'tones and noise.',
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              key: const ValueKey<String>('audio-sfx-browse'),
+              onPressed: _openSfxLibrary,
+              icon: const Icon(Icons.library_music),
+              label: const Text('Browse sound effects'),
+            ),
+            // The section's live part: the placed list.
+            _buildSfxBody(),
           ],
         ),
       ),
+    );
+  }
+
+  // The Sound effects section's live part: the sounds placed
+  // on this project, in the order they will be heard — each
+  // with its moment and a Remove button (one undo step, like
+  // its adding). Nothing placed: one quiet line says so, so
+  // the section never reads as broken.
+  Widget _buildSfxBody() {
+    // The placements as they stand.
+    final sounds = _state.project.sounds;
+    if (sounds.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.only(top: 8),
+        child: Text('No sound effects placed yet.'),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 8),
+        for (final sound in sounds)
+          Row(
+            children: [
+              // A note marks the placed sound.
+              const Icon(Icons.music_note, size: 18),
+              const SizedBox(width: 8),
+              // The sound's name and its moment.
+              Expanded(
+                child: Text(
+                  '${sound.name} · at ${formatClock(sound.at)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              // Remove: the placement leaves (one undo step);
+              // its file copy stays in the placed folder,
+              // harmless, so Undo can bring the sound back.
+              TextButton(
+                key: ValueKey<String>('audio-sfx-remove-${sound.id}'),
+                onPressed: () => _state.removeSound(sound.id),
+                child: const Text('Remove'),
+              ),
+            ],
+          ),
+      ],
     );
   }
 
