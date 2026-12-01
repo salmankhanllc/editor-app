@@ -381,7 +381,9 @@ class PrimaryCard extends StatelessWidget {
 
 // A uniform Home one-job door: surface card, soft-grey icon
 // tile with the accent icon, clear title and a muted
-// supporting line.
+// supporting line. A door may instead carry a brand MARK
+// image (wave 67: the PlayCut door wears its black/yellow
+// play-button mark in the same 40-pixel tile).
 class DoorCard extends StatelessWidget {
   // Creates one Home door card.
   const DoorCard({
@@ -391,10 +393,16 @@ class DoorCard extends StatelessWidget {
     required this.subtitle,
     required this.onTap,
     this.actionKey,
+    this.markAsset,
   });
 
-  // The door's icon.
+  // The door's icon (shown unless a mark image is given).
   final IconData icon;
+
+  // The door's brand mark image asset, when it has one
+  // (wave 67): drawn inside the icon tile in place of the
+  // icon glyph, clipped to the tile's rounded corners.
+  final String? markAsset;
 
   // The door's exact title.
   final String title;
@@ -426,7 +434,9 @@ class DoorCard extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // The shared 40-pixel icon tile.
+              // The shared 40-pixel icon tile: the accent icon,
+              // or the door's brand mark image when it carries
+              // one (wave 67), clipped to the same corners.
               Container(
                 width: 40,
                 height: 40,
@@ -434,7 +444,10 @@ class DoorCard extends StatelessWidget {
                   color: scheme.surfaceContainerHighest,
                   borderRadius: BorderRadius.circular(12),
                 ),
-                child: Icon(icon, size: 22, color: accent),
+                clipBehavior: Clip.antiAlias,
+                child: markAsset != null
+                    ? Image.asset(markAsset!, fit: BoxFit.cover)
+                    : Icon(icon, size: 22, color: accent),
               ),
               const SizedBox(height: 12),
               // Door titles are compact but still clearly tappable.
