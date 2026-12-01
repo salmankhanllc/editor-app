@@ -16,7 +16,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 2.2.0+6
+version: 2.3.0+7
 
 environment:
   sdk: ^3.14.0
@@ -41,6 +41,8 @@ dependencies:
   shared_preferences: ^2.5.6
   crypto: ^3.0.8
   characters: ^1.4.0
+  youtube_explode_dart: ^3.1.0
+  http: ^1.6.0
 
 dev_dependencies:
   flutter_test:
@@ -64,6 +66,13 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
+  # Bundled image assets (wave 67): the PlayCut mark shown
+  # beside the PlayCut name on the Home door and the PlayCut
+  # screen header — the black/yellow play-button icon cropped
+  # from the brand sheet (master: branding/playcut-icon-512.png).
+  assets:
+    - assets/images/playcut-mark.png
+
   # Inter 4.1 (SIL Open Font License 1.1), bundled from the
   # official rsms/inter GitHub release so the Wave 21 design
   # renders identically on every phone and in screenshot tests.
@@ -78,6 +87,24 @@ flutter:
           weight: 600
         - asset: assets/fonts/Inter-Bold.ttf
           weight: 700
+    # Anton (SIL Open Font License 1.1, license kept beside the
+    # file as OFL-Anton.txt), bundled wave 67 for the Clipper
+    # title style — the same display face the GTA6 Clipper
+    # hook titles use, so the style renders identically on
+    # every phone and in screenshot tests.
+    - family: Anton
+      fonts:
+        - asset: assets/fonts/Anton-Regular.ttf
+          weight: 400
+    # Montserrat Black (SIL Open Font License 1.1, license kept
+    # beside the file as OFL-Montserrat.txt), bundled wave 68
+    # for the Clipper caption style — the same heavy face the
+    # GTA6 Clipper word-by-word captions use, so auto captions
+    # render identically on every phone and in screenshot tests.
+    - family: Montserrat
+      fonts:
+        - asset: assets/fonts/Montserrat-Black.ttf
+          weight: 900
 
   # To add assets to your application, add an assets section, like this:
   # assets:
