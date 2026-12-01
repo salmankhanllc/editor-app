@@ -134,4 +134,91 @@ void main() {
     expect(await previews.previewFor(gone, VideoFilterPreset.vivid),
         isNull);
   });
+
+  test('renders a LUT preview through previewForChain, then caches it',
+      () async {
+    if (!File(ffmpeg).existsSync() || !File(ffprobe).existsSync()) {
+      // Nothing to test with on this machine — say so and pass.
+      // ignore: avoid_print
+      print('ffmpeg/ffprobe not found — LUT preview test skipped');
+      return;
+    }
+    final dir = await Directory.systemTemp.createTemp('editor_lutprev_');
+    addTearDown(() async {
+      if (await dir.exists()) await dir.delete(recursive: true);
+    });
+    final sample = await makeSample(dir);
+    final clip = sampleClip(sample);
+    final runner = ProcessFfmpegRunner(ffmpegPath: ffmpeg);
+    final thumbnails = FfmpegThumbnailService(
+      runner: runner,
+      cacheDirOverride: dir,
+    );
+    final previews = FfmpegFilterPreviewService(
+      runner: runner,
+      thumbnails: thumbnails,
+      cacheDirOverride: dir,
+    );
+
+    // A LUT file at a deliberately hostile path — spaces and
+    // brackets in the folder name, an apostrophe and a space in
+    // the file name. The MODEL's own escaping must carry it
+    // through the real ffmpeg: if the chain were mis-escaped,
+    // ffmpeg would fail and this preview would come back null.
+    final lutDir = Directory('${dir.path}/my [lut] dir')..createSync();
+    final cube = File("${lutDir.path}/sal's warm.cube")
+      ..writeAsStringSync(_sampleCube());
+    final look = FilterSettings(
+      lutPath: cube.path,
+      lutName: "sal's warm.cube",
+    );
+
+    // The render: a real JPEG whose bytes differ from the plain
+    // frame's — the LUT's strong warm shift actually landed.
+    final preview =
+        await previews.previewForChain(clip, look.lutChain!, 'warm');
+    expect(preview, isNotNull, reason: 'the LUT preview rendered');
+    final bytes = await preview!.readAsBytes();
+    expect(bytes.sublist(0, 2), [0xFF, 0xD8]);
+    final frames = await thumbnails.thumbnailsFor(clip);
+    expect(frames, isNotEmpty);
+    final frameBytes = await frames.first.readAsBytes();
+    expect(bytes, isNot(frameBytes));
+
+    // The cache: a twin whose runner always fails is served the
+    // same file from disk, so the ask touched no ffmpeg at all.
+    final cachedOnly = FfmpegFilterPreviewService(
+      runner: FailingRunner(),
+      thumbnails: thumbnails,
+      cacheDirOverride: dir,
+    );
+    final cached =
+        await cachedOnly.previewForChain(clip, look.lutChain!, 'warm');
+    expect(cached, isNotNull);
+    expect(cached!.path, preview.path);
+  });
+}
+
+// A tiny valid .cube LUT (size 4) with a strong warm shift — red
+// passes through, green is cut to 60%, blue to 35% — so a graded
+// frame is unmistakably different from the plain one. Entries are
+// written red-fastest, as the .cube format orders them.
+String _sampleCube() {
+  // The header lines.
+  final out = StringBuffer()
+    ..writeln('TITLE "editor test warm"')
+    ..writeln('LUT_3D_SIZE 4');
+  // The 64 entries: blue slowest, then green, red fastest.
+  for (var b = 0; b < 4; b++) {
+    for (var g = 0; g < 4; g++) {
+      for (var r = 0; r < 4; r++) {
+        out.writeln(
+          '${(r / 3).toStringAsFixed(4)} '
+          '${(g / 3 * 0.6).toStringAsFixed(4)} '
+          '${(b / 3 * 0.35).toStringAsFixed(4)}',
+        );
+      }
+    }
+  }
+  return out.toString();
 }
