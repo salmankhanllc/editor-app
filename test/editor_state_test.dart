@@ -118,6 +118,40 @@ void main() {
     expect(state.project.quality, ExportQuality.p720);
   });
 
+  test('setExportName remembers the name WITHOUT an undo step '
+      'and the auto-save hears it (wave 69)', () {
+    // A state whose auto-save hook records what it is handed.
+    final saved = <Project>[];
+    final state = EditorState(onProjectChanged: saved.add);
+    state.addClips([
+      state.makeClip(
+        sourcePath: '/fake/a.mp4',
+        fileName: 'a.mp4',
+        sourceDuration: const Duration(seconds: 10),
+      ),
+    ]);
+    // The add was one undo step and one save.
+    expect(state.canUndo, isTrue);
+    expect(saved.length, 1);
+
+    state.setExportName('My Video');
+    // The name is on the project and the auto-save heard it...
+    expect(state.project.exportName, 'My Video');
+    expect(saved.length, 2);
+    expect(saved.last.exportName, 'My Video');
+    // ...but the undo history did not grow: one Undo still
+    // undoes the ADD, and the project it restores predates
+    // the name (the name was never an edit).
+    state.undo();
+    expect(state.project.clips, isEmpty);
+    expect(state.canUndo, isFalse);
+
+    // An unchanged name is a no-op: no save, no notification.
+    final before = saved.length;
+    state.setExportName(state.project.exportName);
+    expect(saved.length, before);
+  });
+
   test('undo walks back through every edit, then stops', () {
     final state = EditorState();
     expect(state.canUndo, isFalse);
