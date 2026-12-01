@@ -8,6 +8,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:editor/models/background_settings.dart';
+import 'package:editor/models/double_exposure.dart';
 import 'package:editor/models/photo_edit.dart';
 import 'package:editor/models/sticker_settings.dart';
 import 'package:editor/models/title_settings.dart';
@@ -46,6 +48,17 @@ void main() {
           canvas: PhotoCanvas.portrait45,
           quarterTurns: 1,
           flipH: true,
+          background: BackgroundSettings(
+            fill: BackgroundFill.colour,
+            colour: BackgroundColour.pink,
+          ),
+          straighten: -12,
+          doubleExposure: DoubleExposureSettings(
+            secondPath: '/photos/second.jpg',
+            blendMode: PhotoBlendMode.multiply,
+            opacity: 70,
+          ),
+          saveFormat: PhotoSaveFormat.png,
         );
 
     test('a full edit round-trips through JSON exactly', () {
@@ -74,6 +87,17 @@ void main() {
       expect(back.canvas, PhotoCanvas.portrait45);
       expect(back.quarterTurns, 1);
       expect(back.flipH, isTrue);
+      // Wave 4's field: the background fill + swatch.
+      expect(back.background.fill, BackgroundFill.colour);
+      expect(back.background.colour, BackgroundColour.pink);
+      // Wave 31's fields: the straighten angle, the double
+      // exposure (path, mode, strength) and the save format.
+      expect(back.straighten, -12);
+      expect(back.doubleExposure.secondPath, '/photos/second.jpg');
+      expect(back.doubleExposure.blendMode, PhotoBlendMode.multiply);
+      expect(back.doubleExposure.opacity, 70);
+      expect(back.doubleExposure.isActive, isTrue);
+      expect(back.saveFormat, PhotoSaveFormat.png);
     });
 
     test('a minimal edit round-trips with its defaults', () {
@@ -91,6 +115,14 @@ void main() {
       expect(back.canvas, PhotoCanvas.original);
       expect(back.quarterTurns, 0);
       expect(back.flipH, isFalse);
+      // Wave 31's defaults: standing straight, no second photo,
+      // a JPG save.
+      expect(back.straighten, 0);
+      expect(back.doubleExposure.secondPath, isNull);
+      expect(back.doubleExposure.blendMode, PhotoBlendMode.screen);
+      expect(back.doubleExposure.opacity, 50);
+      expect(back.doubleExposure.isActive, isFalse);
+      expect(back.saveFormat, PhotoSaveFormat.jpg);
       expect(back.isNeutral, isTrue);
     });
 
@@ -107,6 +139,46 @@ void main() {
       expect(back.canvas, PhotoCanvas.original);
       expect(back.quarterTurns, 0);
       expect(back.flipH, isFalse);
+      // No 'background' key in an old save: the black default.
+      expect(back.background.fill, BackgroundFill.black);
+      // No wave-31 keys in an old save: straight, no second
+      // photo, JPG.
+      expect(back.straighten, 0);
+      expect(back.doubleExposure.isActive, isFalse);
+      expect(back.saveFormat, PhotoSaveFormat.jpg);
+    });
+
+    test('wave 31 fields load leniently and pinned to range', () {
+      // An out-of-range straighten angle is pinned into the
+      // slider's range (damage, not a choice); an unknown blend
+      // mode falls back to Screen; an out-of-range opacity is
+      // pinned; an unknown save format falls back to JPG.
+      final back = PhotoEdit.fromJson({
+        'sourcePath': '/photos/x.jpg',
+        'straighten': 90,
+        'doubleExposure': {
+          'secondPath': '/photos/second.jpg',
+          'blendMode': 'psychedelic',
+          'opacity': 250,
+        },
+        'saveFormat': 'tiff',
+      });
+      expect(back.straighten, PhotoEdit.straightenMax);
+      expect(back.doubleExposure.secondPath, '/photos/second.jpg');
+      expect(back.doubleExposure.blendMode, PhotoBlendMode.screen);
+      expect(back.doubleExposure.opacity, 100);
+      expect(back.saveFormat, PhotoSaveFormat.jpg);
+      // The other end of both ranges pins the same way.
+      final low = PhotoEdit.fromJson({
+        'sourcePath': '/photos/x.jpg',
+        'straighten': -90,
+        'doubleExposure': {'opacity': -5},
+      });
+      expect(low.straighten, PhotoEdit.straightenMin);
+      expect(low.doubleExposure.opacity, 0);
+      // Opacity 0 with a photo chosen: stored, but NOT active —
+      // the blend (and its input) stay out of the export.
+      expect(low.doubleExposure.isActive, isFalse);
     });
 
     test('unknown enum names fall back to the defaults', () {
@@ -169,6 +241,35 @@ void main() {
         const PhotoEdit(sourcePath: '/photos/x.jpg', flipH: true)
             .isNeutral,
         isFalse,
+      );
+      // A straighten angle breaks neutrality on its own...
+      expect(
+        const PhotoEdit(sourcePath: '/photos/x.jpg', straighten: 3)
+            .isNeutral,
+        isFalse,
+      );
+      // ...and so does an ACTIVE double exposure — but a chosen
+      // photo at opacity 0 is not active and stays neutral, and
+      // the save format never affects neutrality (it changes
+      // the file, not the picture).
+      expect(
+        const PhotoEdit(
+          sourcePath: '/photos/x.jpg',
+          doubleExposure:
+              DoubleExposureSettings(secondPath: '/photos/b.jpg'),
+        ).isNeutral,
+        isFalse,
+      );
+      expect(
+        const PhotoEdit(
+          sourcePath: '/photos/x.jpg',
+          doubleExposure: DoubleExposureSettings(
+            secondPath: '/photos/b.jpg',
+            opacity: 0,
+          ),
+          saveFormat: PhotoSaveFormat.png,
+        ).isNeutral,
+        isTrue,
       );
     });
   });
