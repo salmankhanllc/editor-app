@@ -8,7 +8,9 @@
 // photo laid over part of the video), the manual captions
 // (hand-typed lines, each with its window on the timeline), and
 // the timeline markers (bookmarks for cuts, in project-timeline
-// seconds — they steer the Split tool and never reach the export).
+// seconds — they steer the Split tool and never reach the export),
+// and the placed sound effects (short sounds mixed in at one
+// moment each — models/placed_sound.dart).
 // The project itself does not know how to edit — EditorState performs
 // operations and produces new Project values, which is what makes
 // undo simple (keep the old Project, restore it on undo).
@@ -20,6 +22,7 @@ import 'clip.dart';
 import 'fix_settings.dart';
 import 'logo_settings.dart';
 import 'overlay_settings.dart';
+import 'placed_sound.dart';
 import 'sticker_settings.dart';
 import 'structural_template.dart';
 import 'title_settings.dart';
@@ -143,6 +146,17 @@ class Project {
   // EditorState.setExportName).
   final String exportName;
 
+  // The placed SOUND EFFECTS (wave 70): short sounds mixed
+  // into the export at one moment each, on top of the clips'
+  // sound and the music — a whoosh on a cut, a pop on a title.
+  // Each placement owns a copy of its file inside the app's
+  // storage (see models/placed_sound.dart), so the list is
+  // just descriptions. Kept sorted by start time (EditorState
+  // keeps it so). Empty (the default) = no placed sounds: the
+  // export's arguments stay byte-identical to a project made
+  // before they existed (a builder test pins that).
+  final List<PlacedSound> sounds;
+
   // The timeline MARKERS (wave 34): bookmarks the user drops at
   // moments they mean to cut at, each stored as seconds along the
   // PROJECT timeline in export time — the same clock
@@ -187,6 +201,7 @@ class Project {
     this.evenOutLoudness = false,
     this.markers = const [],
     this.exportName = '',
+    this.sounds = const [],
   });
 
   // Brings raw marker values into the stored shape: non-finite
@@ -298,6 +313,9 @@ class Project {
       // The chosen export file name rides as the plain string
       // it is; the key is always present, same habit.
       'exportName': exportName,
+      // The placed sounds ride as their own maps; the key is
+      // always present, same habit.
+      'sounds': [for (final sound in sounds) sound.toJson()],
       'clips': [for (final clip in clips) clip.toJson()],
     };
   }
@@ -448,7 +466,35 @@ class Project {
       exportName: json['exportName'] is String
           ? json['exportName'] as String
           : '',
+      // The sounds key is read leniently the same way: saves
+      // written before placed sounds existed carry no key,
+      // and they must still load — with no sounds, as they
+      // were saved. An entry whose shape is not a placement's
+      // is skipped rather than losing the whole save over one
+      // sound (PlacedSound.fromJson throws on a bad shape;
+      // the try turns that into a skip here, and only here —
+      // the project store's unreadable-save rule is about the
+      // project's own facts, not one effect's).
+      sounds: json['sounds'] is List
+          ? [
+              for (final raw in json['sounds'] as List<dynamic>)
+                if (raw is Map)
+                  for (final sound in _tryPlacedSound(raw)) sound,
+            ]
+          : const [],
     );
+  }
+
+  // Reads ONE saved placed sound, answering a one-element
+  // list on success and an empty one when the saved shape is
+  // not a placement's (see the sounds read in fromJson: a
+  // damaged entry is skipped, never fatal).
+  static List<PlacedSound> _tryPlacedSound(Map<dynamic, dynamic> raw) {
+    try {
+      return [PlacedSound.fromJson(raw.cast<String, dynamic>())];
+    } catch (_) {
+      return const [];
+    }
   }
 
   // Returns a copy of this project with the given fields changed.
@@ -470,6 +516,7 @@ class Project {
     bool? evenOutLoudness,
     List<double>? markers,
     String? exportName,
+    List<PlacedSound>? sounds,
   }) {
     return Project(
       clips: clips ?? this.clips,
@@ -489,6 +536,7 @@ class Project {
       evenOutLoudness: evenOutLoudness ?? this.evenOutLoudness,
       markers: markers ?? this.markers,
       exportName: exportName ?? this.exportName,
+      sounds: sounds ?? this.sounds,
     );
   }
 }
