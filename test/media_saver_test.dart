@@ -420,6 +420,90 @@ void main() {
     });
   });
 
+  group('galleryNameExists', () {
+    test('asks the platform about the kind and name, and '
+        'passes a yes through', () async {
+      // The mock Android side: records the call, answers that
+      // the name is taken.
+      MethodCall? seenCall;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        seenCall = call;
+        return true;
+      });
+
+      final exists = await saver.galleryNameExists(
+        kind: 'video',
+        displayName: 'My Video.mp4',
+      );
+
+      expect(exists, isTrue);
+      // The call carried the right method and both arguments.
+      expect(seenCall?.method, 'galleryNameExists');
+      expect(seenCall?.arguments['kind'], 'video');
+      expect(seenCall?.arguments['name'], 'My Video.mp4');
+    });
+
+    test('a no from the platform passes through as false', () async {
+      messenger.setMockMethodCallHandler(channel, (call) async => false);
+
+      expect(
+        await saver.galleryNameExists(
+          kind: 'image',
+          displayName: 'Editor_20261201_223344.jpg',
+        ),
+        isFalse,
+      );
+    });
+
+    test('a missing platform answer counts as not there', () async {
+      // An older native side answers nothing usable (or the
+      // method is unknown and the call answers null): the
+      // probe must not fail the export over it.
+      messenger.setMockMethodCallHandler(channel, (call) async => null);
+
+      expect(
+        await saver.galleryNameExists(
+          kind: 'audio',
+          displayName: 'Editor_Audio_20261201_223344.m4a',
+        ),
+        isFalse,
+      );
+    });
+
+    test('a platform failure counts as not there, never throws',
+        () async {
+      // The probe is a question, not a delivery: its failure
+      // answers "not there" and the save that follows reports
+      // its own real outcome.
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        throw PlatformException(
+          code: 'QUERY_FAILED',
+          message: 'The Gallery could not be asked',
+        );
+      });
+
+      expect(
+        await saver.galleryNameExists(
+          kind: 'video',
+          displayName: 'My Video.mp4',
+        ),
+        isFalse,
+      );
+    });
+
+    test('no platform side at all counts as not there', () async {
+      // No mock handler: MissingPluginException — a desktop
+      // build or a native side older than the probe.
+      expect(
+        await saver.galleryNameExists(
+          kind: 'video',
+          displayName: 'My Video.mp4',
+        ),
+        isFalse,
+      );
+    });
+  });
+
   group('exportDisplayName', () {
     test('formats a date/time into the friendly export name', () {
       // 28 Nov 2026, 22:45:01 — the shape the Gallery album will show.
