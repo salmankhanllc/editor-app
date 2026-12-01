@@ -82,9 +82,19 @@
 // to-video fake. Its downloads can be made to hang (so a
 // test can watch the progress state and press Cancel), to
 // fail with a canned error, or to finish at once.
+//
+// FakeSfxService (wave 70) "renders" a built-in sound effect
+// by writing dummy bytes under the effect's own file name and
+// copies for a project for real, so the library sheet's
+// browse → preview → add flow runs without synthesising a
+// sound. FakeMySoundsStore keeps the My Sounds shelf in
+// memory, and FakeSfxPreviewPlayer only records the sheet's
+// play/stop asks on a notifier — no test ever makes a sound.
 
 import 'dart:async';
 import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 
 import 'package:editor/account/key_value_store.dart';
 import 'package:editor/clipper/clipper_source.dart';
@@ -103,6 +113,9 @@ import 'package:editor/engine/noise_floor.dart';
 import 'package:editor/engine/noise_residual.dart';
 import 'package:editor/engine/photo_video_builder.dart';
 import 'package:editor/engine/photo_video_service.dart';
+import 'package:editor/engine/sfx_catalogue.dart';
+import 'package:editor/engine/sfx_preview.dart';
+import 'package:editor/engine/sfx_service.dart';
 import 'package:editor/engine/silence_finder.dart';
 import 'package:editor/engine/sound_analyser.dart';
 import 'package:editor/engine/thumbnail_service.dart';
@@ -110,6 +123,7 @@ import 'package:editor/models/clip.dart';
 import 'package:editor/models/collage.dart';
 import 'package:editor/models/photo_edit.dart';
 import 'package:editor/storage/logo_store.dart';
+import 'package:editor/storage/my_sounds_store.dart';
 import 'package:editor/storage/my_stickers_store.dart';
 import 'package:editor/storage/look_file.dart';
 import 'package:editor/storage/photo_edit_file.dart';
@@ -1329,5 +1343,178 @@ class FakeClipperDownload implements ClipperDownload {
         'Download cancelled.',
       ),
     );
+  }
+}
+
+// A SfxService that never renders anything real (wave 70):
+// ensureRendered "renders" by writing dummy bytes into [dir]
+// under the effect's own file name — a REAL file, so the
+// sheet's flows (and any later read of the path) behave the
+// way they would with a true render — and copyForProject
+// copies for real into a placed subfolder, so a test can
+// prove the placement owns a different file than the
+// library's. Every ask is recorded; [failure], when set, is
+// thrown as an SfxException from either method.
+class FakeSfxService implements SfxService {
+  FakeSfxService(this.dir, {this.failure});
+
+  // The folder the dummy renders and placed copies land in.
+  final Directory dir;
+
+  // When set, every call throws an SfxException with this
+  // message instead of working (a named failure).
+  final String? failure;
+
+  // Every effect this service was asked to render, in order.
+  final List<SfxEffect> renderAsks = [];
+
+  // Every source path this service was asked to copy for a
+  // project, in order.
+  final List<String> copyAsks = [];
+
+  @override
+  Future<String> ensureRendered(SfxEffect effect) async {
+    // Remember the ask for the test's assertions.
+    renderAsks.add(effect);
+    // The planted failure, when one is set.
+    if (failure != null) throw SfxException(failure!);
+    // The dummy render: a real file with a few bytes, under
+    // the effect's own name, like the real service's cache.
+    // Written synchronously on purpose: widget tests run in a
+    // fake-async zone where real file IO never lands between
+    // pumps, so an awaited write would hang the sheet's flows.
+    final file = File('${dir.path}/${effect.id}.wav');
+    file.writeAsBytesSync(const [1, 2, 3]);
+    return file.path;
+  }
+
+  @override
+  Future<String> copyForProject(String sourcePath) async {
+    // Remember the ask for the test's assertions.
+    copyAsks.add(sourcePath);
+    // The planted failure, when one is set.
+    if (failure != null) throw SfxException(failure!);
+    // The placed copy: the source's bytes under a placed
+    // name in a placed subfolder — a different file from the
+    // library's, like the real service's copies. Synchronous
+    // for the fake-async reason given in ensureRendered.
+    final placedDir = Directory('${dir.path}/placed');
+    placedDir.createSync(recursive: true);
+    final copy = File(
+        '${placedDir.path}/placed_fake_${copyAsks.length}_'
+        '${sourcePath.split('/').last}');
+    File(sourcePath).copySync(copy.path);
+    return copy.path;
+  }
+}
+
+// A MySoundsStore kept in memory (wave 70): the shelf is a
+// plain list the test seeds and inspects; add() answers a
+// stored path under [dir] and writes a real dummy file
+// there (the real shelf's copies are real files, and the
+// sheet's add flow copies FROM the stored path), and
+// remove() drops the entry. Every call is recorded.
+class FakeMySoundsStore implements MySoundsStore {
+  FakeMySoundsStore(this.dir, {List<MySoundEntry>? seed})
+      : entries = [...?seed];
+
+  // The folder stored paths pretend to live under.
+  final Directory dir;
+
+  // The shelf as it stands, newest first.
+  final List<MySoundEntry> entries;
+
+  // Every (sourcePath, displayName, duration) add was asked
+  // for, in order.
+  final List<(String, String, Duration)> addAsks = [];
+
+  // Every stored path remove was asked for, in order.
+  final List<String> removeAsks = [];
+
+  @override
+  Future<List<MySoundEntry>> load() async => [...entries];
+
+  @override
+  Future<List<MySoundEntry>> add(
+    String sourcePath,
+    String displayName,
+    Duration duration,
+  ) async {
+    // Remember the ask for the test's assertions.
+    addAsks.add((sourcePath, displayName, duration));
+    // The stored copy: a REAL dummy file under the fake
+    // folder (the real shelf's copies are real files, and
+    // other fakes copy from these paths), the new entry at
+    // the front, like the real shelf. Written synchronously
+    // for the fake-async reason given in FakeSfxService.
+    final storedPath =
+        '${dir.path}/sound_fake_${addAsks.length}_$displayName';
+    File(storedPath).writeAsBytesSync(const [4, 5, 6]);
+    entries.insert(
+      0,
+      MySoundEntry(
+        path: storedPath,
+        name: displayName,
+        duration: duration,
+      ),
+    );
+    return [...entries];
+  }
+
+  @override
+  Future<List<MySoundEntry>> remove(String storedPath) async {
+    // Remember the ask for the test's assertions.
+    removeAsks.add(storedPath);
+    // Drop the entry, like the real shelf.
+    entries.removeWhere((entry) => entry.path == storedPath);
+    return [...entries];
+  }
+}
+
+// A SfxPreviewPlayer that only records (wave 70): play()
+// announces the path on its notifier, stop() clears it, and
+// nothing ever makes a sound. [playError], when set, is
+// thrown by play() instead.
+class FakeSfxPreviewPlayer implements SfxPreviewPlayer {
+  FakeSfxPreviewPlayer({this.playError});
+
+  // When set, play() throws this instead of playing.
+  final Object? playError;
+
+  // The playing path's notifier (this fake's public face).
+  final ValueNotifier<String?> _playing = ValueNotifier<String?>(null);
+
+  // Every path play() was asked for, in order.
+  final List<String> playAsks = [];
+
+  // How many times stop() was called.
+  int stopCalls = 0;
+
+  // True once dispose() was called.
+  bool disposed = false;
+
+  @override
+  ValueListenable<String?> get playingPath => _playing;
+
+  @override
+  Future<void> play(String path) async {
+    // Remember the ask for the test's assertions.
+    playAsks.add(path);
+    // The planted failure, when one is set.
+    final failure = playError;
+    if (failure != null) throw failure;
+    _playing.value = path;
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCalls++;
+    _playing.value = null;
+  }
+
+  @override
+  void dispose() {
+    disposed = true;
+    _playing.value = null;
   }
 }
