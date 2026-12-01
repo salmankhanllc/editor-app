@@ -24,6 +24,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'account/key_value_store.dart';
+import 'clipper/clipper_source.dart';
 import 'engine/filter_preview_service.dart';
 import 'engine/photo_preview_service.dart';
 import 'engine/photo_video_service.dart';
@@ -70,6 +71,7 @@ class EditorApp extends StatefulWidget {
     this.packagePicker,
     this.photoVideoService,
     this.photoVideoPicker,
+    this.clipperSource,
   });
 
   // The string store behind accounts + defaults + the project
@@ -122,6 +124,12 @@ class EditorApp extends StatefulWidget {
   // Null = the real file picker.
   final Future<String?> Function()? photoVideoPicker;
 
+  // Optional YouTube source for the shell's Clipper door,
+  // handed on to the shell (tests pass a fake, so the door's
+  // flow runs without the network). Null = the real YouTube
+  // source.
+  final ClipperSource? clipperSource;
+
   @override
   State<EditorApp> createState() => _EditorAppState();
 }
@@ -156,7 +164,7 @@ class _EditorAppState extends State<EditorApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Editor',
+      title: 'Cutroom',
       // No debug banner ribbon (Wave 21): it only ever showed
       // in debug builds, and the design screenshots are captured
       // in one — the ribbon is not part of the design.
@@ -177,6 +185,7 @@ class _EditorAppState extends State<EditorApp> {
         packagePicker: widget.packagePicker,
         photoVideoService: widget.photoVideoService,
         photoVideoPicker: widget.photoVideoPicker,
+        clipperSource: widget.clipperSource,
         onAccentChanged: _onAccentChanged,
       ),
     );
