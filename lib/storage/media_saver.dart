@@ -1,8 +1,12 @@
 // media_saver.dart — the Dart side of the "editor/media" platform
-// channel: saves a finished export into the phone's Gallery and opens
-// the Android share sheet for it (Kotlin side: MainActivity.kt).
+// channel: saves a finished export into the phone's Gallery, opens
+// the Android share sheet for it, and hands it straight to the
+// TikTok app when one is installed (the "Post to TikTok" flow —
+// Kotlin side: MainActivity.kt).
 // Videos go to the Movies/Editor album; finished photos (the photo
-// editor's saves) go to Pictures/Editor by the mirrored methods.
+// editor's saves) and GIF exports go to Pictures/Editor by the
+// mirrored methods; audio-only exports go to the Music/Editor
+// album of the phone's Music library.
 //
 // Why this exists: exports are rendered into the app's private temp
 // folder, which the user can never browse to. Saving into the Gallery
@@ -15,6 +19,15 @@
 // MediaSaveException carrying that real message (LESSONS.md rule 3).
 
 import 'package:flutter/services.dart';
+
+// The Android package ids of the TikTok app, in the order the
+// "Post to TikTok" flow prefers them: the global app first, then
+// the regional build some markets are given instead. A phone has
+// at most one of them in practice; the first one installed wins.
+const List<String> tiktokPackageIds = [
+  'com.zhiliaoapp.musically',
+  'com.ss.android.ugc.trill',
+];
 
 // A save/share failure with the platform's own words in [message].
 // toString() returns just the message, so showing the exception
@@ -39,16 +52,43 @@ String exportDisplayName(DateTime when) => _datedName(when, 'mp4');
 // as "Editor_20261128_224501.jpg" in the Pictures/Editor album.
 String imageDisplayName(DateTime when) => _datedName(when, 'jpg');
 
-// The shared date-based name builder behind both display names:
-// "Editor_<yyyyMMdd>_<HHmmss>.<extension>".
-String _datedName(DateTime when, String extension) {
+// The PNG twin of imageDisplayName: a photo saved in the PNG
+// format is "Editor_20261128_224501.png" — the .png ending is
+// what makes the Android side file it under the PNG type (see
+// MainActivity.kt's imageMimeType).
+String pngImageDisplayName(DateTime when) => _datedName(when, 'png');
+
+// The GIF export's name: "Editor_20261128_224501.gif" — saved
+// through the image route into the Pictures/Editor album.
+String gifDisplayName(DateTime when) => _datedName(when, 'gif');
+
+// The DRAFT export's name: "Editor_Draft_20261128_224501.mp4" —
+// the Draft word rides in the name itself, so a half-size check
+// render can never be mistaken for the final video in the album.
+String draftDisplayName(DateTime when) => _datedName(when, 'mp4', 'Draft');
+
+// The audio-only export's name: "Editor_Audio_20261128_224501.m4a"
+// — saved into the Music/Editor album (see saveAudioToGallery).
+String audioDisplayName(DateTime when) => _datedName(when, 'm4a', 'Audio');
+
+// The single-clip export's name: "Editor_Clip_20261128_224501.mp4"
+// — one clip rendered on its own, named so it cannot be mistaken
+// for the whole project's export in the album.
+String clipDisplayName(DateTime when) => _datedName(when, 'mp4', 'Clip');
+
+// The shared date-based name builder behind the display names:
+// "Editor_<yyyyMMdd>_<HHmmss>.<extension>", with an optional
+// [infix] word between "Editor_" and the date ("Editor_Draft_…").
+String _datedName(DateTime when, String extension, [String? infix]) {
   // Two-digit padding for every field under 100 (month, day, ...).
   String two(int value) => value.toString().padLeft(2, '0');
   // Date part: yyyyMMdd.
   final date = '${when.year}${two(when.month)}${two(when.day)}';
   // Time part: HHmmss, 24-hour clock.
   final time = '${two(when.hour)}${two(when.minute)}${two(when.second)}';
-  return 'Editor_${date}_$time.$extension';
+  // The infix word, when one rides in the name (Draft/Audio/Clip).
+  final infixPart = infix == null ? '' : '${infix}_';
+  return 'Editor_$infixPart${date}_$time.$extension';
 }
 
 // Thin wrapper over the platform channel, so the rest of the app never
@@ -145,6 +185,83 @@ class MediaSaver {
     }
   }
 
+  // Saves the exported GIF at [srcPath] into the phone's Gallery
+  // under the name [displayName] (see gifDisplayName), in the
+  // Pictures/Editor album. A GIF is a picture as far as the
+  // Gallery is concerned, so this rides the image save channel
+  // method — the Android side reads the .gif name and files it
+  // under the GIF type, not JPEG (see MainActivity.kt).
+  //
+  // Returns a human location for the saved GIF, e.g.
+  // "Pictures/Editor/Editor_20261128_224501.gif".
+  // Throws a MediaSaveException with the platform's real message
+  // when the save fails.
+  Future<String> saveGifToGallery(
+    String srcPath,
+    String displayName,
+  ) async {
+    try {
+      // The Android side copies the file into the Gallery and
+      // answers with the human location of the copy.
+      final location = await _channel.invokeMethod<String>(
+        'saveImageToGallery',
+        {'path': srcPath, 'name': displayName},
+      );
+      // A missing/empty answer means the save was not confirmed —
+      // report that honestly instead of pretending success.
+      if (location == null || location.isEmpty) {
+        throw const MediaSaveException(
+          'The phone did not confirm where the GIF was saved',
+        );
+      }
+      return location;
+    } on PlatformException catch (e) {
+      // The Android side's own error message, shown as-is.
+      throw MediaSaveException(e.message ?? e.toString());
+    } on MissingPluginException catch (e) {
+      // No Android side listening (e.g. desktop build) — real reason.
+      throw MediaSaveException(e.message ?? e.toString());
+    }
+  }
+
+  // Saves the audio-only export at [srcPath] into the phone's
+  // Music library under the name [displayName] (see
+  // audioDisplayName), in the Music/Editor album — the audio
+  // sibling of saveToGallery: the file lands where the user's
+  // music apps look, not in a share sheet they must babysit.
+  //
+  // Returns a human location for the saved audio, e.g.
+  // "Music/Editor/Editor_Audio_20261128_224501.m4a".
+  // Throws a MediaSaveException with the platform's real message
+  // when the save fails.
+  Future<String> saveAudioToGallery(
+    String srcPath,
+    String displayName,
+  ) async {
+    try {
+      // The Android side copies the file into the Music library
+      // and answers with the human location of the copy.
+      final location = await _channel.invokeMethod<String>(
+        'saveAudioToGallery',
+        {'path': srcPath, 'name': displayName},
+      );
+      // A missing/empty answer means the save was not confirmed —
+      // report that honestly instead of pretending success.
+      if (location == null || location.isEmpty) {
+        throw const MediaSaveException(
+          'The phone did not confirm where the audio was saved',
+        );
+      }
+      return location;
+    } on PlatformException catch (e) {
+      // The Android side's own error message, shown as-is.
+      throw MediaSaveException(e.message ?? e.toString());
+    } on MissingPluginException catch (e) {
+      // No Android side listening (e.g. desktop build) — real reason.
+      throw MediaSaveException(e.message ?? e.toString());
+    }
+  }
+
   // Opens Android's share chooser for the finished photo at
   // [srcPath] — the photo twin of shareVideo.
   //
@@ -155,6 +272,78 @@ class MediaSaver {
       // The Android side copies the file into the shareable cache,
       // wraps it in a content:// URI and fires the chooser intent.
       await _channel.invokeMethod<void>('shareImage', {'path': srcPath});
+    } on PlatformException catch (e) {
+      // The Android side's own error message, shown as-is.
+      throw MediaSaveException(e.message ?? e.toString());
+    } on MissingPluginException catch (e) {
+      // No Android side listening (e.g. desktop build) — real reason.
+      throw MediaSaveException(e.message ?? e.toString());
+    }
+  }
+
+  // Answers which TikTok app this phone has, if any: the first id
+  // in tiktokPackageIds the platform reports as installed, or null
+  // when neither build is on the phone.
+  //
+  // Each id is asked about separately (the "isPackageInstalled"
+  // channel method), so the preference order lives here in Dart,
+  // not in the Android side. A platform ERROR (PlatformException)
+  // surfaces as a MediaSaveException with the real message, like
+  // every other method here — but a MISSING platform side (no
+  // Android handler listening at all, e.g. a desktop build) simply
+  // answers null: the question was "which TikTok is installed",
+  // and on such a build the honest answer is "none this app can
+  // hand a video to". The caller then falls back to the plain
+  // share sheet, which reports its own real outcome.
+  Future<String?> findTikTokPackage() async {
+    // Preference order: global build first, regional build second.
+    for (final packageId in tiktokPackageIds) {
+      try {
+        // Ask the Android side about this one package id.
+        final installed = await _channel.invokeMethod<bool>(
+          'isPackageInstalled',
+          {'package': packageId},
+        );
+        // The first installed build wins — stop asking.
+        if (installed ?? false) return packageId;
+      } on MissingPluginException {
+        // No Android side listening: no TikTok to find (see above).
+        return null;
+      } on PlatformException catch (e) {
+        // The Android side's own error message, shown as-is.
+        throw MediaSaveException(e.message ?? e.toString());
+      }
+    }
+    // Neither build is installed.
+    return null;
+  }
+
+  // Hands the video at [srcPath] DIRECTLY to the TikTok app named
+  // by [packageName] (one of tiktokPackageIds, as answered by
+  // findTikTokPackage): Android opens TikTok's own posting screen
+  // with the video attached, and the user finishes the post inside
+  // TikTok — this app never posts anything itself and never claims
+  // the video was posted.
+  //
+  // Returns true when TikTok was opened with the video. Returns
+  // false when the hand-over could not be started even though the
+  // package check said installed (the app was removed in between,
+  // or no screen of it accepts a video) — the caller then falls
+  // back to the ordinary share sheet. Real failures (missing file
+  // and the like) throw a MediaSaveException with the platform's
+  // own message, exactly like shareVideo.
+  Future<bool> shareVideoToPackage(String srcPath, String packageName) async {
+    try {
+      // The Android side copies the file into the shareable cache,
+      // wraps it in a content:// URI and fires a send intent aimed
+      // at this one package — no chooser in between.
+      final started = await _channel.invokeMethod<bool>(
+        'shareVideoToPackage',
+        {'path': srcPath, 'package': packageName},
+      );
+      // A missing answer is not a success: report "not started" so
+      // the caller falls back instead of believing TikTok opened.
+      return started ?? false;
     } on PlatformException catch (e) {
       // The Android side's own error message, shown as-is.
       throw MediaSaveException(e.message ?? e.toString());
