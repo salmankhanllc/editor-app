@@ -23,6 +23,17 @@
 // order is drawn LAST (on top), the render order the builder
 // applies; the panel never has to refuse an overlap the user
 // may well want.
+//
+// Wave 68 adds AUTO captions on top of this same model: the
+// phone's own speech listener (engine/caption_recognizer.dart)
+// hears the selected clip and writes its cues in as ordinary
+// CaptionLines — the same lines the panel edits and the .srt
+// carries — each carrying the per-word timings it was heard
+// with (CaptionWord), so the Clipper caption look (CaptionLook)
+// can light the word being spoken in the accent yellow, in the
+// preview and in the export alike. A line typed by hand simply
+// has no word timings, and draws whole, exactly as it always
+// has.
 
 import 'title_settings.dart';
 
@@ -82,6 +93,30 @@ enum CaptionBackground {
       };
 }
 
+// Which caption LOOK the lines are drawn in (wave 68). The
+// standard look is the one captions have always had — the
+// size / background / colour choices below, drawn through the
+// title renderer. The Clipper look is the GTA6 Clipper caption
+// style: Montserrat Black capitals, white with a black outline,
+// and the word being spoken lit in the accent yellow — it owns
+// its whole appearance (like TitleStyle.clipper does for
+// titles), so under it the background and colour choices below
+// sleep, and only the size still speaks.
+enum CaptionLook {
+  // The captions' own look: the size, background and colour
+  // choices below.
+  standard('Standard'),
+
+  // The GTA6 Clipper caption look (see above).
+  clipper('Clipper');
+
+  // Enums with fields need a const constructor.
+  const CaptionLook(this.label);
+
+  // The name shown on the choice in the Captions panel.
+  final String label;
+}
+
 // The one look every caption line shares: size, background and
 // colour. A caption set speaks in ONE voice — per-line styling
 // is what titles are for — so the style lives on the settings,
@@ -96,10 +131,16 @@ class CaptionStyle {
   // The letters' colour — the title's colour set, shared.
   final TitleColor color;
 
+  // Which LOOK draws the lines (wave 68): the standard look
+  // reads the choices above; the Clipper look owns its
+  // appearance and reads only the size.
+  final CaptionLook look;
+
   const CaptionStyle({
     this.size = CaptionSize.medium,
     this.background = CaptionBackground.bar,
     this.color = TitleColor.white,
+    this.look = CaptionLook.standard,
   });
 
   // This style as a plain JSON map for the project auto-save:
@@ -109,6 +150,7 @@ class CaptionStyle {
       'size': size.name,
       'background': background.name,
       'color': color.name,
+      'look': look.name,
     };
   }
 
@@ -134,6 +176,9 @@ class CaptionStyle {
         CaptionBackground.bar,
       ),
       color: pick(TitleColor.values, json['color'], TitleColor.white),
+      // A save from before the look existed has no 'look' key:
+      // it loads as the standard look it was saved under.
+      look: pick(CaptionLook.values, json['look'], CaptionLook.standard),
     );
   }
 
@@ -142,11 +187,13 @@ class CaptionStyle {
     CaptionSize? size,
     CaptionBackground? background,
     TitleColor? color,
+    CaptionLook? look,
   }) {
     return CaptionStyle(
       size: size ?? this.size,
       background: background ?? this.background,
       color: color ?? this.color,
+      look: look ?? this.look,
     );
   }
 
@@ -157,10 +204,81 @@ class CaptionStyle {
       other is CaptionStyle &&
       other.size == size &&
       other.background == background &&
-      other.color == color;
+      other.color == color &&
+      other.look == look;
 
   @override
-  int get hashCode => Object.hash(size, background, color);
+  int get hashCode => Object.hash(size, background, color, look);
+}
+
+// One WORD of a caption line, with the stretch of the video it
+// is spoken over (wave 68): the timings an auto caption was
+// heard with, kept so the Clipper look can light the word being
+// spoken. Times are seconds from the start of the project's
+// timeline, the line's own measure. Immutable, like every other
+// model value.
+class CaptionWord {
+  // The word as heard (one token of the line's text).
+  final String text;
+
+  // When the word starts being spoken.
+  final double startSeconds;
+
+  // When the word stops being spoken.
+  final double endSeconds;
+
+  const CaptionWord({
+    required this.text,
+    required this.startSeconds,
+    required this.endSeconds,
+  });
+
+  // This word pinned to the sane range: no negative or NaN
+  // start, and an end at least a hair past the start — a
+  // word's stay may be far shorter than a line's shortest
+  // (CaptionLine.durationMin is a READING rule for whole
+  // lines, not a speaking rule), so the pin is a hundredth
+  // of a second, just enough to keep the window real.
+  CaptionWord clamped() {
+    // The start, pinned like a line's (see CaptionLine).
+    final start =
+        (startSeconds.isNaN || startSeconds < 0) ? 0.0 : startSeconds;
+    // The end, pinned a hair past the start at minimum.
+    var end = endSeconds;
+    if (end.isNaN || end < start + 0.01) end = start + 0.01;
+    return CaptionWord(text: text, startSeconds: start, endSeconds: end);
+  }
+
+  // This word as a plain JSON map for the project auto-save.
+  Map<String, dynamic> toJson() {
+    return {
+      'text': text,
+      'start': startSeconds,
+      'end': endSeconds,
+    };
+  }
+
+  // Rebuilds a word from its toJson map. Lenient, in the house
+  // style: missing numbers read as 0, a missing word as blank,
+  // and the result is pinned by clamped().
+  factory CaptionWord.fromJson(Map<String, dynamic> json) {
+    return CaptionWord(
+      text: json['text'] as String? ?? '',
+      startSeconds: (json['start'] as num?)?.toDouble() ?? 0,
+      endSeconds: (json['end'] as num?)?.toDouble() ?? 0,
+    ).clamped();
+  }
+
+  // Two words are equal when their text and window match.
+  @override
+  bool operator ==(Object other) =>
+      other is CaptionWord &&
+      other.text == text &&
+      other.startSeconds == startSeconds &&
+      other.endSeconds == endSeconds;
+
+  @override
+  int get hashCode => Object.hash(text, startSeconds, endSeconds);
 }
 
 // One caption line: the words, and the stretch of the video
@@ -178,10 +296,20 @@ class CaptionLine {
   // lines rather than drawing empty captions.
   final String text;
 
+  // The line's words with their spoken timings (wave 68), or
+  // null when the line has none — every hand-typed line, and
+  // any line whose words were edited after being heard (the
+  // timings described the OLD words, so the panel drops them
+  // with the edit). The timings' words are the line's text
+  // split in order; the Clipper look's highlight reads them
+  // through captionHighlightWindows below.
+  final List<CaptionWord>? words;
+
   const CaptionLine({
     required this.startSeconds,
     required this.endSeconds,
     required this.text,
+    this.words,
   });
 
   // The shortest stay a line may have: a shorter caption would
@@ -209,15 +337,29 @@ class CaptionLine {
     // past the start, becomes the shortest stay past it.
     var end = endSeconds;
     if (end.isNaN || end < start + durationMin) end = start + durationMin;
-    return CaptionLine(startSeconds: start, endSeconds: end, text: text);
+    return CaptionLine(
+      startSeconds: start,
+      endSeconds: end,
+      text: text,
+      // The word timings ride through, each pinned by its own
+      // rule (see CaptionWord.clamped).
+      words: words == null
+          ? null
+          : [for (final word in words!) word.clamped()],
+    );
   }
 
   // This line as a plain JSON map for the project auto-save.
+  // The word timings ride along ONLY when the line has them —
+  // a hand-typed line's map is byte-identical to what it has
+  // always been.
   Map<String, dynamic> toJson() {
     return {
       'start': startSeconds,
       'end': endSeconds,
       'text': text,
+      if (words != null)
+        'words': [for (final word in words!) word.toJson()],
     };
   }
 
@@ -225,15 +367,33 @@ class CaptionLine {
   // style: missing numbers read as 0, missing words as blank,
   // and the result is pinned by clamped() — a hand-mangled save
   // can never store a window the export would have to guess at.
+  // A missing (or wrongly-shaped) 'words' list reads as no
+  // timings — every save from before wave 68 loads exactly as
+  // it was written.
   factory CaptionLine.fromJson(Map<String, dynamic> json) {
     return CaptionLine(
       startSeconds: (json['start'] as num?)?.toDouble() ?? 0,
       endSeconds: (json['end'] as num?)?.toDouble() ?? 0,
       text: json['text'] as String? ?? '',
+      words: json['words'] is List
+          ? [
+              for (final raw in json['words'] as List<dynamic>)
+                if (raw is Map)
+                  CaptionWord.fromJson(raw.cast<String, dynamic>()),
+            ]
+          : null,
     ).clamped();
   }
 
-  // Returns a copy with the given fields changed.
+  // Returns a copy with the given fields changed. The word
+  // timings ride through unchanged — they are absolute times,
+  // and the one caller that moves a window under them (the
+  // export's linesForDuration pin) moves only an END a hair
+  // past the video's own end, which the highlight windows
+  // clamp against anyway (see captionHighlightWindows). The
+  // line EDITOR is the one place timings are shifted or
+  // dropped, and it does so explicitly, by building the line
+  // it means (see _editCaptionLine in home_screen.dart).
   CaptionLine copyWith({
     double? startSeconds,
     double? endSeconds,
@@ -243,19 +403,40 @@ class CaptionLine {
       startSeconds: startSeconds ?? this.startSeconds,
       endSeconds: endSeconds ?? this.endSeconds,
       text: text ?? this.text,
+      words: words,
     );
   }
 
-  // Two lines are equal when their window and words match.
+  // Two lines are equal when their window, words and word
+  // timings match (the timings compare element by element —
+  // List's own == is identity, so they are walked; two lines
+  // both without timings are equal on the rest).
   @override
-  bool operator ==(Object other) =>
-      other is CaptionLine &&
-      other.startSeconds == startSeconds &&
-      other.endSeconds == endSeconds &&
-      other.text == text;
+  bool operator ==(Object other) {
+    if (other is! CaptionLine) return false;
+    if (other.startSeconds != startSeconds ||
+        other.endSeconds != endSeconds ||
+        other.text != text) {
+      return false;
+    }
+    // The timings: both absent, or the same words in order.
+    final mine = words;
+    final theirs = other.words;
+    if (mine == null || theirs == null) return mine == theirs;
+    if (mine.length != theirs.length) return false;
+    for (var i = 0; i < mine.length; i++) {
+      if (mine[i] != theirs[i]) return false;
+    }
+    return true;
+  }
 
   @override
-  int get hashCode => Object.hash(startSeconds, endSeconds, text);
+  int get hashCode => Object.hash(
+        startSeconds,
+        endSeconds,
+        text,
+        words == null ? null : Object.hashAll(words!),
+      );
 }
 
 // The project's whole caption set: the on/off switch, the lines
@@ -422,6 +603,103 @@ String srtTimestamp(double seconds) {
   String two(int value) => value.toString().padLeft(2, '0');
   return '${two(hours)}:${two(minutes)}:${two(secs)},'
       '${ms.toString().padLeft(3, '0')}';
+}
+
+// The stretch of the video each of [line]'s timed words is
+// LIT for, in the Clipper look (wave 68): one (start, end) per
+// word, in the words' order, together covering the line's
+// whole window with no gaps — a word's light lasts until the
+// next word starts, the first word's light reaches back to
+// the line's start, and the last word's runs to the line's
+// end, so the caption never blinks out between words while
+// its line stands. A line without timings has no windows
+// (the empty list): it draws whole and unlit, as it always
+// has. The preview and the export both read THIS function,
+// so the word lit on the phone is the word lit in the render.
+List<(double, double)> captionHighlightWindows(CaptionLine line) {
+  // The line's timed words (none — the honest empty answer).
+  final words = line.words;
+  if (words == null || words.isEmpty) return const [];
+  // One window per word, by the rule above.
+  return [
+    for (var i = 0; i < words.length; i++)
+      (
+        // The start: the line's start for the first word,
+        // the word's own start after that — pinned inside
+        // the line's window either way.
+        (i == 0 ? line.startSeconds : words[i].startSeconds)
+            .clamp(line.startSeconds, line.endSeconds)
+            .toDouble(),
+        // The end: the next word's start, or the line's end
+        // for the last word — pinned the same way, and never
+        // before this window's own start (a hair past it at
+        // least, so every window is a real stretch).
+        _highlightEnd(line, words, i),
+      ),
+  ];
+}
+
+// The caption line standing at [momentSeconds] on the
+// timeline (wave 68): the LAST worded line in the stored
+// order whose window covers the moment — the draw order's
+// own answer (a later line draws on top, so it is the one
+// read). Null when no line covers the moment. The preview
+// reads this to stand the line over the playing clip; the
+// export never needs it (it overlays every line for its
+// whole window).
+CaptionLine? captionLineAt(CaptionSettings settings, double momentSeconds) {
+  // The covering line, walked in stored order so a later
+  // line replaces an earlier one (see above).
+  CaptionLine? standing;
+  for (final line in settings.lines) {
+    if (line.hasText &&
+        line.startSeconds <= momentSeconds &&
+        momentSeconds < line.endSeconds) {
+      standing = line;
+    }
+  }
+  return standing;
+}
+
+// The index of the word of [line] lit at [momentSeconds] in
+// the Clipper look (wave 68): the word whose highlight
+// window (captionHighlightWindows) holds the moment, or -1
+// when the line has no timings or the moment stands outside
+// them. The preview and the render tests read this; the
+// export reads the windows directly.
+int captionActiveWordIndex(CaptionLine line, double momentSeconds) {
+  // The line's highlight windows, one per timed word.
+  final windows = captionHighlightWindows(line);
+  for (var i = 0; i < windows.length; i++) {
+    if (windows[i].$1 <= momentSeconds && momentSeconds < windows[i].$2) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// The end of word [i]'s highlight window (see
+// captionHighlightWindows): the next word's start or the
+// line's end, pinned inside the line and a hair past the
+// window's own start.
+double _highlightEnd(
+  CaptionLine line,
+  List<CaptionWord> words,
+  int i,
+) {
+  // The raw end by the covering rule.
+  final raw = i + 1 < words.length
+      ? words[i + 1].startSeconds
+      : line.endSeconds;
+  // Pinned inside the line's window.
+  var end = raw.clamp(line.startSeconds, line.endSeconds).toDouble();
+  // The window's own start (the same pinning as the caller).
+  final start = (i == 0 ? line.startSeconds : words[i].startSeconds)
+      .clamp(line.startSeconds, line.endSeconds)
+      .toDouble();
+  // Never a backwards or empty window.
+  if (end < start + 0.01) end = start + 0.01;
+  return end;
 }
 
 // The whole caption set as an .srt document (SubRip — the
