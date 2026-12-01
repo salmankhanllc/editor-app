@@ -262,6 +262,45 @@ class MediaSaver {
     }
   }
 
+  // Answers whether the app's own album for [kind] already
+  // holds a file named [displayName]: 'video' asks the
+  // Movies/Editor album, 'image' the Pictures/Editor album
+  // (photos and GIFs both live there), 'audio' the
+  // Music/Editor album. The export flows probe with this
+  // before saving, so a name the user chose is uniquified
+  // ("My Video 2.mp4") instead of silently overwriting the
+  // file that is already there (the pre-API-29 save route is
+  // a plain file copy, which WOULD overwrite — see
+  // MainActivity.kt).
+  //
+  // A probe that cannot answer — no Android side listening
+  // (a desktop build), a native side older than this method,
+  // or the platform reporting an error — answers FALSE ("not
+  // there"): the save that follows then proceeds exactly as
+  // it always has, and reports its own real outcome. A probe
+  // is a question, not a delivery, so it never fails an
+  // export by itself.
+  Future<bool> galleryNameExists({
+    required String kind,
+    required String displayName,
+  }) async {
+    try {
+      // Ask the Android side about this one name in this
+      // kind's album.
+      final answer = await _channel.invokeMethod<bool>(
+        'galleryNameExists',
+        {'kind': kind, 'name': displayName},
+      );
+      // Only a plain "yes" counts as taken; a missing or
+      // misshapen answer is "not there" (see the note above).
+      return answer ?? false;
+    } catch (_) {
+      // MissingPluginException (no/old native side) and
+      // PlatformException alike: "not there" (see above).
+      return false;
+    }
+  }
+
   // Opens Android's share chooser for the finished photo at
   // [srcPath] — the photo twin of shareVideo.
   //
