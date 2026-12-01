@@ -1,6 +1,8 @@
 // legal_screen.dart — "Terms and Policies" (Settings → About &
 // legal): the app's Terms of Service, its Privacy Policy, and the
-// third-party software notices.
+// third-party software notices. This file also holds the "Our
+// promise" page, which Settings' About section links beside
+// Terms and Policies.
 //
 // The texts are short and written FOR THIS APP — they describe
 // what the app really does (everything on the phone; the update
@@ -136,6 +138,92 @@ class PrivacyScreen extends StatelessWidget {
             'phone is deleted with it. There is no copy anywhere '
             'else, because there is no server.',
       ],
+    );
+  }
+}
+
+// "Our promise" (Settings → About & legal, beside Terms and
+// Policies): the six promises this app makes to the people who
+// work with it, printed where anyone can read them — the fence
+// clauses from the research pool (FL Studio's lifetime-updates
+// witness, ZBrush's broken one, Unreal's grandfathering) written
+// as OUR side of the bargain. Each promise is a headline and one
+// plain line; the fifth promise is a single sentence in the
+// brief, so it stands as a headline with no line under it. If the
+// app's behaviour ever changes, this page must change with it —
+// a promise the app no longer keeps may not stay printed.
+class PromiseScreen extends StatelessWidget {
+  const PromiseScreen({super.key});
+
+  // The six promises, in order: each a (headline, line) pair,
+  // the line empty when the headline is the whole promise.
+  static const List<(String, String)> promises = [
+    (
+      'No watermark. Ever.',
+      'Your videos and photos leave this app clean — nothing '
+          'stamped on them, nothing added at the end.',
+    ),
+    (
+      'Your files are yours.',
+      'Your projects live on your phone, in a plain form you '
+          'can keep. Nothing expires, and nothing is locked.',
+    ),
+    (
+      'No account stands in front of your tools.',
+      'Everything in this app works without signing in — the '
+          'tools are never held back behind an account.',
+    ),
+    (
+      'No training on your work.',
+      'Your videos and photos are never used to train anything.',
+    ),
+    (
+      'If this app ever charges, it will charge for services — '
+          'never for your tools, your saves, or your exports.',
+      '',
+    ),
+    (
+      'Rules change forwards only.',
+      'If the terms ever change, work you already made keeps '
+          'the terms it was made under.',
+    ),
+  ];
+
+  // The page's closing line: why the app exists at all.
+  static const String closingLine =
+      'This app was made so people can work easily and earn '
+      'honestly. That is the whole business plan.';
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Our promise')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          // One block per promise: the headline in bold, then
+          // its one plain line (the fifth promise's headline is
+          // its whole sentence, so it stands alone).
+          for (final (headline, line) in promises) ...[
+            Text(
+              headline,
+              style: const TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            if (line.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(line, style: const TextStyle(fontSize: 16)),
+            ],
+            const SizedBox(height: 20),
+          ],
+          // The closing line, set apart from the promises.
+          const Divider(),
+          const SizedBox(height: 12),
+          const Text(closingLine, style: TextStyle(fontSize: 16)),
+        ],
+      ),
     );
   }
 }
