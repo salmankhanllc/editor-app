@@ -34,6 +34,10 @@ class BeginnersGuideScreen extends StatelessWidget {
             style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
           ),
           SizedBox(height: 16),
+          // The pointer at the first-video card (wave 46): the
+          // short version of this guide, standing on Home.
+          _FirstVideoNote(),
+          SizedBox(height: 20),
           // Step 1: get footage onto the timeline.
           _GuideStep(
             number: 1,
@@ -84,6 +88,53 @@ class BeginnersGuideScreen extends StatelessWidget {
                 'video right away. When it finishes, your video is '
                 'saved in your Gallery, in the album called '
                 'Movies/Editor — ready to share.',
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// The note that opens the guide (wave 46): it points at the
+// Make your first video card on Home — the short, three-step
+// version of this guide that a brand-new user meets first —
+// and repeats the card's three steps in the card's own words,
+// so the card and the guide always agree. It also says what
+// is true: the editor itself shows the steps as the user
+// goes (the first project's step line).
+class _FirstVideoNote extends StatelessWidget {
+  const _FirstVideoNote();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      // A soft accent panel: a pointer, not a seventh step.
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Theme.of(context)
+            .colorScheme
+            .primary
+            .withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: const Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // The pointer's heading.
+          Text(
+            'New here? Start on the Home screen',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+          ),
+          SizedBox(height: 4),
+          // The card, described in its own three steps.
+          Text(
+            'The Make your first video card on the Home screen '
+            'is this guide in short: 1. Add your clips, '
+            '2. Make it look good, 3. Save your video. Tap '
+            'Start on the card and your first project opens, '
+            'ready for step 1 — and the app shows each step '
+            'at the top of the editor as you go.',
+            style: TextStyle(fontSize: 16),
           ),
         ],
       ),
@@ -173,6 +224,14 @@ class FaqScreen extends StatelessWidget {
             answer: 'Into your Gallery, in the album called '
                 'Movies/Editor. Open your Gallery app and look for '
                 'that album.',
+          ),
+          // Posting to TikTok: the button hands the video to the
+          // TikTok app itself — the post is finished inside TikTok,
+          // never by this app.
+          _FaqItem(
+            question: 'How do I post to TikTok?',
+            answer: 'Export your video, tap Post to TikTok, then '
+                'finish the post inside TikTok.',
           ),
           // A clip that vanished from a resumed project.
           _FaqItem(
