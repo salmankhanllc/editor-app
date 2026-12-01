@@ -13,8 +13,16 @@
          through the Gallery (MediaStore) and needs no permission, so
          this one is capped at API 28. -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
+    <!-- Microphone: Android's speech recogniser (Auto captions,
+         lib/engine/caption_recognizer.dart) requires the calling
+         app to hold this permission even though the recogniser is
+         fed the clip's extracted audio file, never the live
+         microphone — the "editor/captions" channel in
+         MainActivity.kt checks for it and asks for it before
+         listening, and names the refusal when it is not granted. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <application
-        android:label="editor"
+        android:label="Cutroom"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity
