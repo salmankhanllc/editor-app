@@ -12,11 +12,16 @@
 //      data, delete account. Accounts live on this phone only
 //      (account/account_store.dart); the section says so under
 //      itself so nobody expects a cloud account.
-//   2. EDITING DEFAULTS — the video size and quality NEW projects
-//      start with, and the auto-save switch that genuinely gates
-//      the project store's writes. Saved on every tap; the project
-//      already open is not touched by size/quality (the Size /
-//      Quality tools do that).
+//   2. EDITING DEFAULTS — the auto-save switch that genuinely
+//      gates the project store's writes, and the Tool line row
+//      (wave 41): which tools stand in the video editor's
+//      bottom line, and their order, arranged on its own page.
+//      The video size and quality a project uses are NOT chosen
+//      here: they live in the editor's own Size / Quality tools,
+//      per project (the owner's call, 2026-11-29 — Settings must
+//      not duplicate them). The stored defaults still seed every
+//      new project exactly as before; this screen simply no
+//      longer edits the size/quality half of them.
 //   3. APPEARANCE — the accent colour: the whole theme grows from
 //      this one seed, so picking one re-themes the app at once
 //      (via the callback into the app root) and persists.
@@ -46,15 +51,21 @@ import 'package:material_ui/material_ui.dart';
 
 import '../account/account_store.dart';
 import '../account/data_export.dart';
-import '../models/project.dart';
 import '../settings/editor_defaults.dart';
+import '../settings/tool_line.dart';
+import '../storage/brand_store.dart';
 import '../storage/cache_store.dart';
+import '../storage/logo_store.dart';
 import '../storage/media_saver.dart';
 import '../storage/project_library.dart';
 import '../updates/update_manifest.dart';
 import '../updates/update_service.dart';
+import 'brand_screen.dart';
+import 'app_theme.dart';
+import 'design_widgets.dart';
 import 'help_center_screen.dart';
 import 'legal_screen.dart';
+import 'tool_line_screen.dart';
 import 'updates_screen.dart';
 import 'whats_new_screen.dart';
 
@@ -95,6 +106,26 @@ class SettingsScreen extends StatefulWidget {
   // update service is asked (and any failure reads as "no notes").
   final ManifestLoader? manifestLoader;
 
+  // The My Brand kit store, for the About & legal section's My
+  // Brand row. The app's two Settings doors (the shell and the
+  // editor) both pass one over the shared string store; null =
+  // no kit wired here, and the row is simply absent (a Settings
+  // screen without a kit must never invent one over the wrong
+  // store).
+  final BrandStore? brandStore;
+
+  // The logo importer the My Brand screen uses. Null = the real
+  // app-storage importer (the Brand screen's own default).
+  final LogoStore? logoStore;
+
+  // The tool-line store, for the Editing defaults section's
+  // Tool line row (wave 41). The app's two Settings doors (the
+  // shell and the editor) both pass one over the shared string
+  // store; null = no store wired here, and the row is simply
+  // absent (a Settings screen without one must never invent a
+  // store over the wrong strings — the brandStore habit).
+  final ToolLineStore? toolLineStore;
+
   const SettingsScreen({
     super.key,
     required this.accountStore,
@@ -104,6 +135,9 @@ class SettingsScreen extends StatefulWidget {
     this.autoSaveSwitch,
     this.onAccentChanged,
     this.manifestLoader,
+    this.brandStore,
+    this.logoStore,
+    this.toolLineStore,
   });
 
   @override
@@ -512,49 +546,58 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Settings')),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(AppSpacing.page),
         children: [
           // ---- 1. Account ----
           _sectionHeader('Account'),
-          _buildAccountSection(),
-          // The honesty note, always under the section: this is a
-          // local account, not a cloud one.
-          const SizedBox(height: 8),
-          const Text(
-            'Your account stays on this phone for now.',
-            style: TextStyle(fontSize: 14, color: Colors.grey),
+          PanelCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildAccountSection(),
+                // The honesty note, always under the section:
+                // this is a local account, not a cloud one.
+                const SizedBox(height: 8),
+                Text(
+                  'Your account stays on this phone for now.',
+                  style: TextStyle(
+                    fontSize: 12,
+                    // The theme's muted tone (Settings lives in
+                    // the light shell since wave 28).
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 24),
           // ---- 2. Editing defaults ----
           _sectionHeader('Editing defaults'),
-          _buildDefaultsSection(),
+          PanelCard(child: _buildDefaultsSection()),
           const SizedBox(height: 24),
           // ---- 3. Appearance ----
           _sectionHeader('Appearance'),
-          _buildAppearanceSection(),
+          PanelCard(child: _buildAppearanceSection()),
           const SizedBox(height: 24),
           // ---- 4. Storage ----
           _sectionHeader('Storage'),
-          _buildStorageSection(),
+          PanelCard(child: _buildStorageSection()),
           const SizedBox(height: 24),
           // ---- 5. Help & support ----
           _sectionHeader('Help & support'),
-          _buildHelpSection(),
+          PanelCard(child: _buildHelpSection()),
           const SizedBox(height: 24),
           // ---- 6. About & legal ----
           _sectionHeader('About & legal'),
-          _buildAboutSection(),
+          PanelCard(child: _buildAboutSection()),
         ],
       ),
     );
   }
 
-  // A section's title, in the app's title style.
+  // A section's title, in the shared design label style.
   Widget _sectionHeader(String title) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Text(title, style: Theme.of(context).textTheme.titleLarge),
-    );
+    return SectionLabel(title, bottomPadding: 10);
   }
 
   // The Account section's body, per who is signed in and whether a
@@ -598,7 +641,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             child: OutlinedButton.icon(
               onPressed: () => _openForm(_AccountForm.editName),
               icon: const Icon(Icons.edit, size: 28),
-              label: const Text('Edit name', style: TextStyle(fontSize: 20)),
+              label: const Text('Edit name', style: TextStyle(fontSize: 14)),
             ),
           ),
           const SizedBox(height: 12),
@@ -611,7 +654,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               icon: const Icon(Icons.lock, size: 28),
               label: const Text(
                 'Change password',
-                style: TextStyle(fontSize: 20),
+                style: TextStyle(fontSize: 14),
               ),
             ),
           ),
@@ -625,7 +668,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               icon: const Icon(Icons.download, size: 28),
               label: const Text(
                 'Download my data',
-                style: TextStyle(fontSize: 20),
+                style: TextStyle(fontSize: 14),
               ),
             ),
           ),
@@ -645,7 +688,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               icon: const Icon(Icons.logout, size: 28),
               label: const Text(
                 'Sign out',
-                style: TextStyle(fontSize: 20),
+                style: TextStyle(fontSize: 14),
               ),
             ),
           ),
@@ -679,7 +722,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           child: ElevatedButton.icon(
             onPressed: () => _openForm(_AccountForm.signIn),
             icon: const Icon(Icons.login, size: 28),
-            label: const Text('Sign in', style: TextStyle(fontSize: 20)),
+            label: const Text('Sign in', style: TextStyle(fontSize: 14)),
           ),
         ),
         const SizedBox(height: 12),
@@ -692,7 +735,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             icon: const Icon(Icons.person_add, size: 28),
             label: const Text(
               'Create account',
-              style: TextStyle(fontSize: 20),
+              style: TextStyle(fontSize: 14),
             ),
           ),
         ),
@@ -804,7 +847,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           : editingName
                               ? 'Save name'
                               : 'Change password',
-              style: const TextStyle(fontSize: 20),
+              style: const TextStyle(fontSize: 14),
             ),
           ),
         ),
@@ -820,58 +863,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  // The Editing defaults section: the two choices as segmented
-  // buttons (the same control the editor's Size / Quality panels
-  // use), saved on every tap, plus the auto-save switch.
+  // The Editing defaults section: the auto-save switch, and
+  // the Tool line row under it (wave 41). The size and quality
+  // choices used to sit here too, as segmented buttons — they
+  // were removed (owner's call, 2026-11-29) because the
+  // editor's own Size / Quality tools already own those
+  // choices, per project, and Settings repeating them only
+  // confused people. The stored defaults still seed every new
+  // project exactly as before; this section just no longer
+  // edits their size/quality half.
   Widget _buildDefaultsSection() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // What these choices govern, in one plain sentence.
-        const Text(
-          'New projects start with these choices.',
-          style: TextStyle(fontSize: 16),
-        ),
-        const SizedBox(height: 16),
-        // The size choice's label.
-        const Text('Default video size', style: TextStyle(fontSize: 16)),
-        const SizedBox(height: 8),
-        // The four canvas shapes, labelled the way beginners say them.
-        SegmentedButton<CanvasPreset>(
-          segments: const [
-            ButtonSegment(value: CanvasPreset.portrait916, label: Text('9:16')),
-            ButtonSegment(
-                value: CanvasPreset.landscape169, label: Text('16:9')),
-            ButtonSegment(value: CanvasPreset.square11, label: Text('1:1')),
-            ButtonSegment(
-                value: CanvasPreset.original, label: Text('Original')),
-          ],
-          selected: {_defaults.canvas},
-          onSelectionChanged: (s) =>
-              _changeDefaults(_defaults.copyWith(canvas: s.first)),
-        ),
-        const SizedBox(height: 16),
-        // The quality choice's label.
-        const Text('Default quality', style: TextStyle(fontSize: 16)),
-        const SizedBox(height: 8),
-        // 720p (smaller file) or 1080p (sharper) — one tap applies.
-        SegmentedButton<ExportQuality>(
-          segments: const [
-            ButtonSegment(value: ExportQuality.p720, label: Text('720p')),
-            ButtonSegment(value: ExportQuality.p1080, label: Text('1080p')),
-          ],
-          selected: {_defaults.quality},
-          onSelectionChanged: (s) =>
-              _changeDefaults(_defaults.copyWith(quality: s.first)),
-        ),
-        const SizedBox(height: 8),
-        // What the two numbers mean, in plain words — the same line
-        // the editor's own Quality panel shows.
-        const Text(
-          '720p makes a smaller file. 1080p is sharper.',
-          style: TextStyle(fontSize: 14, color: Colors.grey),
-        ),
-        const SizedBox(height: 8),
         // Auto-save: the switch that gates the project store. Off
         // means no resume copy is written — the editor keeps
         // working either way, it just starts fresh next time.
@@ -890,6 +894,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
           onChanged: (on) =>
               _changeDefaults(_defaults.copyWith(autoSave: on)),
         ),
+        // Tool line: which tools stand in the video editor's
+        // bottom line, and their order — arranged on its own
+        // page (wave 41). Shown only when a store was wired
+        // into this screen (both of the app's Settings doors
+        // pass one — see the field's note).
+        if (widget.toolLineStore != null)
+          SettingsRow(
+            // A key so tests can address the row directly.
+            key: const ValueKey<String>('settings-tool-line'),
+            icon: Icons.build_outlined,
+            title: 'Tool line',
+            subtitle: 'Choose the editor\'s bottom tools and their order',
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) =>
+                    ToolLineScreen(toolLineStore: widget.toolLineStore!),
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -1004,32 +1027,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
         // Clear cache: the size sits on the row itself (CapCut's
         // pattern); tapping opens the confirm dialog whose text
         // promises projects are safe.
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.cached),
-          title: const Text('Clear cache', style: TextStyle(fontSize: 17)),
-          subtitle: const Text(
-            'Preview pictures the app made for the timeline',
-            style: TextStyle(fontSize: 14),
+        SettingsRow(
+          icon: Icons.cached,
+          title: 'Clear cache',
+          subtitle: 'Preview pictures the app made for the timeline',
+          trailing: Text(
+            cacheLabel,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              color: Theme.of(context).colorScheme.onSurface,
+            ),
           ),
-          trailing: Text(cacheLabel, style: const TextStyle(fontSize: 16)),
           onTap: _confirmClearCache,
         ),
         // Saved projects: a plain information row — the library's
         // count in the line, its total size on the right. No tap,
         // no delete: project management lives on the Library tab.
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.save),
-          title: const Text(
-            'Saved projects',
-            style: TextStyle(fontSize: 17),
+        SettingsRow(
+          icon: Icons.save,
+          title: 'Saved projects',
+          subtitle: projectsLine,
+          trailing: Text(
+            projectLabel,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              color: Theme.of(context).colorScheme.onSurface,
+            ),
           ),
-          subtitle: Text(
-            projectsLine,
-            style: const TextStyle(fontSize: 14),
-          ),
-          trailing: Text(projectLabel, style: const TextStyle(fontSize: 16)),
         ),
       ],
     );
@@ -1041,38 +1067,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Column(
       children: [
         // Beginner's Guide — the six-step first-video walkthrough.
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.school),
-          title: const Text(
-            "Beginner's Guide",
-            style: TextStyle(fontSize: 17),
-          ),
-          trailing: const Icon(Icons.chevron_right),
+        SettingsRow(
+          icon: Icons.school,
+          title: "Beginner's Guide",
           onTap: () => Navigator.of(context).push(
             MaterialPageRoute(builder: (_) => const BeginnersGuideScreen()),
           ),
         ),
         // FAQ & troubleshooting — real answers about this app.
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.help_outline),
-          title: const Text(
-            'FAQ & troubleshooting',
-            style: TextStyle(fontSize: 17),
-          ),
-          trailing: const Icon(Icons.chevron_right),
+        SettingsRow(
+          icon: Icons.help_outline,
+          title: 'FAQ & troubleshooting',
           onTap: () => Navigator.of(context).push(
             MaterialPageRoute(builder: (_) => const FaqScreen()),
           ),
         ),
         // What's New — the newest release's notes, from the same
         // manifest the updater reads.
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.new_releases),
-          title: const Text("What's New", style: TextStyle(fontSize: 17)),
-          trailing: const Icon(Icons.chevron_right),
+        SettingsRow(
+          icon: Icons.new_releases,
+          title: "What's New",
           onTap: () => Navigator.of(context).push(
             MaterialPageRoute(
               builder: (_) => WhatsNewScreen(
@@ -1084,25 +1098,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         // Where do my videos go? — a plain information row: the
         // answer is on the row itself, no tap needed.
-        const ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: Icon(Icons.movie),
-          title: Text(
-            'Where do my videos go?',
-            style: TextStyle(fontSize: 17),
-          ),
-          subtitle: Text(
-            'Finished videos are saved to your Gallery, in the '
-            'album Movies/Editor.',
-            style: TextStyle(fontSize: 14),
-          ),
+        const SettingsRow(
+          icon: Icons.movie,
+          title: 'Where do my videos go?',
+          subtitle: 'Finished videos are saved to your Gallery, in the '
+              'album Movies/Editor.',
         ),
       ],
     );
   }
 
   // The About & legal section: the version line, the app's ONE
-  // Updates entry, and Terms and Policies.
+  // Updates entry, Terms and Policies, and Our promise.
   Widget _buildAboutSection() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1124,20 +1131,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
               MaterialPageRoute(builder: (_) => const UpdatesScreen()),
             ),
             icon: const Icon(Icons.system_update, size: 28),
-            label: const Text('Updates', style: TextStyle(fontSize: 20)),
+            label: const Text('Updates', style: TextStyle(fontSize: 14)),
           ),
         ),
         const SizedBox(height: 12),
         // Terms and Policies — Terms, Privacy, and the third-party
         // notices behind one row.
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.policy),
-          title: const Text(
-            'Terms and Policies',
-            style: TextStyle(fontSize: 17),
-          ),
-          trailing: const Icon(Icons.chevron_right),
+        SettingsRow(
+          icon: Icons.policy,
+          title: 'Terms and Policies',
           onTap: () => Navigator.of(context).push(
             MaterialPageRoute(
               builder: (_) => LegalScreen(
@@ -1146,6 +1148,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
         ),
+        // Our promise — the six promises the app prints and
+        // keeps (no watermark, your files are yours, no account
+        // in front of the tools, no training on your work,
+        // services-not-tools if it ever charges, rules change
+        // forwards only), one row beside Terms and Policies.
+        SettingsRow(
+          icon: Icons.handshake,
+          title: 'Our promise',
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const PromiseScreen()),
+          ),
+        ),
+        // My Brand — the user's own brand kit (colours, logo,
+        // title style), one row beside Our promise. Shown only
+        // when a kit store was wired into this screen (see the
+        // field's note): both of the app's Settings doors pass
+        // one.
+        if (widget.brandStore != null)
+          SettingsRow(
+            // A key so tests can address the row directly.
+            key: const ValueKey<String>('settings-my-brand'),
+            icon: Icons.branding_watermark_outlined,
+            title: 'My Brand',
+            subtitle: 'Your colours, your logo, your title style',
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => BrandScreen(
+                  brandStore: widget.brandStore!,
+                  logoStore: widget.logoStore,
+                ),
+              ),
+            ),
+          ),
       ],
     );
   }
