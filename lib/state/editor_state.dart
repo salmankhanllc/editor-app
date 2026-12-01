@@ -1,6 +1,7 @@
 // editor_state.dart — holds the project being edited and performs every
 // editing operation (add, trim, split, delete, reorder, speed, filter,
-// effects, transition, title, sticker, background music, undo).
+// effects, transition, title, sticker, background music, markers and
+// the split point, undo).
 //
 // Design notes for whoever maintains this next:
 //   * The UI never edits the Project directly. It calls these methods,
@@ -12,9 +13,20 @@
 
 import 'package:flutter/foundation.dart';
 
+import '../models/audio_fix.dart';
+import '../models/audio_settings.dart';
+import '../models/background_settings.dart';
+import '../models/captions.dart';
 import '../models/clip.dart';
 import '../models/clip_effect.dart';
+import '../models/fix_settings.dart';
+import '../models/logo_settings.dart';
+import '../models/overlay_settings.dart';
+import '../models/polish_recipe.dart';
 import '../models/project.dart';
+import '../models/saved_setup.dart';
+import '../models/silence_range.dart';
+import '../models/structural_template.dart';
 import '../models/sticker_settings.dart';
 import '../models/title_settings.dart';
 import '../models/transition.dart';
@@ -49,6 +61,16 @@ class EditorState extends ChangeNotifier {
     // ...). Continue numbering past the highest one, so a clip
     // added after the resume can never reuse an id that is still
     // on the timeline (ids must stay unique for selection/undo).
+    _continueClipNumbering();
+  }
+
+  // Continues the clip-id counter past the highest id the
+  // current project already carries, so a clip made later can
+  // never reuse an id that is still on the timeline (ids must
+  // stay unique for selection/undo). Runs when a project
+  // arrives wholesale: at construction (a resumed project) and
+  // at a Takes restore (replaceProject).
+  void _continueClipNumbering() {
     for (final clip in _project.clips) {
       // The numeric tail of a generated id, when it has one.
       final match = RegExp(r'^clip-(\d+)$').firstMatch(clip.id);
@@ -70,6 +92,18 @@ class EditorState extends ChangeNotifier {
 
   // Id of the clip the user has tapped on the timeline (null = none).
   String? _selectedClipId;
+
+  // The SPLIT POINT for the selected clip (wave 34): where the
+  // Split tool will cut, measured from the start of the clip's
+  // used part in export time — the same offset splitClip takes.
+  // Null means "the middle of the used part", which is where
+  // Split has cut since v1.0; the Trim panel's Split point
+  // slider sets a real value (setSplitOffset, with marker
+  // snapping), and changing the selection clears it back to the
+  // middle, so the point always belongs to the clip it was set
+  // on. Like the selection itself it is TRANSIENT: not part of
+  // the Project, not an undo step, never auto-saved.
+  Duration? _splitOffset;
 
   // Undo history: previous projects, most recent last. Capped so a long
   // session cannot grow it without limit.
@@ -122,6 +156,9 @@ class EditorState extends ChangeNotifier {
         !_project.clips.any((c) => c.id == _selectedClipId)) {
       _selectedClipId =
           _project.clips.isEmpty ? null : _project.clips.last.id;
+      // The selection moved: the split point belonged to the
+      // clip that is gone, so it falls back to the middle.
+      _splitOffset = null;
     }
   }
 
@@ -135,17 +172,60 @@ class EditorState extends ChangeNotifier {
   // Selects a clip (timeline tap). Selection is not an undoable edit, so
   // it does not touch the history.
   void selectClip(String? clipId) {
+    // Selecting a DIFFERENT clip retires the split point: it was
+    // a position inside the old clip's used part and means
+    // nothing inside the new one — the new clip starts from its
+    // middle, as Split always has.
+    if (clipId != _selectedClipId) _splitOffset = null;
     _selectedClipId = clipId;
     notifyListeners();
   }
 
   // Adds already-probed clips to the end of the timeline and selects the
   // first added one, so the user immediately sees controls for it.
+  //
+  // When the project carries a structural template's slot plan,
+  // each added clip fills the NEXT unfilled slot and is trimmed to
+  // that slot's target length (see _fitToSlot) — the template
+  // flow's one piece of machinery. A project with no plan adds
+  // clips exactly as it always has.
   void addClips(List<Clip> newClips) {
     if (newClips.isEmpty) return;
-    _commit(_project.copyWith(clips: [..._project.clips, ...newClips]));
-    _selectedClipId = newClips.first.id;
+    // The plan the project is filling, if any.
+    final plan = _project.templatePlan;
+    // Where the first added clip lands: the slot it fills is the
+    // one at its own position in the chain (plan fullness is
+    // derived from the clip count — see TemplatePlan).
+    final firstIndex = _project.clips.length;
+    // The clips as they will land: plan-fitted, in order.
+    final fitted = [
+      for (var i = 0; i < newClips.length; i++)
+        _fitToSlot(newClips[i], plan, firstIndex + i),
+    ];
+    _commit(_project.copyWith(clips: [..._project.clips, ...fitted]));
+    _selectedClipId = fitted.first.id;
+    // The selection moved to a new clip: its split point starts
+    // at the middle, like every fresh selection.
+    _splitOffset = null;
     notifyListeners();
+  }
+
+  // Trims [clip] to the target length of the plan's slot at
+  // [slotIndex], counting from the clip's trim start — the
+  // picker-trims-to-the-slot behaviour of a template fill
+  // (VIVAVIDEO-TEARDOWN VV3). Three cases keep the clip untouched:
+  // there is no plan, the slot index is past the plan's end (the
+  // template is full; extra clips are ordinary clips), or the
+  // clip's available length is already at or under the target —
+  // a short clip is never stretched or padded to fit.
+  Clip _fitToSlot(Clip clip, TemplatePlan? plan, int slotIndex) {
+    if (plan == null || slotIndex >= plan.slotCount) return clip;
+    // The slot's target length.
+    final target = plan.slotDuration(slotIndex);
+    // What the clip can offer from its trim start.
+    final available = clip.sourceDuration - clip.trimStart;
+    if (available <= target) return clip;
+    return clip.copyWith(trimEnd: clip.trimStart + target);
   }
 
   // Builds a Clip from probed media facts (used by the import flow).
@@ -202,15 +282,126 @@ class EditorState extends ChangeNotifier {
     }
 
     final clips = [..._project.clips];
-    clips[index] = clip.copyWith(trimStart: start, trimEnd: end);
+    // The new window, with one honest consequence: a backwards
+    // clip whose window grows past the reverse length cap
+    // (Clip.maxReversedLength) loses its Play backwards in the
+    // same step — the flag may never stand over the cap (the
+    // Trim panel prints the cap under the switch, so the user
+    // can see why it went off).
+    var next = clip.copyWith(trimStart: start, trimEnd: end);
+    if (next.reversed && next.trimLength > Clip.maxReversedLength) {
+      next = next.copyWith(reversed: false);
+    }
+    clips[index] = next;
     _commit(_project.copyWith(clips: clips));
+  }
+
+  // Replaces one clip's SOURCE video with another file (wave 57 —
+  // the Trim panel's "Replace this clip's video…"): the clip
+  // keeps its id, its place on the timeline and EVERY edit fact —
+  // the trim window, the speed and any curve, Play backwards, the
+  // freeze, the ignored state, the effect and its amount, the
+  // Voice Fix — while the SOURCE facts (path, display name,
+  // source duration, pixel size, has-audio) become the new
+  // file's, probed by the caller the way the import flow probes
+  // (see makeClip for the same fact list). One commit: the whole
+  // swap is one undo step, and one Undo restores the old source
+  // AND the old window byte-for-byte.
+  //
+  // THE CLAMP DEALING: the kept window was measured against the
+  // OLD file, so against a shorter new file it is pulled in to
+  // fit, in two grades — the window's END clamps to the new
+  // length, and when the window's START lands at or past the
+  // new end too, the window becomes the whole new file. A third,
+  // smaller pull keeps setTrim's standing invariant (a used
+  // window is never under 100 ms): when the clamping leaves a
+  // sliver under that floor and the new file itself is longer,
+  // the start pulls back to give the window the floor. Returns
+  // true when the window moved at all, so the panel can say the
+  // new video was shorter and the used part was pulled in; a
+  // swap that fits returns false and the panel's plain line
+  // stands. Nothing else is re-judged here on purpose: Play
+  // backwards' length cap re-reads itself through the model's
+  // own word (Clip.reverseApplies) over the window as it now
+  // stands, and the Trim panel's cap line does that telling.
+  //
+  // The split point is retired (back to the clip's middle, the
+  // selection-change habit): it was a position inside the OLD
+  // file's used part and means nothing inside the new one. It
+  // is transient panel state, never part of the commit.
+  bool replaceClipSource(
+    String clipId, {
+    required String sourcePath,
+    required String fileName,
+    required Duration sourceDuration,
+    int sourceWidth = 0,
+    int sourceHeight = 0,
+    bool hasAudio = true,
+  }) {
+    // Where the clip sits on the timeline (nothing to swap
+    // without it — and no undo step is spent on the miss).
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return false;
+    // The clip being re-sourced.
+    final clip = _project.clips[index];
+
+    // The kept window, pulled in to fit the new file (see the
+    // header for the dealing). [clamped] remembers whether the
+    // window moved at all.
+    var start = clip.trimStart;
+    var end = clip.trimEnd;
+    var clamped = false;
+    if (start >= sourceDuration) {
+      // The whole window sits past the new file's end: the
+      // used part becomes the whole new file.
+      start = Duration.zero;
+      end = sourceDuration;
+      clamped = true;
+    } else if (end > sourceDuration) {
+      // Only the tail overhangs: the end pulls in to the new
+      // length, the start stands.
+      end = sourceDuration;
+      clamped = true;
+    }
+    // The 100 ms floor (setTrim's minimum used length): a
+    // clamping that leaves a sliver pulls the start back to
+    // meet it — unless the new file itself is shorter than the
+    // floor, when the whole file is the only honest window.
+    // Only a window the clamping itself shrank is pulled: a
+    // window that already stood under the floor (a split can
+    // leave a very short piece) is the user's own and stands.
+    const minLength = Duration(milliseconds: 100);
+    if (clamped && end - start < minLength && sourceDuration >= minLength) {
+      start = end - minLength;
+    }
+
+    // The clip re-sourced: the source facts and the (possibly
+    // pulled-in) window change; every edit fact rides through
+    // copyWith untouched.
+    final clips = [..._project.clips];
+    clips[index] = clip.copyWith(
+      sourcePath: sourcePath,
+      fileName: fileName,
+      sourceDuration: sourceDuration,
+      sourceWidth: sourceWidth,
+      sourceHeight: sourceHeight,
+      hasAudio: hasAudio,
+      trimStart: start,
+      trimEnd: end,
+    );
+    // The split point belonged to the old file's window (see
+    // the header): retire it before the commit lands.
+    _splitOffset = null;
+    // One commit = one undo step for the whole swap.
+    _commit(_project.copyWith(clips: clips));
+    return clamped;
   }
 
   // Splits one clip into two at [atOffset] measured from the start of
   // the clip's USED part in EXPORT time (the timeline's time: at 2x
   // speed, 2 seconds along the used part is 4 seconds into the source
-  // window). Both halves keep the clip's speed. Does nothing when the
-  // offset is not strictly inside the used part.
+  // window). Both halves keep the clip's speed setup. Does nothing
+  // when the offset is not strictly inside the used part.
   void splitClip(String clipId, Duration atOffset) {
     final index = _project.clips.indexWhere((c) => c.id == clipId);
     if (index < 0) return;
@@ -218,24 +409,436 @@ class EditorState extends ChangeNotifier {
     if (atOffset <= Duration.zero || atOffset >= clip.effectiveDuration) {
       return;
     }
-    // Convert the export-time offset into source time: the cut lands
-    // atOffset × speed inside the trim window.
-    final sourceOffset = Duration(
-      microseconds: (atOffset.inMicroseconds * clip.speed).round(),
-    );
-    final cutPoint = clip.trimStart + sourceOffset;
+    // Convert the export-time offset into source time: the model
+    // maps it through the clip's speed — × the constant speed, or
+    // piece by piece through the speed curve when one is chosen.
+    // (Both halves then keep the clip's speed setup: a curve's
+    // fractions re-normalise over each half's own window.)
+    final sourceOffset = clip.sourceOffsetForOutputOffset(atOffset);
+    // The cut's place inside the window. A forwards clip is cut
+    // that far from its START; a backwards clip plays its window
+    // end-first, so the part that plays first is the window's
+    // END — the cut lands the same distance from the end, and
+    // the first half below takes the later window. (A backwards
+    // clip never carries a curve — the two are mutually
+    // exclusive — so the offset here is always the plain-speed
+    // mapping.)
+    final cutPoint = clip.reversed
+        ? clip.trimEnd - sourceOffset
+        : clip.trimStart + sourceOffset;
     // Rounding at the extremes must never produce an empty half.
     if (cutPoint <= clip.trimStart || cutPoint >= clip.trimEnd) return;
-    final first = clip.copyWith(trimEnd: cutPoint);
-    final second = clip.copyWith(
-      id: 'clip-${_nextId++}',
-      trimStart: cutPoint,
-    );
+    // The two halves: forwards, the first keeps the window's
+    // start; backwards, the first half is the piece that PLAYS
+    // first — the window's end portion — so it takes the later
+    // window and the second half the earlier one. Each half
+    // keeps the backwards flag (copyWith), so the halves joined
+    // play exactly the whole clip backwards, cut where the user
+    // cut.
+    //
+    // The freeze stays with the SECOND half only (cleared on
+    // the first, kept through copyWith on the second): the
+    // freeze belongs to the clip's END, and the second half
+    // is the one that ends where the clip ended — for a
+    // backwards clip it is the piece that plays last, which
+    // is still the half that ends the clip's play. The first
+    // half's end is this cut, not an ending, so a hold there
+    // would freeze the picture mid-video.
+    //
+    // The sound fades divide the same way, by PLAYED end:
+    // the fade in belongs to the clip's played START, so the
+    // first half (the one that plays first) keeps it and
+    // drops the fade out; the fade out belongs to the played
+    // END, so the second half keeps it and drops the fade
+    // in. Each half's other end is this cut — a fade there
+    // would dip the sound in the middle of the joined video.
+    // The two branches below are both written in play order
+    // (first = plays first), so the dealing is the same for
+    // a backwards clip: its fades follow its played ends,
+    // not its window ends. A kept fade longer than its new
+    // half clamps when read (Clip.effectiveFadeIn /
+    // effectiveFadeOut), so no half can inherit a fade that
+    // starts before it does.
+    final first = clip.reversed
+        ? clip.copyWith(
+            trimStart: cutPoint,
+            freezeDuration: Duration.zero,
+            fadeOutDuration: Duration.zero,
+          )
+        : clip.copyWith(
+            trimEnd: cutPoint,
+            freezeDuration: Duration.zero,
+            fadeOutDuration: Duration.zero,
+          );
+    final second = clip.reversed
+        ? clip.copyWith(
+            id: 'clip-${_nextId++}',
+            trimEnd: cutPoint,
+            fadeInDuration: Duration.zero,
+          )
+        : clip.copyWith(
+            id: 'clip-${_nextId++}',
+            trimStart: cutPoint,
+            fadeInDuration: Duration.zero,
+          );
     final clips = [..._project.clips];
     clips.replaceRange(index, index + 1, [first, second]);
     _commit(_project.copyWith(clips: clips));
     _selectedClipId = second.id;
+    // The selection moved to the second half: the split point
+    // the user set belonged to the clip that was just cut, so
+    // the new clip starts from its own middle.
+    _splitOffset = null;
     notifyListeners();
+  }
+
+  // --- Markers and the split point (wave 34) -------------------
+  //
+  // Markers are the project's bookmarks for cuts (Project.markers,
+  // in project-timeline seconds). The split point is the one
+  // position they steer: the Trim panel's slider sets it, a set
+  // within Project.markerSnapSeconds of a marker snaps exactly
+  // onto it, "Add marker" drops a marker AT it, and tapping a
+  // marker in the panel moves it there. The conversion between
+  // the two clocks — a clip's own export time (splitClip's
+  // offset) and the project's timeline (the markers' seconds) —
+  // is clipStartOffset plus the offset; every method below goes
+  // through it, so the two features share one notion of "here".
+
+  // Where [clip] starts on the project timeline, in export time:
+  // the summed used lengths of the clips before it, with ignored
+  // clips contributing nothing — the same counting as
+  // Project.totalDuration, so a marker position and the total
+  // length always agree. Zero for a clip that is not in the
+  // project (and for the first clip).
+  Duration clipStartOffset(Clip clip) {
+    // The running total of used lengths before [clip].
+    var start = Duration.zero;
+    for (final other in _project.clips) {
+      if (other.id == clip.id) return start;
+      if (!other.ignored) start += other.effectiveDuration;
+    }
+    return Duration.zero;
+  }
+
+  // Where Split will cut [clip]: the stored split point when one
+  // was set for the currently selected clip (pinned into the
+  // used part — a trim since may have shrunk it), otherwise the
+  // middle of the used part, exactly where Split has always cut.
+  // The used part here is the MOVING part (Clip.playedDuration):
+  // a freeze tail is one held frame and holds nothing to cut,
+  // so a point aimed into it pins to the moving part's end —
+  // where splitClip's own guard then declines, as it always
+  // has at the very end.
+  Duration splitOffsetFor(Clip clip) {
+    // The stored point belongs to the selected clip only.
+    final stored = clip.id == _selectedClipId ? _splitOffset : null;
+    if (stored == null) return clip.playedDuration ~/ 2;
+    // Pin the stored point into the moving part as it stands now.
+    if (stored < Duration.zero) return Duration.zero;
+    if (stored > clip.playedDuration) return clip.playedDuration;
+    return stored;
+  }
+
+  // The split point of the SELECTED clip as a position on the
+  // project timeline, in seconds — the value "Add marker"
+  // stores. Null when nothing is selected, and null for an
+  // IGNORED selected clip: an ignored clip occupies no export
+  // time, so a position inside it has no place on the timeline
+  // the markers live on.
+  double? get splitPointTimelineSeconds {
+    // The clip the point belongs to.
+    final clip = selectedClip;
+    if (clip == null || clip.ignored) return null;
+    // Clip-local offset → project timeline, the one conversion.
+    return (clipStartOffset(clip) + splitOffsetFor(clip)).inMicroseconds /
+        Duration.microsecondsPerSecond;
+  }
+
+  // Sets the split point for the selected clip (the Trim panel's
+  // Split point slider, on release). The value is pinned into
+  // the used part, then SNAPPED: converted to the project
+  // timeline, if a marker lies within Project.markerSnapSeconds
+  // of it the stored point becomes the marker's exact position
+  // (converted back), so a cut aimed at a marker lands ON it,
+  // not a hair beside it. An ignored clip never snaps — it has
+  // no timeline span for a marker to lie in. Transient like the
+  // selection: no undo step, no auto-save.
+  void setSplitOffset(Duration offset) {
+    // The clip the point belongs to.
+    final clip = selectedClip;
+    if (clip == null) return;
+    // Pin the incoming point into the used part — the MOVING
+    // part (Clip.playedDuration), like splitOffsetFor: the
+    // point is a place to cut, and a freeze tail holds
+    // nothing to cut. (The snap below works in the markers'
+    // clock and may land the stored value a hair past the
+    // pin; splitOffsetFor pins again when it is read.)
+    var next = offset;
+    if (next < Duration.zero) next = Duration.zero;
+    if (next > clip.playedDuration) next = clip.playedDuration;
+    // Snapping, in the markers' own clock.
+    if (!clip.ignored) {
+      // The point's position on the project timeline, in seconds.
+      final startSeconds =
+          clipStartOffset(clip).inMicroseconds / Duration.microsecondsPerSecond;
+      final position =
+          startSeconds + next.inMicroseconds / Duration.microsecondsPerSecond;
+      // The nearest marker inside the snap window, if any.
+      double? nearest;
+      for (final marker in _project.markers) {
+        final distance = (marker - position).abs();
+        if (distance <= Project.markerSnapSeconds &&
+            (nearest == null ||
+                distance < (nearest - position).abs())) {
+          nearest = marker;
+        }
+      }
+      // A marker in reach: the stored point becomes the
+      // marker's exact position, converted back to clip time.
+      if (nearest != null) {
+        next = Duration(
+          microseconds:
+              ((nearest - startSeconds) * Duration.microsecondsPerSecond)
+                  .round(),
+        );
+      }
+    }
+    _splitOffset = next;
+    notifyListeners();
+  }
+
+  // Moves the split point onto the marker at [atSeconds] (the
+  // Trim panel's marker rows): selects the clip whose span of
+  // the export timeline holds the marker and sets the point to
+  // the marker's exact position inside it. Returns false —
+  // changing nothing — when no kept clip's span holds it (a
+  // marker at a join the clips no longer make, or past the end).
+  bool moveSplitPointToMarker(double atSeconds) {
+    // The running start of the clip being walked, in seconds.
+    var startSeconds = 0.0;
+    for (final clip in _project.clips) {
+      // Ignored clips hold no span of the timeline.
+      if (clip.ignored) continue;
+      // This clip's span of the timeline.
+      final lengthSeconds =
+          clip.effectiveDuration.inMicroseconds / Duration.microsecondsPerSecond;
+      final endSeconds = startSeconds + lengthSeconds;
+      // The marker lands in this clip when it sits inside the
+      // span — the end itself included, so a marker at the very
+      // end of the video still finds the last clip.
+      if (atSeconds >= startSeconds && atSeconds <= endSeconds) {
+        _selectedClipId = clip.id;
+        // The point: the marker's position inside this clip.
+        // Stored directly, not via setSplitOffset — the value
+        // IS a marker's position, so there is nothing to snap.
+        _splitOffset = Duration(
+          microseconds:
+              ((atSeconds - startSeconds) * Duration.microsecondsPerSecond)
+                  .round(),
+        );
+        notifyListeners();
+        return true;
+      }
+      startSeconds = endSeconds;
+    }
+    return false;
+  }
+
+  // Drops a marker at [atSeconds] on the project timeline (one
+  // undo step). The value is pinned into the project's length;
+  // a value within Project.markerSpacingSeconds of an existing
+  // marker is a NO-OP — no duplicate, no undo step — because
+  // two bookmarks that close together are one bookmark tapped
+  // twice. An empty project takes no markers.
+  void addMarker(double atSeconds) {
+    // The timeline the marker must land on.
+    final totalSeconds = _project.totalDuration.inMicroseconds /
+        Duration.microsecondsPerSecond;
+    if (totalSeconds <= 0 || !atSeconds.isFinite) return;
+    // Pin the value into the timeline.
+    var at = atSeconds;
+    if (at < 0) at = 0;
+    if (at > totalSeconds) at = totalSeconds;
+    // The duplicate rule: too near an existing marker.
+    for (final marker in _project.markers) {
+      if ((marker - at).abs() <= Project.markerSpacingSeconds) return;
+    }
+    // Insert keeping the list sorted (the stored shape).
+    final markers = [..._project.markers, at]..sort();
+    _commit(_project.copyWith(markers: markers));
+  }
+
+  // Removes the marker at [atSeconds] (one undo step). The
+  // panel passes a stored value back, so the match is exact up
+  // to a thousandth of a second of float dust; no match is a
+  // no-op that spends no undo step.
+  void removeMarker(double atSeconds) {
+    // The stored marker this value names, if any.
+    final index = _project.markers
+        .indexWhere((marker) => (marker - atSeconds).abs() <= 0.001);
+    if (index < 0) return;
+    // The list without it (still sorted — a removal keeps order).
+    final markers = [..._project.markers]..removeAt(index);
+    _commit(_project.copyWith(markers: markers));
+  }
+
+  // The shortest piece a split may create: the same 100 ms floor
+  // setTrim enforces, so a cut can never produce a clip the trim
+  // tool itself would refuse.
+  static const Duration _minPiece = Duration(milliseconds: 100);
+
+  // Cuts the confirmed silences out of one clip: the clip is split
+  // at each silence's boundaries and the silent pieces are marked
+  // IGNORED (not deleted — the user can restore any of them from
+  // the Trim panel), all in ONE undo step however many silences
+  // were ticked. [silences] are the ranges the user confirmed in
+  // the Audio panel's list, measured from the start of the clip's
+  // trim window in source time (the scan only runs at plain 1x
+  // speed, so no speed mapping applies).
+  //
+  // A silence is SKIPPED — counted in the result's tooSmall and
+  // left exactly as it is — when cutting it would strand a piece
+  // shorter than [_minPiece]: the silence itself is shorter than
+  // that (the scan never reports one, but this method does not
+  // trust its caller), or the sound between it and the previous
+  // cut (or the window's start) or between it and the next silence
+  // (or the window's end) is shorter than that. A silence touching
+  // an edge or a neighbour silence leaves NO piece on that side,
+  // which is always fine. When nothing could be cut the project is
+  // left untouched — no undo step is spent on a no-op.
+  //
+  // A clip carrying a freeze (Clip.freezeDuration) is refused
+  // outright — zeroes returned, no undo step spent: the scan's
+  // ranges are positions inside the moving window, while the
+  // freeze is a still picture with generated silence appended
+  // AFTER the window, outside everything the scan hears and
+  // the piece maths below describes. The pieces built here
+  // inherit the clip's settings through copyWith, so a freeze
+  // carried onto them would land on whichever piece ends the
+  // window — possibly an ignored silent piece, where it would
+  // silently vanish from the export. The Trim panel's gate
+  // says the same in plain words; this is its backstop.
+  //
+  // Returns how many silences were cut and how many were skipped
+  // as too small, for the panel's plain-words result line.
+  ({int cut, int tooSmall}) cutSilences(
+    String clipId,
+    List<SilenceRange> silences,
+  ) {
+    // Where the clip sits on the timeline (nothing to cut without it).
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0 || silences.isEmpty) return (cut: 0, tooSmall: 0);
+    // The clip being cut.
+    final clip = _project.clips[index];
+    // The freeze refusal (see the note above).
+    if (clip.freezeDuration > Duration.zero) {
+      return (cut: 0, tooSmall: 0);
+    }
+    // The window's length: every range is measured inside it.
+    final window = clip.trimLength;
+    // The silences in window order (the scan reports them so, but
+    // the boundary walk below depends on it — sort a copy).
+    final sorted = [...silences]
+      ..sort((a, b) => a.start.compareTo(b.start));
+    // The pieces to build, as window-relative (start, end, silent)
+    // spans. Sound pieces keep the clip's own ignored flag (the
+    // panel never offers this operation on an ignored clip, but
+    // the pieces of one would stay ignored, honestly); silent
+    // pieces are always ignored.
+    final pieces = <({Duration start, Duration end, bool silent})>[];
+    // The window position the last cut ended at: the next sound
+    // piece starts here.
+    var cursor = Duration.zero;
+    // The outcome counts for the panel's result line.
+    var cut = 0;
+    var tooSmall = 0;
+    for (var i = 0; i < sorted.length; i++) {
+      // This silence, clamped into the window and past the cursor
+      // (an overlap with the previous cut collapses into it).
+      var start = sorted[i].start;
+      if (start < cursor) start = cursor;
+      var end = sorted[i].end;
+      if (end > window) end = window;
+      // Nothing of this silence is left inside the window (it sat
+      // wholly past the end, or a previous cut consumed it): it is
+      // neither cut nor counted — it was never really offered.
+      if (end <= start) continue;
+      // The sound this cut would leave on its left: from the
+      // cursor to the silence's start.
+      final leftPiece = start - cursor;
+      // The sound it would leave on its right: from its end to the
+      // next silence's start (clamped into the window), or to the
+      // window's end when no silence follows.
+      var nextStart = window;
+      if (i + 1 < sorted.length && sorted[i + 1].start < nextStart) {
+        nextStart = sorted[i + 1].start;
+      }
+      final rightPiece = nextStart > end ? nextStart - end : Duration.zero;
+      // Too small to cut: the silence itself under the floor, or a
+      // non-empty neighbouring sound piece under the floor. The
+      // silence stays in the video, untouched.
+      if (end - start < _minPiece ||
+          (leftPiece > Duration.zero && leftPiece < _minPiece) ||
+          (rightPiece > Duration.zero && rightPiece < _minPiece)) {
+        tooSmall++;
+        continue;
+      }
+      // The sound before the silence becomes a piece of its own
+      // (unless the silence touches the cursor — then there is
+      // none).
+      if (start > cursor) {
+        pieces.add((start: cursor, end: start, silent: false));
+      }
+      // The silence itself: a piece, marked to be ignored.
+      pieces.add((start: start, end: end, silent: true));
+      // The next sound starts where this silence ended.
+      cursor = end;
+      cut++;
+    }
+    // Nothing could be cut: leave the project exactly as it is.
+    if (cut == 0) return (cut: 0, tooSmall: tooSmall);
+    // The sound after the last cut, out to the window's end.
+    if (cursor < window) {
+      pieces.add((start: cursor, end: window, silent: false));
+    }
+    // Build the piece clips: the first keeps the clip's id (so a
+    // selection on it survives), the rest get fresh ids. Every
+    // piece inherits the clip's settings through copyWith; only
+    // the window, the ignored flag and the sound fades differ —
+    // the pieces are born FADELESS (both fades zeroed): a piece
+    // is a fragment of the clip, not an ending or a beginning
+    // of one, and the original's fades riding onto the pieces
+    // would dip the sound at every cut the operation makes.
+    // The user can fade any piece afterwards like any clip.
+    final newClips = <Clip>[];
+    for (var k = 0; k < pieces.length; k++) {
+      // This piece's span and nature.
+      final piece = pieces[k];
+      newClips.add(clip.copyWith(
+        id: k == 0 ? clip.id : 'clip-${_nextId++}',
+        trimStart: clip.trimStart + piece.start,
+        trimEnd: clip.trimStart + piece.end,
+        ignored: piece.silent || clip.ignored,
+        fadeInDuration: Duration.zero,
+        fadeOutDuration: Duration.zero,
+      ));
+    }
+    // A backwards clip plays its window end-first, so its
+    // pieces must stand in REVERSE window order (each piece
+    // still backwards itself, through copyWith): joined that
+    // way they play the whole window backwards with the silent
+    // pieces left out — the same cut, in the direction the
+    // clip plays. (The id-keeping piece lands last in that
+    // order; the selection follows the id, not the position,
+    // so it survives just the same.)
+    final ordered =
+        clip.reversed ? newClips.reversed.toList() : newClips;
+    // Swap the clip for its pieces — one commit, one undo step.
+    final clips = [..._project.clips];
+    clips.replaceRange(index, index + 1, ordered);
+    _commit(_project.copyWith(clips: clips));
+    return (cut: cut, tooSmall: tooSmall);
   }
 
   // Removes one clip from the timeline.
@@ -245,6 +848,61 @@ class EditorState extends ChangeNotifier {
     _commit(_project.copyWith(clips: clips));
     if (_selectedClipId == clipId) {
       _selectedClipId = clips.isEmpty ? null : clips.last.id;
+      // The selection moved: the split point belonged to the
+      // deleted clip, so it falls back to the middle.
+      _splitOffset = null;
+    }
+    notifyListeners();
+  }
+
+  // Copies one clip (wave 61): inserts an exact duplicate of
+  // it IMMEDIATELY AFTER it on the timeline — same source,
+  // same window, every edit fact it carries (speed and curve,
+  // effect and amount, Voice Fix, backwards, freeze, fades,
+  // ignored) — under a FRESH id minted the splitClip way, so
+  // selection, undo and the builder can tell the two apart
+  // like any two clips. One commit = one undo step: one Undo
+  // takes the copy back off and restores the project
+  // byte-for-byte.
+  //
+  // The SELECTION dealing follows the selection's own habits:
+  // copying the SELECTED clip moves the selection onto the
+  // copy — the user just made a new clip and is now working
+  // on it (the mirror of deleteClip, where the selection
+  // moves because the old clip went away; here it moves
+  // because the new one is the point of the tap). Copying a
+  // clip that is NOT selected leaves the selection where it
+  // stands. And the SPLIT POINT stays with the ORIGINAL
+  // clip: it is a stored position inside one clip's used
+  // part, so it never rides onto the copy — when the copied
+  // clip was the selected one, the selection's move retires
+  // the point to the middle, exactly as splitClip's
+  // selection move does; when it was not, the point stands
+  // untouched against the clip it was set on.
+  void copyClip(String clipId) {
+    // Where the clip sits on the timeline (nothing to copy
+    // without it — and no undo step is spent on the miss).
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return;
+    // The clip being copied.
+    final clip = _project.clips[index];
+    // The copy: every fact rides through copyWith; only the
+    // id is new.
+    final copy = clip.copyWith(id: 'clip-${_nextId++}');
+    // The copy lands immediately after its original.
+    final clips = [..._project.clips];
+    clips.insert(index + 1, copy);
+    // Whether the copied clip was the selected one decides
+    // the selection dealing (see the header).
+    final wasSelected = _selectedClipId == clipId;
+    // One commit = one undo step for the whole copy.
+    _commit(_project.copyWith(clips: clips));
+    if (wasSelected) {
+      // The selection moves onto the copy, and the split
+      // point — a position inside the ORIGINAL clip's used
+      // part — falls back to the middle (see the header).
+      _selectedClipId = copy.id;
+      _splitOffset = null;
     }
     notifyListeners();
   }
@@ -272,38 +930,98 @@ class EditorState extends ChangeNotifier {
     _commit(_project.copyWith(quality: quality));
   }
 
+  // Changes what fills the canvas space a clip does not cover
+  // (black / the clip itself blurred / a flat colour — the Size
+  // panel's Background row). One undo step, like every settings
+  // change here.
+  void setBackground(BackgroundSettings background) {
+    _commit(_project.copyWith(background: background));
+  }
+
   // Changes the playback speed of one clip. Only the speeds the Speed
   // tool offers are accepted (Clip.allowedSpeeds); anything else is
   // ignored, so a clip's speed is always one the export engine and the
   // UI both understand. The clip's used duration follows automatically
   // — it is derived from the speed in Clip.effectiveDuration.
+  // Picking a plain speed also clears any speed curve on the clip,
+  // in the same undo step: the two are mutually exclusive, and the
+  // tap that chooses one must retire the other.
   void setSpeed(String clipId, double speed) {
     if (!Clip.allowedSpeeds.contains(speed)) return;
     final index = _project.clips.indexWhere((c) => c.id == clipId);
     if (index < 0) return;
     final clips = [..._project.clips];
-    clips[index] = clips[index].copyWith(speed: speed);
+    clips[index] =
+        clips[index].copyWith(speed: speed, speedCurve: SpeedCurve.none);
+    _commit(_project.copyWith(clips: clips));
+  }
+
+  // Chooses the speed curve of one clip (the Speed panel's Curves
+  // row). The clip's constant speed is left parked, untouched:
+  // while the curve is chosen it replaces the speed everywhere,
+  // and choosing SpeedCurve.none hands the clip back to exactly
+  // the speed it had. The clip's used duration follows
+  // automatically — it is the pieces' sum in
+  // Clip.effectiveDuration.
+  // Choosing a real curve also retires Play backwards in the
+  // same step: the two are mutually exclusive (see
+  // Clip.reversed). Choosing None is not choosing a curve — a
+  // backwards clip keeps its flag.
+  void setSpeedCurve(String clipId, SpeedCurve curve) {
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return;
+    final clips = [..._project.clips];
+    clips[index] = curve == SpeedCurve.none
+        ? clips[index].copyWith(speedCurve: curve)
+        : clips[index].copyWith(speedCurve: curve, reversed: false);
     _commit(_project.copyWith(clips: clips));
   }
 
   // Chooses the project's filter preset (None / Bright Clean / Vivid /
-  // ...). The slider adjustments are left exactly as they are.
+  // ...). The grade slot holds ONE source, so choosing a preset also
+  // clears any loaded LUT. The slider adjustments are left exactly
+  // as they are.
   void setFilterPreset(VideoFilterPreset preset) {
     _commit(
-      _project.copyWith(filter: _project.filter.copyWith(preset: preset)),
+      _project.copyWith(
+        filter: _project.filter.copyWith(preset: preset, clearLut: true),
+      ),
+    );
+  }
+
+  // Loads an imported .cube LUT as the project's grade (the Filters
+  // panel's "Add LUT" flow, after the importer has copied the file
+  // into the app's own storage). [path] is the STORED file's path,
+  // [name] its display name for the panel tile. The grade slot
+  // holds one source, so the preset goes back to none in the same
+  // step; the intensity and the slider adjustments are left exactly
+  // as they are — the intensity doses the LUT just as it dosed the
+  // preset it replaces.
+  void setFilterLut(String path, String name) {
+    _commit(
+      _project.copyWith(
+        filter: _project.filter.copyWith(
+          preset: VideoFilterPreset.none,
+          lutPath: path,
+          lutName: name,
+        ),
+      ),
     );
   }
 
   // Clears the filter grade entirely — the Filters panel's "None"
-  // tile: the preset goes back to none AND the intensity back to
-  // full, in ONE undo step (the two are one gesture to the user).
-  // The hand adjustments stay — they are separate controls with
-  // their own Reset.
+  // tile: the preset goes back to none, any loaded LUT is removed,
+  // AND the intensity goes back to full, in ONE undo step (the
+  // three are one gesture to the user). The hand adjustments stay —
+  // they are separate controls with their own Reset.
   void clearFilterPreset() {
     _commit(
       _project.copyWith(
-        filter: _project.filter
-            .copyWith(preset: VideoFilterPreset.none, intensity: 1),
+        filter: _project.filter.copyWith(
+          preset: VideoFilterPreset.none,
+          intensity: 1,
+          clearLut: true,
+        ),
       ),
     );
   }
@@ -321,6 +1039,22 @@ class EditorState extends ChangeNotifier {
     );
   }
 
+  // Sets the Character dose (0.0–1.0; the panel shows it as a
+  // percentage): how much of the fixed fade + contrast-tilt +
+  // grain bundle rides inside the graded branch. The value is
+  // clamped to that range, like the intensity. The grade source
+  // and the intensity are left exactly as they are — Character is
+  // its own axis, and it works even with no grade chosen (the
+  // bundle alone then forms the branch).
+  void setFilterCharacter(double character) {
+    _commit(
+      _project.copyWith(
+        filter: _project.filter
+            .copyWith(character: character.clamp(0.0, 1.0).toDouble()),
+      ),
+    );
+  }
+
   // Moves the filter adjustment sliders. Any value given is clamped to
   // its slider range (FilterSettings holds the ranges), so the stored
   // look is always one the UI can show and ffmpeg can apply. Sliders
@@ -329,8 +1063,14 @@ class EditorState extends ChangeNotifier {
     double? brightness,
     double? contrast,
     double? saturation,
+    double? highlights,
+    double? shadows,
     double? sharpen,
     double? warmth,
+    double? tint,
+    int? blackPoint,
+    int? midtones,
+    int? whitePoint,
   }) {
     _commit(
       _project.copyWith(
@@ -347,6 +1087,14 @@ class EditorState extends ChangeNotifier {
             FilterSettings.saturationMin,
             FilterSettings.saturationMax,
           ).toDouble(),
+          highlights: highlights?.clamp(
+            FilterSettings.highlightsMin,
+            FilterSettings.highlightsMax,
+          ).toDouble(),
+          shadows: shadows?.clamp(
+            FilterSettings.shadowsMin,
+            FilterSettings.shadowsMax,
+          ).toDouble(),
           sharpen: sharpen?.clamp(
             FilterSettings.sharpenMin,
             FilterSettings.sharpenMax,
@@ -355,15 +1103,34 @@ class EditorState extends ChangeNotifier {
             FilterSettings.warmthMin,
             FilterSettings.warmthMax,
           ).toDouble(),
+          tint: tint?.clamp(
+            FilterSettings.tintMin,
+            FilterSettings.tintMax,
+          ).toDouble(),
+          // The Levels trio is stored in whole numbers, so the
+          // clamp lands on an int (the Fix denoise dose's habit).
+          blackPoint: blackPoint?.clamp(
+            FilterSettings.blackPointMin,
+            FilterSettings.blackPointMax,
+          ),
+          midtones: midtones?.clamp(
+            FilterSettings.midtonesMin,
+            FilterSettings.midtonesMax,
+          ),
+          whitePoint: whitePoint?.clamp(
+            FilterSettings.whitePointMin,
+            FilterSettings.whitePointMax,
+          ),
         ),
       ),
     );
   }
 
-  // Puts the five adjustment sliders back to neutral (brightness 0,
-  // contrast 1, saturation 1, sharpen 0, warmth 0). The chosen preset
-  // and its intensity stay — Reset is about the hand adjustments,
-  // not the one-tap grade.
+  // Puts the eleven adjustment sliders back to neutral (brightness 0,
+  // contrast 1, saturation 1, highlights 0, shadows 0, sharpen 0,
+  // warmth 0, tint 0, and the Levels trio at 0). The chosen grade
+  // (preset or LUT) and its intensity stay — Reset is about the
+  // hand adjustments, not the one-tap grade.
   void resetFilterAdjustments() {
     _commit(
       _project.copyWith(
@@ -371,11 +1138,161 @@ class EditorState extends ChangeNotifier {
           brightness: 0,
           contrast: 1,
           saturation: 1,
+          highlights: 0,
+          shadows: 0,
           sharpen: 0,
           warmth: 0,
+          tint: 0,
+          blackPoint: 0,
+          midtones: 0,
+          whitePoint: 0,
         ),
       ),
     );
+  }
+
+  // Applies a WHOLE colour look at once — the My Looks shelf's
+  // tap: the grade source (preset or LUT), the intensity, the
+  // Character dose and all eleven adjustments land together, in
+  // ONE undo step, because to the user it is one gesture (the
+  // Title Styles tiles' habit). The value is stored exactly as
+  // given: a saved look was clamped when its parts were set, and
+  // the panel sliders clamp what they show regardless.
+  void setFilter(FilterSettings filter) {
+    _commit(_project.copyWith(filter: filter));
+  }
+
+  // Sets the project's whole Fix shelf at once (the Filters
+  // panel's Fix section: the denoise slider's drag-end and the
+  // two switches each land here) — one undo step per change,
+  // because to the user each is one gesture. The value is stored
+  // CLAMPED, so the stored fix is always one the panel's slider
+  // can show and the chains can speak (the setFilterAdjustments
+  // habit).
+  void setFix(FixSettings fix) {
+    _commit(_project.copyWith(fix: fix.clamped()));
+  }
+
+  // Ignores or restores one clip (the Trim panel's toggle). An
+  // ignored clip stays on the timeline but leaves the export and
+  // the total length; restoring brings it back exactly as it was.
+  // Setting the state the clip already has is a no-op — no undo
+  // step is spent on it.
+  void setClipIgnored(String clipId, bool ignored) {
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return;
+    if (_project.clips[index].ignored == ignored) return;
+    final clips = [..._project.clips];
+    clips[index] = clips[index].copyWith(ignored: ignored);
+    _commit(_project.copyWith(clips: clips));
+  }
+
+  // Plays one clip backwards, or forwards again (the Trim
+  // panel's Play backwards switch). One undo step per flip, the
+  // Ignore habit. Two refusals spend no step at all: setting
+  // the state the clip already has, and turning backwards ON
+  // for a clip whose used window is longer than the reverse
+  // cap (Clip.maxReversedLength) — the panel disables the
+  // switch there and prints the cap in plain words, so this
+  // refusal is the state's own backstop, never a surprise the
+  // user meets first. Turning backwards ON also retires any
+  // speed curve in the same step: the two are mutually
+  // exclusive (see Clip.reversed). An ignored clip may carry
+  // the flag — it is moot while the clip is out of the export,
+  // and restoring the clip brings the backwards play with it.
+  void setClipReversed(String clipId, bool reversed) {
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return;
+    final clip = _project.clips[index];
+    if (clip.reversed == reversed) return;
+    if (reversed && clip.trimLength > Clip.maxReversedLength) return;
+    final clips = [..._project.clips];
+    clips[index] = reversed
+        ? clip.copyWith(reversed: true, speedCurve: SpeedCurve.none)
+        : clip.copyWith(reversed: false);
+    _commit(_project.copyWith(clips: clips));
+  }
+
+  // Sets one clip's freeze: how long its last played picture
+  // holds at its end (the Trim panel's Freeze the ending
+  // chips). One undo step per change — the Ignore habit.
+  // Only the panel's offered lengths (Clip.freezeChoices)
+  // are accepted: anything else is ignored, so a stored
+  // freeze is always one the chips can show selected (the
+  // setSpeed habit with allowedSpeeds). Setting the length
+  // the clip already has spends no step at all. An ignored
+  // clip may carry a freeze — it is moot while the clip is
+  // out of the export, and restoring the clip brings the
+  // freeze with it (the Play backwards habit).
+  void setClipFreeze(String clipId, Duration freeze) {
+    // Refuse a length the panel never offered.
+    if (!Clip.freezeChoices.contains(freeze)) return;
+    // Where the clip sits on the timeline (nothing to set
+    // without it).
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return;
+    // The clip being frozen.
+    final clip = _project.clips[index];
+    // Nothing to change (spends no undo step).
+    if (clip.freezeDuration == freeze) return;
+    // The clips with this one carrying its new freeze.
+    final clips = [..._project.clips];
+    clips[index] = clip.copyWith(freezeDuration: freeze);
+    // One commit = one undo step.
+    _commit(_project.copyWith(clips: clips));
+  }
+
+  // Sets one clip's sound fade IN: how long its own sound
+  // takes to rise from silence at its start (the Audio
+  // panel's Sound Fades chips). One undo step per change —
+  // the Ignore habit. Only the panel's offered lengths
+  // (Clip.fadeChoices) are accepted: anything else is
+  // ignored, so a stored fade is always one the chips can
+  // show selected (the setClipFreeze habit). Setting the
+  // length the clip already has spends no step at all. An
+  // ignored clip — or one whose file has no sound — may
+  // carry a fade: it is moot while it cannot be heard, and
+  // restoring the clip (or swapping in a file with sound)
+  // brings the fade with it (the Play backwards habit).
+  void setClipFadeIn(String clipId, Duration fade) {
+    // Refuse a length the panel never offered.
+    if (!Clip.fadeChoices.contains(fade)) return;
+    // Where the clip sits on the timeline (nothing to set
+    // without it).
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return;
+    // The clip being faded.
+    final clip = _project.clips[index];
+    // Nothing to change (spends no undo step).
+    if (clip.fadeInDuration == fade) return;
+    // The clips with this one carrying its new fade in.
+    final clips = [..._project.clips];
+    clips[index] = clip.copyWith(fadeInDuration: fade);
+    // One commit = one undo step.
+    _commit(_project.copyWith(clips: clips));
+  }
+
+  // Sets one clip's sound fade OUT: how long its own sound
+  // takes to settle back to silence at its end (the Audio
+  // panel's Sound Fades chips). [setClipFadeIn]'s twin —
+  // same offered lengths, same one-step habit, same
+  // no-step no-op.
+  void setClipFadeOut(String clipId, Duration fade) {
+    // Refuse a length the panel never offered.
+    if (!Clip.fadeChoices.contains(fade)) return;
+    // Where the clip sits on the timeline (nothing to set
+    // without it).
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return;
+    // The clip being faded.
+    final clip = _project.clips[index];
+    // Nothing to change (spends no undo step).
+    if (clip.fadeOutDuration == fade) return;
+    // The clips with this one carrying its new fade out.
+    final clips = [..._project.clips];
+    clips[index] = clip.copyWith(fadeOutDuration: fade);
+    // One commit = one undo step.
+    _commit(_project.copyWith(clips: clips));
   }
 
   // Sets the visual effect of one clip (the Effects tool). Per-clip,
@@ -385,6 +1302,43 @@ class EditorState extends ChangeNotifier {
     if (index < 0) return;
     final clips = [..._project.clips];
     clips[index] = clips[index].copyWith(effect: effect);
+    _commit(_project.copyWith(clips: clips));
+  }
+
+  // Sets how STRONGLY one clip's effect is applied (the Effects
+  // panel's Amount slider: 0–100, 100 = full strength). Per-clip,
+  // like the effect itself. The incoming amount is pinned to the
+  // slider's range first, so a stored amount is always one the
+  // slider can show. Setting the amount the clip already has is
+  // a no-op — no undo step is spent on it (the Voice Fix habit;
+  // a drag that ends where it started must not cost an undo).
+  void setEffectAmount(String clipId, int amount) {
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return;
+    // The amount as it would be stored (pinned to 0–100).
+    final stored = amount.clamp(0, 100).toInt();
+    if (_project.clips[index].effectAmount == stored) return;
+    final clips = [..._project.clips];
+    clips[index] = clips[index].copyWith(effectAmount: stored);
+    _commit(_project.copyWith(clips: clips));
+  }
+
+  // Sets the Voice Fix of one clip (the Audio panel's Voice Fix
+  // section). Per-clip, like the effect: the rest of the timeline
+  // keeps its own fixes. The incoming fix is clamped into its
+  // ranges first, so a stored fix is always one the panel's
+  // sliders can show. Setting the fix the clip already has is a
+  // no-op — no undo step is spent on it (the Ignore toggle's
+  // habit; the panel's preset chips rely on it when the user taps
+  // the already-chosen preset again).
+  void setAudioFix(String clipId, AudioFix fix) {
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0) return;
+    // The fix as it would be stored (values pinned to their ranges).
+    final stored = fix.clamped();
+    if (_project.clips[index].audioFix == stored) return;
+    final clips = [..._project.clips];
+    clips[index] = clips[index].copyWith(audioFix: stored);
     _commit(_project.copyWith(clips: clips));
   }
 
@@ -413,13 +1367,50 @@ class EditorState extends ChangeNotifier {
     _commit(_project.copyWith(sticker: sticker));
   }
 
+  // Replaces the project's logo placement (on/off + corner +
+  // size + opacity — models/logo_settings.dart). The placement
+  // is pinned to its ranges on the way in, so no caller can
+  // store a size or opacity the export would have to guess at.
+  // The logo FILE is not set here: it lives in the My Brand kit
+  // (storage/brand_store.dart), one logo for every project.
+  void setLogo(LogoSettings logo) {
+    _commit(_project.copyWith(logo: logo.clamped()));
+  }
+
+  // Replaces the project's picture-in-picture overlay (file +
+  // on/off + spot + size + opacity + its window on the timeline
+  // — models/overlay_settings.dart). The settings are pinned to
+  // their ranges on the way in, so no caller can store a size,
+  // opacity or window the export would have to guess at.
+  void setOverlay(OverlaySettings overlay) {
+    _commit(_project.copyWith(overlay: overlay.clamped()));
+  }
+
+  // Replaces the project's manual captions (the on/off switch,
+  // the hand-typed lines and their shared style — models/
+  // captions.dart). The lines are stored SORTED by start, the
+  // settings' invariant, so the panel, the export and the .srt
+  // sidecar all read the same order whatever order the lines
+  // were edited in.
+  void setCaptions(CaptionSettings captions) {
+    _commit(_project.copyWith(captions: captions.sorted()));
+  }
+
   // Chooses the project's background music file. [name] is the
   // display name the Audio panel shows (usually the file's name).
-  // The volume and the mute choice are left exactly as they are.
-  void setMusic(String path, String name) {
+  // [fromVideo] says the file is a video whose SOUND alone is the
+  // music (wave 54) — the panel words its row from the fact; the
+  // export reads the file's audio stream either way. Picking a
+  // file always replaces the previous pick, kind included. The
+  // volume and the mute choice are left exactly as they are.
+  void setMusic(String path, String name, {bool fromVideo = false}) {
     _commit(
       _project.copyWith(
-        audio: _project.audio.copyWith(musicPath: path, musicName: name),
+        audio: _project.audio.copyWith(
+          musicPath: path,
+          musicName: name,
+          musicFromVideo: fromVideo,
+        ),
       ),
     );
   }
@@ -477,6 +1468,161 @@ class EditorState extends ChangeNotifier {
     );
   }
 
+  // Sets how hard the music dips under the clips' own sound in the
+  // export (off / weak / medium / strong). Stored even before a
+  // music file is picked, like the fades.
+  void setDucking(DuckingStrength strength) {
+    _commit(
+      _project.copyWith(
+        audio: _project.audio.copyWith(ducking: strength),
+      ),
+    );
+  }
+
+  // Adds one volume-envelope point for the music: at [at] into the
+  // finished video the music plays at [level] (clamped to 0.0–1.0).
+  // A point added at the same time as an existing one REPLACES it —
+  // one moment has one level. The stored list stays sorted by time,
+  // which is the order the Audio panel lists the points in.
+  void addEnvelopePoint(Duration at, double level) {
+    // The points without any at this moment, plus the new one.
+    final points = [
+      for (final point in _project.audio.envelope)
+        if (point.at != at) point,
+      EnvelopePoint(
+        at: at,
+        level: level.clamp(0.0, 1.0).toDouble(),
+      ),
+    ]..sort((a, b) => a.at.compareTo(b.at));
+    _commit(
+      _project.copyWith(
+        audio: _project.audio.copyWith(envelope: points),
+      ),
+    );
+  }
+
+  // Removes the envelope point at [index] in the (time-sorted)
+  // stored list — the index the Audio panel's list shows.
+  void removeEnvelopePoint(int index) {
+    final points = [..._project.audio.envelope]..removeAt(index);
+    _commit(
+      _project.copyWith(
+        audio: _project.audio.copyWith(envelope: points),
+      ),
+    );
+  }
+
+  // Sets the curve of the envelope point at [index] (in the
+  // time-sorted stored list — the index the Audio panel's list
+  // shows): the shape of the segment FROM that point to the next
+  // one. The point's time and level do not move.
+  void setEnvelopePointCurve(int index, EnvelopeCurve curve) {
+    final points = [..._project.audio.envelope];
+    points[index] = points[index].copyWith(curve: curve);
+    _commit(
+      _project.copyWith(
+        audio: _project.audio.copyWith(envelope: points),
+      ),
+    );
+  }
+
+  // Applies a one-tap envelope shape (the Audio panel's chips):
+  // the whole envelope is replaced by the preset's points over
+  // the project's current length, as ONE undo step. On an empty
+  // project there is no length to shape over, so nothing happens
+  // (and no undo step is spent on it).
+  void applyEnvelopePreset(EnvelopePreset preset) {
+    final points = preset.pointsFor(_project.totalDuration);
+    if (points.isEmpty) return;
+    _commit(
+      _project.copyWith(
+        audio: _project.audio.copyWith(envelope: points),
+      ),
+    );
+  }
+
+  // Switches the export's loudness even-out on or off: on, the
+  // finished audio is normalised to the social platforms' level
+  // (-14 LUFS) by the builder's loudnorm step. An export choice,
+  // stored on the project beside the quality it sits next to in
+  // the Quality panel.
+  void setEvenOutLoudness(bool on) {
+    _commit(_project.copyWith(evenOutLoudness: on));
+  }
+
+  // Applies the one-tap Polish recipe (wave 50 — the recipe
+  // itself lives in models/polish_recipe.dart) as ONE undo
+  // step: the recipe's look, its flicker fix and the loudness
+  // even-out are composed from the project's CURRENT settings
+  // (the parts the recipe does not name are carried over
+  // untouched) and land together in a single _commit, because
+  // to the user the tap is one gesture — one Undo takes the
+  // whole polish back (the setFilter habit, widened to the
+  // three shelves the recipe touches). The fix is stored
+  // CLAMPED, like setFix stores it.
+  void applyPolish() {
+    _commit(
+      _project.copyWith(
+        filter: PolishRecipe.filterFor(_project.filter),
+        fix: PolishRecipe.fixFor(_project.fix).clamped(),
+        evenOutLoudness: PolishRecipe.evenOutLoudness,
+      ),
+    );
+  }
+
+  // Applies one saved setup (wave 51 — My Setups, the bundle
+  // in models/saved_setup.dart) as ONE undo step: every slot
+  // the setup holds lands together in a single _commit,
+  // because to the user the tap is one gesture (the
+  // applyPolish habit). What the setup does NOT hold never
+  // moves: the clips, the title's words and its unheld
+  // fields, the caption lines and their switch, the music
+  // file and its levels, the overlay, the logo, the
+  // background, the canvas and quality all stay exactly as
+  // this project has them. Two slots land by MERGE, because
+  // the setup holds only part of them: the title keeps its
+  // own words (and effect, timing, letter spacing, capitals
+  // and motion) and takes the setup's style fields; the
+  // captions keep their own switch and lines and take the
+  // setup's style. The look lands through the setup's
+  // filterToApply, so a LUT the setup only names is cleared,
+  // never pointed at (the caller names that gap — see
+  // SavedSetup.gapNote). The fix is stored CLAMPED, like
+  // setFix stores it.
+  void applySetup(SavedSetup setup) {
+    // The setup's title style, merged into this project's own
+    // title below.
+    final style = setup.titleStyle;
+    _commit(
+      _project.copyWith(
+        filter: setup.filterToApply,
+        fix: setup.fix.clamped(),
+        transition: setup.transition,
+        evenOutLoudness: setup.evenOutLoudness,
+        // Only the ducking strength travels in the audio
+        // settings; the file and its levels stay this
+        // project's own (the copyWith leaves them untouched).
+        audio: _project.audio.copyWith(ducking: setup.ducking),
+        title: _project.title.copyWith(
+          style: style.style,
+          position: style.position,
+          size: style.size,
+          color: style.color,
+          // The colour is the pair (built-in choice, custom
+          // brand colour): a setup whose colour is a built-in
+          // clears any custom colour this title carries, and
+          // one with a custom colour sets it.
+          customArgb: style.customArgb,
+          clearCustomArgb: style.customArgb == null,
+          animation: style.animation,
+          bend: style.bend,
+        ),
+        sticker: setup.sticker,
+        captions: _project.captions.copyWith(style: setup.captionStyle),
+      ),
+    );
+  }
+
   // Restores the project from before the last edit. The project
   // being left goes onto the redo stack, so the edit can be
   // re-applied by redo(). Selection follows the restored project
@@ -506,6 +1652,37 @@ class EditorState extends ChangeNotifier {
     notifyListeners();
     // A redo is a project change too: the auto-save stores the
     // re-applied project.
+    _notifyProjectChanged();
+  }
+
+  // Replaces the whole project at once — a Takes restore
+  // landing in the open editor (wave 48). This mirrors how a
+  // wholesale replacement has always reached the editor: a
+  // structural template's fill and a project package's import
+  // both hand the shell a finished project that arrives as a
+  // FRESH EditorState over it (the constructor's
+  // initialProject), whose undo and redo stacks are empty, whose
+  // selection is nothing, and whose clip numbering continues
+  // past the project's own ids. A restore does exactly that, in
+  // place: swap the value, clear both stacks (the edits from
+  // before the restore belong to a project that is no longer
+  // standing — the restore's own safety net is the "Before
+  // going back" take the library kept, not Undo), clear the
+  // selection and the split point, continue the clip numbering,
+  // then notify and tell the auto-save, as an undo does.
+  void replaceProject(Project next) {
+    _project = next;
+    _history.clear();
+    _redoStack.clear();
+    _selectedClipId = null;
+    // The split point belonged to a clip of the project that
+    // was replaced; the new project's clips start from their
+    // middles, like a fresh selection's.
+    _splitOffset = null;
+    _continueClipNumbering();
+    notifyListeners();
+    // The auto-save must store the restored project, not the
+    // one that was replaced.
     _notifyProjectChanged();
   }
 }
