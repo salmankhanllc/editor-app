@@ -1,1 +1,6 @@
-{"apkUrl":"https://github.com/salmankhanllc/editor-app/releases/download/v2.1.0/app-release.apk","build":5,"notes":"The big redesign is here. New Home screen with tabs (Home, Templates, Library, Me), many saved projects instead of one, 6 ready-made Templates, a visual Filters library with 17 filters and an intensity slider, 7 Effects, 14 Transitions, Text styles, Stickers and badges (SUBSCRIBE, LIKE, SHARE and more), music fade in/out, full Settings with a Help Center, and a brand-new Photo editor - filters, text and stickers on your photos, saved to your Gallery.","version":"2.1.0"}
+{
+  "apkUrl": "https://github.com/salmankhanllc/editor-app/releases/download/v2.2.0/app-release.apk",
+  "build": 6,
+  "notes": "New in 2.2.0:\n\u2022 Fresh new design \u2014 light app, dark editor\n\u2022 Overlay videos & pictures: chroma key, blend modes, free placement, moves\n\u2022 Captions you type yourself (.srt file saved with your export)\n\u2022 Reverse a clip, Freeze a frame, Replace a clip keeping your edits\n\u2022 Before/After: hold to see the original in Filters and Photos\n\u2022 Save any frame as a photo, Photo Frame borders\n\u2022 Export queue and export presets\n\u2022 My Setups, My Looks, My Stickers, My Brand\n\u2022 Project history, Takes, Library search & sort\n\u2022 Cut silences, per-clip voice fix, one-tap Polish",
+  "version": "2.2.0"
+}
