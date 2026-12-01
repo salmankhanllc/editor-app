@@ -19,7 +19,10 @@
 // first paints a semi-transparent black rounded bar behind them,
 // Shadow first paints a dark copy of the letters shifted slightly
 // down-right, and Outline paints the letters as a dark translucent
-// fill edged with a stroke in the chosen colour. A title with a
+// fill edged with a stroke in the chosen colour. The Clipper style
+// (wave 67) is a different drawing altogether — the GTA6 hook
+// heading: Anton, all capitals, white on a bordered black box,
+// ALL-CAPS-typed words in yellow — drawn by _renderClipper. A title with a
 // BEND is drawn cluster by cluster along an arc instead (see
 // _renderBent). A title with an EFFECT is transformed whole-image
 // on top of that drawing: Hollow swaps the letters for a
@@ -66,6 +69,20 @@ class TitlePngRenderer {
     // frame can never ask for a zero-width image).
     exportWidth = (exportWidth * scale).round();
     if (exportWidth < 1) exportWidth = 1;
+    // A CLIPPER title (wave 67) is drawn by its own method:
+    // the boxed hook heading owns its whole look (its words,
+    // its case, its colours), so none of the painters below —
+    // and neither the bend nor the whole-image effects, which
+    // transform a letters drawing the box is not — apply to
+    // it. A bend stored on a Clipper title stays stored and
+    // draws again if the style changes back.
+    if (settings.style == TitleStyle.clipper) {
+      return _renderClipper(
+        settings: settings,
+        exportWidth: exportWidth,
+        outputPath: outputPath,
+      );
+    }
     // A BENT title (TitleSettings.bend != 0) is drawn letter by
     // letter along an arc — a different layout from everything
     // below, in its own method. Bend 0 never reaches it, so a
@@ -238,6 +255,9 @@ class TitlePngRenderer {
           TitleStyle.solidBar => barPadY * 2,
           TitleStyle.shadow => shadowOffset,
           TitleStyle.outline => outlineStroke,
+          // Unreachable (Clipper returns through _renderClipper
+          // above); the arm keeps the switch exhaustive.
+          TitleStyle.clipper => 0.0,
         } +
         hollowRoom;
     final width = exportWidth;
@@ -330,6 +350,313 @@ class TitlePngRenderer {
     outlineFillPainter?.dispose();
     outlineStrokePainter?.dispose();
     hollowStrokePainter?.dispose();
+    return path;
+  }
+
+  // Draws the CLIPPER title (TitleStyle.clipper, wave 67) —
+  // the GTA6 Clipper hook heading — and writes the PNG exactly
+  // as [render] does. The drawing follows the skill's own
+  // measures (its hook-title code), scaled from the font size
+  // the size choice gives, the way every style here scales:
+  // the words ALL uppercased in Anton on a solid near-black
+  // rounded box (#111111 at 238/255 alpha) hugging the words —
+  // padding 0.42em at the sides, 0.22em above and below,
+  // corner radius 0.28em — edged with a thin border in the
+  // accent yellow #FFD21F (5px at the skill's 76px reference
+  // size, so 5/76 em here), lines at 1.12em. The words are
+  // white, EXCEPT any word the user typed in ALL CAPS, which
+  // is drawn in the accent yellow (see clipperWordIsAccent) —
+  // the drama-word rule the skill's headings use, so the user
+  // shouts a word by typing it in capitals. The canvas is the
+  // full export width, as for every title, so the overlay
+  // machinery centres the box on the frame unchanged.
+  Future<String> _renderClipper({
+    required TitleSettings settings,
+    required int exportWidth,
+    String? outputPath,
+  }) async {
+    // The font size: the size choice as a share of the export
+    // width, exactly as render() computes it.
+    final fontSize = exportWidth * settings.size.widthFraction;
+
+    // The skill's box measures at THIS render's font size (see
+    // the note above): the padding, the corner radius and the
+    // border's width.
+    final padX = fontSize * 0.42;
+    final padY = fontSize * 0.22;
+    final radius = fontSize * 0.28;
+    final borderWidth = fontSize * (5 / 76);
+
+    // The words as typed, split for colouring: the colour rule
+    // reads the TYPED word (capitals the user typed on purpose),
+    // while the letters drawn are its uppercased form.
+    final typedWords = settings.text
+        .split(RegExp(r'\s+'))
+        .where((word) => word.isNotEmpty)
+        .toList();
+
+    // The heading's base style: Anton (its one weight — the
+    // face is already a heavy display cut, so no bold), white,
+    // lines at the skill's 1.12em.
+    const white = Color(0xFFFFFFFF);
+    final baseStyle = TextStyle(
+      fontFamily: 'Anton',
+      fontSize: fontSize,
+      height: 1.12,
+      color: white,
+    );
+    // The heading as spans: each typed word uppercased, in the
+    // accent yellow when the word-colour rule says so, white
+    // otherwise, single spaces between words. (An all-spaces
+    // title has no words: one span of the raw heading, so the
+    // layout below still has something honest to measure.)
+    final span = typedWords.isEmpty
+        ? TextSpan(text: clipperHeadingText(settings.text), style: baseStyle)
+        : TextSpan(
+            style: baseStyle,
+            children: [
+              for (var i = 0; i < typedWords.length; i++) ...[
+                // The gap before every word but the first.
+                if (i > 0) const TextSpan(text: ' '),
+                // The word itself, in its earned colour.
+                TextSpan(
+                  text: typedWords[i].toUpperCase(),
+                  style: clipperWordIsAccent(typedWords[i])
+                      ? baseStyle.copyWith(
+                          color: const Color(clipperAccentArgb),
+                        )
+                      : null,
+                ),
+              ],
+            ],
+          );
+
+    // Lay the heading out inside the box's inner width — the
+    // export width less the box's side padding — so a long
+    // heading wraps to a second line inside its box instead
+    // of running off the frame (the skill caps its headings
+    // at two lines by shrinking; wrapping is this renderer's
+    // standing answer to an over-wide title, as in render()).
+    final painter = TextPainter(
+      text: span,
+      textAlign: TextAlign.center,
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: exportWidth - padX * 2);
+
+    // The canvas: the full export width; the height is the
+    // box's — the laid-out words plus their top and bottom
+    // padding — at least one pixel, as everywhere here.
+    final width = exportWidth;
+    final boxWidth = painter.width + padX * 2;
+    final boxHeight = painter.height + padY * 2;
+    final height = boxHeight.ceil() < 1 ? 1 : boxHeight.ceil();
+
+    // Where the box sits: centred horizontally on the frame,
+    // at the canvas's top — the overlay's placement (top by
+    // default, the upper third) does the rest downstream.
+    final boxX = (width - boxWidth) / 2;
+
+    // Record the drawing.
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    );
+    // The box: the solid near-black rounded rect hugging the
+    // words (its rect is the canvas's full height).
+    final boxRect = RRect.fromRectAndRadius(
+      Rect.fromLTWH(boxX, 0, boxWidth, height.toDouble()),
+      Radius.circular(radius),
+    );
+    canvas.drawRRect(boxRect, Paint()..color = const Color(clipperBoxArgb));
+    // The border: the same rounded rect stroked in the accent
+    // yellow, inset by half its width so the whole stroke
+    // stands on the box, never half off the canvas edge.
+    final borderRect = RRect.fromRectAndRadius(
+      Rect.fromLTWH(
+        boxX + borderWidth / 2,
+        borderWidth / 2,
+        boxWidth - borderWidth,
+        height - borderWidth,
+      ),
+      Radius.circular(radius),
+    );
+    canvas.drawRRect(
+      borderRect,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = borderWidth
+        ..color = const Color(clipperAccentArgb),
+    );
+    // The words themselves, centred in the box.
+    painter.paint(canvas, Offset(boxX + padX, padY));
+    final picture = recorder.endRecording();
+
+    // Rasterise and write the PNG, then release the painter.
+    final path = await _encodeAndWrite(
+      picture,
+      width,
+      height,
+      outputPath,
+      'editor_title.png',
+    );
+    painter.dispose();
+    return path;
+  }
+
+  // Draws ONE caption line in the CLIPPER caption look
+  // (CaptionLook.clipper, wave 68) — the GTA6 Clipper caption
+  // style — and writes the PNG exactly as [render] does. The
+  // drawing follows the skill's own caption measures: the
+  // words ALL uppercased in Montserrat Black, white with a
+  // black outline (a stroked copy of the whole line under the
+  // filled letters, the Outline style's technique), ONE line,
+  // centred, shrunk to fit the frame when it would run wider.
+  // The word at [highlightWord] (an index into the line's
+  // words, or -1 for none) is filled in the accent yellow
+  // instead of white — the word being spoken at the moment
+  // this PNG stands for. The export renders one of these per
+  // highlight window (models/captions.dart's
+  // captionHighlightWindows), so the yellow walks the line as
+  // the speech does; a line without word timings renders once
+  // with no highlight.
+  Future<String> renderCaption({
+    required String text,
+    required TitleSize size,
+    required int exportWidth,
+    int highlightWord = -1,
+    String? outputPath,
+  }) async {
+    // The words as drawn: the line uppercased, then split —
+    // the style's own case rule, like the Clipper heading's.
+    final words = text
+        .toUpperCase()
+        .split(RegExp(r'\s+'))
+        .where((word) => word.isNotEmpty)
+        .toList();
+    // The line as one string again (single spaces): what the
+    // outline painter draws, and the fill painter's canvas.
+    final line = words.join(' ');
+
+    // The font size: the caption size choice as a share of
+    // the export width, exactly as render() computes it.
+    var fontSize = exportWidth * size.widthFraction;
+    // The outline's width, scaled from the font size (about
+    // an eighth of it — a caption's outline must survive
+    // busy footage at phone size).
+    var strokeWidth = fontSize * 0.12;
+
+    // The widest the line may run: the frame less a small
+    // margin at each side (the skill's caption_max_width
+    // habit — a phrase is shrunk to fit, never wrapped).
+    final maxLineWidth = exportWidth * 0.94;
+
+    // Builds the line's two painters at the current size:
+    // the outline (the whole line stroked in black) and the
+    // fill (the words as spans, the highlighted one yellow).
+    (TextPainter, TextPainter) buildPainters() {
+      // The letters' shared metrics: Montserrat Black (its
+      // 900 weight — the bundled face), no colour yet (each
+      // painter sets its own paint).
+      final metrics = TextStyle(
+        fontFamily: 'Montserrat',
+        fontWeight: FontWeight.w900,
+        fontSize: fontSize,
+      );
+      // The outline painter: the whole line as a black
+      // stroke — painted first, it rings every letter.
+      final outline = TextPainter(
+        text: TextSpan(
+          text: line,
+          style: metrics.copyWith(
+            foreground: Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = strokeWidth
+              ..strokeJoin = StrokeJoin.round
+              ..color = const Color(0xFF000000),
+          ),
+        ),
+        textAlign: TextAlign.center,
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: exportWidth.toDouble());
+      // The fill painter: one span per word (its trailing
+      // space riding with it — a space draws nothing, so its
+      // colour is invisible either way), the highlighted
+      // word in the accent yellow, the rest white.
+      final fill = TextPainter(
+        text: TextSpan(
+          style: metrics,
+          children: [
+            for (var i = 0; i < words.length; i++)
+              TextSpan(
+                text: i == words.length - 1 ? words[i] : '${words[i]} ',
+                style: TextStyle(
+                  color: Color(
+                    i == highlightWord
+                        ? clipperAccentArgb
+                        : 0xFFFFFFFF,
+                  ),
+                ),
+              ),
+          ],
+        ),
+        textAlign: TextAlign.center,
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: exportWidth.toDouble());
+      return (outline, fill);
+    }
+
+    // The first build, at the promised size.
+    var (outlinePainter, fillPainter) = buildPainters();
+    // FIT: a line wider than the frame shrinks to fit one
+    // line (the bent title's fit, the skill's own habit) —
+    // painters rebuilt once at the smaller size, the stroke
+    // shrinking with the letters.
+    if (fillPainter.width > maxLineWidth && fillPainter.width > 0) {
+      // How much smaller the whole line must be.
+      final scale = maxLineWidth / fillPainter.width;
+      outlinePainter.dispose();
+      fillPainter.dispose();
+      fontSize *= scale;
+      strokeWidth *= scale;
+      (outlinePainter, fillPainter) = buildPainters();
+    }
+
+    // The canvas: the full export width (so the overlay
+    // machinery centres the line unchanged); the height is
+    // the letters' plus the stroke's full width — half of it
+    // spills above the letters, half below.
+    final width = exportWidth;
+    final height = (fillPainter.height + strokeWidth).ceil() < 1
+        ? 1
+        : (fillPainter.height + strokeWidth).ceil();
+
+    // Where the letters start: centred horizontally, half a
+    // stroke down so the outline's top half is not clipped.
+    final textX = (width - fillPainter.width) / 2;
+    final textY = strokeWidth / 2;
+
+    // Record the drawing: the outline first, the fill over
+    // it — white (and one yellow) letters ringed in black.
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    );
+    outlinePainter.paint(canvas, Offset(textX, textY));
+    fillPainter.paint(canvas, Offset(textX, textY));
+    final picture = recorder.endRecording();
+
+    // Rasterise and write the PNG, then release the painters.
+    final path = await _encodeAndWrite(
+      picture,
+      width,
+      height,
+      outputPath,
+      'editor_caption.png',
+    );
+    outlinePainter.dispose();
+    fillPainter.dispose();
     return path;
   }
 
@@ -1042,6 +1369,37 @@ class TitlePngRenderer {
     await File(path).writeAsBytes(byteData.buffer.asUint8List());
     return path;
   }
+}
+
+// The Clipper heading's accent yellow (wave 67): the exact
+// #FFD21F the GTA6 Clipper skill's hook titles use for their
+// border and their shouted words.
+const int clipperAccentArgb = 0xFFFFD21F;
+
+// The Clipper heading's box colour (wave 67): the skill's
+// #111111 at its 238/255 alpha — a solid near-black, not the
+// Bar style's glass.
+const int clipperBoxArgb = 0xEE111111;
+
+// The Clipper heading as drawn from the words as typed: ALL
+// uppercased, always — the style's own case rule, independent
+// of the title's ALL CAPS choice (which the style ignores).
+String clipperHeadingText(String typed) => typed.toUpperCase();
+
+// True when a word AS TYPED earns the Clipper heading's accent
+// yellow: the word carries at least two letters and every one
+// of them is a capital — the drama-word rule from the skill's
+// hook titles, minus the skill's own name blacklist (GTA, NPC
+// and friends are that show's content, not this style's rule:
+// here ANY word the user shouts in capitals earns the yellow).
+// Digits and punctuation do not count as letters and do not
+// break a word's capitals ("LAP!" and "EPIC2" both qualify on
+// their letters).
+bool clipperWordIsAccent(String typedWord) {
+  // The word's letters alone (A–Z, either case).
+  final letters = typedWord.replaceAll(RegExp(r'[^A-Za-z]'), '');
+  // Two or more letters, and not one of them lowercase.
+  return letters.length >= 2 && letters == letters.toUpperCase();
 }
 
 // One grapheme cluster's painters for the bent title renderer
