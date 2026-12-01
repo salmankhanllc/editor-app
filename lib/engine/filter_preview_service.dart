@@ -29,6 +29,16 @@ abstract class FilterPreviewService {
   // shows a name tile). For the "None" preset the answer is the
   // plain frame itself. Implementations never throw.
   Future<File?> previewFor(Clip clip, VideoFilterPreset preset);
+
+  // Returns a small picture of [clip]'s first frame with an
+  // arbitrary filter [chain] applied — the LUT tile's route: a
+  // LUT's chain (lut3d reading the imported file) is composed by
+  // the filter model, not by a preset, so the tile asks for the
+  // chain directly. [cacheKey] names the chain's cache slot (one
+  // per imported LUT file), keeping its previews distinct from
+  // every preset's. Null when no preview could be made (the tile
+  // then shows the LUT's name only). Implementations never throw.
+  Future<File?> previewForChain(Clip clip, String chain, String cacheKey);
 }
 
 // Picks the platform's preview service, mirroring
@@ -74,35 +84,59 @@ class FfmpegFilterPreviewService implements FilterPreviewService {
   @override
   Future<File?> previewFor(Clip clip, VideoFilterPreset preset) async {
     try {
-      // The work itself (below); any failure at all answers null.
-      return await _preview(clip, preset);
+      // "None" grades nothing: its preview is the plain frame
+      // itself, which only the frame lookup below can answer.
+      if (preset.chain.isEmpty) {
+        final frames = await thumbnails.thumbnailsFor(clip);
+        return frames.isEmpty ? null : frames.first;
+      }
+      // Every real preset renders through the shared chain path,
+      // cached under the preset's own name.
+      return await _preview(clip, preset.chain, preset.name);
     } catch (_) {
       // Previews are decoration: ANY failure means a name tile.
       return null;
     }
   }
 
-  // Finds or renders the preview for [clip] + [preset]: the base
-  // frame from the thumbnail service, the cache file beside it,
-  // and — on a cache miss — one shared render run.
-  Future<File?> _preview(Clip clip, VideoFilterPreset preset) async {
+  @override
+  Future<File?> previewForChain(
+    Clip clip,
+    String chain,
+    String cacheKey,
+  ) async {
+    try {
+      // The work itself (below); any failure at all answers null.
+      return await _preview(clip, chain, cacheKey);
+    } catch (_) {
+      // Previews are decoration: ANY failure means a name tile.
+      return null;
+    }
+  }
+
+  // Finds or renders the preview for [clip] + [chain]: the base
+  // frame from the thumbnail service, the cache file beside it
+  // (named from the frame plus [cacheKey]), and — on a cache
+  // miss — one shared render run.
+  Future<File?> _preview(Clip clip, String chain, String cacheKey) async {
     // The base frame: the thumbnail service's first frame of the
     // trim window. No frame, no preview.
     final frames = await thumbnails.thumbnailsFor(clip);
     if (frames.isEmpty) return null;
     final frame = frames.first;
-    // "None" grades nothing: the plain frame IS its preview.
-    if (preset.chain.isEmpty) return frame;
 
     // This preview's cache file: next to the frame (or in the
     // override folder), named from the frame's own cache name
-    // (which already encodes clip + trim window) plus the preset.
+    // (which already encodes clip + trim window) plus the chain's
+    // key. The key is pinned to file-name-safe characters: a LUT's
+    // key comes from its file name, which may hold anything.
+    final safeKey = cacheKey.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
     final dir = cacheDirOverride ?? frame.parent;
     final frameName = frame.uri.pathSegments.last;
     final baseName = frameName.contains('.')
         ? frameName.substring(0, frameName.lastIndexOf('.'))
         : frameName;
-    final out = File('${dir.path}/preview_${baseName}_${preset.name}.jpg');
+    final out = File('${dir.path}/preview_${baseName}_$safeKey.jpg');
 
     // Cache hit: a previous run already rendered this preview.
     if (await out.exists() && await out.length() > 0) return out;
@@ -111,7 +145,7 @@ class FfmpegFilterPreviewService implements FilterPreviewService {
     final running = _inFlight[out.path];
     if (running != null) return running;
     // Start the render and remember it until it settles.
-    final future = _render(frame, preset, out);
+    final future = _render(frame, chain, out);
     _inFlight[out.path] = future;
     // Forget the run once it finishes — the file on disk is the
     // lasting cache, not this map.
@@ -119,25 +153,27 @@ class FfmpegFilterPreviewService implements FilterPreviewService {
     return future;
   }
 
-  // The render itself: one ffmpeg run applying the preset's chain
-  // to the base frame. Answers the output file on success, null on
-  // any failure.
+  // The render itself: one ffmpeg run applying [chain] to the
+  // base frame — the SAME chain string the export composes (for a
+  // LUT, the model's lut3d chain), so the tile shows the look the
+  // export will produce. Answers the output file on success, null
+  // on any failure.
   Future<File?> _render(
     File frame,
-    VideoFilterPreset preset,
+    String chain,
     File out,
   ) async {
     try {
       // Make sure the cache folder exists before ffmpeg writes.
       await out.parent.create(recursive: true);
-      // One frame in, the preset's chain, one frame out. The frame
-      // is already 240px wide (the thumbnail service's doing), so
-      // no scaling is needed here.
+      // One frame in, the chain, one frame out. The frame is
+      // already 240px wide (the thumbnail service's doing), so no
+      // scaling is needed here.
       final result = await runner.run(
         [
           '-y',
           '-i', frame.path,
-          '-vf', preset.chain,
+          '-vf', chain,
           '-frames:v', '1',
           '-q:v', '4',
           out.path,
