@@ -1,6 +1,6 @@
 // MainActivity.kt — the app's Android activity.
 //
-// Besides Flutter's own startup, this file hosts two platform channels:
+// Besides Flutter's own startup, this file hosts three platform channels:
 //
 //   - "editor/installer" (in-app Updates): Dart downloads a new APK
 //     (see lib/updates/), then asks here to open Android's system
@@ -8,13 +8,21 @@
 //   - "editor/media" (export delivery): Dart renders an export into
 //     the app's private temp folder, then asks here to save it into
 //     the phone's Gallery (Movies/Editor album for videos,
-//     Pictures/Editor for finished photos) and to open the Android
-//     share chooser for it (see lib/storage/media_saver.dart).
+//     Pictures/Editor for finished photos and GIFs) or its Music
+//     library (Music/Editor for audio-only exports), to open the
+//     Android share chooser for it, and to hand a video straight
+//     to the TikTok app for posting (see lib/storage/media_saver.dart).
+//   - "editor/storage" (app storage): Dart asks for the app's
+//     private files directory, so imported files that must outlive
+//     any cache (today: .cube LUTs, see lib/storage/lut_store.dart)
+//     can be copied somewhere permanent.
 
 package com.sal.editor
 
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -29,10 +37,23 @@ import java.io.File
 
 class MainActivity : FlutterActivity() {
 
-    // Wires up both platform channels as soon as the Flutter engine
+    // Wires up the platform channels as soon as the Flutter engine
     // exists, and routes each Dart call to its handler below.
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        // The channel name must match lut_store.dart exactly.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "editor/storage")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    // The app's private files folder (Context.getFilesDir):
+                    // it survives until the app is removed, unlike the
+                    // cache folders — imported LUT files are copied
+                    // under it so a saved project never points at a
+                    // cache path that can vanish.
+                    "filesDirPath" -> result.success(filesDir.absolutePath)
+                    else -> result.notImplemented()
+                }
+            }
         // The channel name must match app_installer.dart exactly.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "editor/installer")
             .setMethodCallHandler { call, result ->
@@ -69,6 +90,13 @@ class MainActivity : FlutterActivity() {
                         call.argument<String>("name"),
                         result
                     )
+                    // Save an audio-only export into the phone's
+                    // Music library (Music/Editor album).
+                    "saveAudioToGallery" -> saveAudioToGallery(
+                        call.argument<String>("path"),
+                        call.argument<String>("name"),
+                        result
+                    )
                     // Open the share chooser for a finished export.
                     "shareVideo" -> shareVideo(call.argument<String>("path"), result)
                     // Open the share chooser for a finished photo.
@@ -76,6 +104,18 @@ class MainActivity : FlutterActivity() {
                     // Open the share chooser for any other file (the
                     // "Download my data" export).
                     "shareFile" -> shareFile(call.argument<String>("path"), result)
+                    // Is one named app (today: a TikTok build)
+                    // installed on this phone?
+                    "isPackageInstalled" -> result.success(
+                        isPackageInstalled(call.argument<String>("package"))
+                    )
+                    // Hand a video straight to one named app (the
+                    // TikTok posting screen), with no chooser.
+                    "shareVideoToPackage" -> shareVideoToPackage(
+                        call.argument<String>("path"),
+                        call.argument<String>("package"),
+                        result
+                    )
                     else -> result.notImplemented()
                 }
             }
@@ -262,8 +302,9 @@ class MainActivity : FlutterActivity() {
     // answers with a human location for the saved copy. This is
     // saveToGallery mirrored for pictures: same two routes (a
     // MediaStore insert on API 29+, a public-folder copy + media
-    // scan on API 24-28), with the Images collection, the JPEG
-    // type and the Pictures folder in place of their video twins.
+    // scan on API 24-28), with the Images collection, the image
+    // type read from the name (see imageMimeType) and the
+    // Pictures folder in place of their video twins.
     // Every failure answers with the real problem (LESSONS.md rule 3).
     private fun saveImageToGallery(srcPath: String?, displayName: String?, result: MethodChannel.Result) {
         try {
@@ -294,6 +335,23 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // The MIME type an image save is filed under, read from the
+    // display name the Dart side chose: a ".gif" name is a GIF
+    // export (the Export panel's "Export as GIF"), a ".png" name
+    // is a photo saved in the PNG format (the photo editor's Size
+    // panel choice), and everything else is a finished photo and
+    // stays JPEG, exactly as before. Filing a GIF as JPEG would
+    // make the Gallery show a still first frame (or refuse the
+    // entry) instead of the animation; filing a PNG as JPEG would
+    // mislabel a lossless file the same way.
+    private fun imageMimeType(displayName: String): String {
+        return when {
+            displayName.endsWith(".gif", ignoreCase = true) -> "image/gif"
+            displayName.endsWith(".png", ignoreCase = true) -> "image/png"
+            else -> "image/jpeg"
+        }
+    }
+
     // API 29+ route: a MediaStore insert into the Pictures/Editor
     // album. The entry is created as IS_PENDING (invisible) while
     // the bytes are copied, then published by clearing the flag —
@@ -301,9 +359,11 @@ class MainActivity : FlutterActivity() {
     // "Pictures/Editor/<displayName>".
     private fun saveImageToGalleryMediaStore(source: File, displayName: String): String {
         // The new Gallery entry: name, type, album, still pending.
+        // The type follows the name (see imageMimeType): JPEG for a
+        // photo, GIF for a GIF export.
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.MIME_TYPE, imageMimeType(displayName))
             put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Editor")
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
@@ -351,13 +411,120 @@ class MainActivity : FlutterActivity() {
         }
         // Tell the media scanner about the new file right away, so it
         // appears in the Gallery without waiting for a rescan/reboot.
+        // The scanned type follows the name, like the MediaStore
+        // route (see imageMimeType).
         MediaScannerConnection.scanFile(
             this,
             arrayOf(target.absolutePath),
-            arrayOf("image/jpeg"),
+            arrayOf(imageMimeType(displayName)),
             null
         )
         // The human location Dart shows/logs for the saved photo.
+        return target.absolutePath
+    }
+
+    // Saves the audio-only export at [srcPath] into the phone's
+    // Music library under [displayName], inside a "Music/Editor"
+    // album, and answers with a human location for the saved copy.
+    // This is saveToGallery mirrored for sound: same two routes (a
+    // MediaStore insert on API 29+, a public-folder copy + media
+    // scan on API 24-28), with the Audio collection, the M4A type
+    // ("audio/mp4") and the Music folder in place of their video
+    // twins — so the file lands where the user's music apps look.
+    // Every failure answers with the real problem (LESSONS.md rule 3).
+    private fun saveAudioToGallery(srcPath: String?, displayName: String?, result: MethodChannel.Result) {
+        try {
+            // Dart must hand over the exported file and its new name.
+            if (srcPath.isNullOrEmpty()) {
+                result.error("NO_PATH", "No audio file path was given", null)
+                return
+            }
+            if (displayName.isNullOrEmpty()) {
+                result.error("NO_NAME", "No file name was given for the audio", null)
+                return
+            }
+            // The exported file must actually be there.
+            val source = File(srcPath)
+            if (!source.exists()) {
+                result.error("FILE_MISSING", "Audio file not found: $srcPath", null)
+                return
+            }
+            // Pick the route for this Android version and do the save.
+            val location = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                saveAudioToGalleryMediaStore(source, displayName)
+            } else {
+                saveAudioToGalleryLegacy(source, displayName)
+            }
+            result.success(location)
+        } catch (e: Exception) {
+            result.error("SAVE_FAILED", e.message ?: e.toString(), null)
+        }
+    }
+
+    // API 29+ route: a MediaStore insert into the Music/Editor
+    // album. The entry is created as IS_PENDING (invisible) while
+    // the bytes are copied, then published by clearing the flag —
+    // so no music app ever sees a half-written file. Returns
+    // "Music/Editor/<displayName>".
+    private fun saveAudioToGalleryMediaStore(source: File, displayName: String): String {
+        // The new Music entry: name, type, album, still pending.
+        val values = ContentValues().apply {
+            put(MediaStore.Audio.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
+            put(MediaStore.Audio.Media.RELATIVE_PATH, "Music/Editor")
+            put(MediaStore.Audio.Media.IS_PENDING, 1)
+        }
+        // Insert the entry; the resolver hands back its content URI.
+        val uri = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("The Music library refused the new audio entry")
+        try {
+            // Stream-copy the exported bytes into the Music entry.
+            val output = contentResolver.openOutputStream(uri)
+                ?: throw IllegalStateException("Could not open the Music entry for writing")
+            output.use { out ->
+                source.inputStream().use { input -> input.copyTo(out) }
+            }
+            // All bytes are in: publish the entry to the library.
+            val publish = ContentValues().apply {
+                put(MediaStore.Audio.Media.IS_PENDING, 0)
+            }
+            contentResolver.update(uri, publish, null, null)
+        } catch (e: Exception) {
+            // Never leave a broken pending entry behind in the library.
+            contentResolver.delete(uri, null, null)
+            throw e
+        }
+        // The human location Dart shows/logs for the saved audio.
+        return "Music/Editor/$displayName"
+    }
+
+    // API 24-28 route: a plain file copy into the public
+    // Music/Editor folder, then a media scan so music apps see it.
+    // Returns the public file's full path.
+    private fun saveAudioToGalleryLegacy(source: File, displayName: String): String {
+        // The public Music folder, with our own "Editor" album inside.
+        val musicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        val albumDir = File(musicDir, "Editor")
+        // Create the album folder on first use.
+        if (!albumDir.exists()) albumDir.mkdirs()
+        if (!albumDir.exists()) {
+            throw IllegalStateException("Could not create the folder: ${albumDir.absolutePath}")
+        }
+        // The destination file inside the album.
+        val target = File(albumDir, displayName)
+        // Stream-copy the exported bytes into the public folder.
+        target.outputStream().use { out ->
+            source.inputStream().use { input -> input.copyTo(out) }
+        }
+        // Tell the media scanner about the new file right away, so it
+        // appears in music apps without waiting for a rescan/reboot.
+        MediaScannerConnection.scanFile(
+            this,
+            arrayOf(target.absolutePath),
+            arrayOf("audio/mp4"),
+            null
+        )
+        // The human location Dart shows/logs for the saved audio.
         return target.absolutePath
     }
 
@@ -506,6 +673,109 @@ class MainActivity : FlutterActivity() {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivity(chooser)
             result.success(null)
+        } catch (e: Exception) {
+            // The real reason, never a generic message (rule 3).
+            result.error("SHARE_FAILED", e.message ?: e.toString(), null)
+        }
+    }
+
+    // True when the app named by [packageName] is installed on this
+    // phone. The "Post to TikTok" flow asks this about each TikTok
+    // build in turn (the Dart side owns the id list and the order).
+    //
+    // Android 11 (API 30) and newer hide other apps from queries
+    // unless they are declared in the manifest's <queries> block —
+    // both TikTok builds are declared there, or this would answer
+    // false even on phones where TikTok is installed.
+    private fun isPackageInstalled(packageName: String?): Boolean {
+        // No name, no answer — treat as not installed.
+        if (packageName.isNullOrEmpty()) return false
+        return try {
+            // Throws NameNotFoundException when the app is absent
+            // (or not visible to us — see the <queries> note above).
+            packageManager.getPackageInfo(packageName, 0)
+            true
+        } catch (e: PackageManager.NameNotFoundException) {
+            false
+        }
+    }
+
+    // Hands the exported video at [srcPath] DIRECTLY to the app
+    // named by [packageName] (the "Post to TikTok" flow): an
+    // ACTION_SEND intent aimed at that one package, with NO chooser,
+    // so the user lands on TikTok's own posting screen with the
+    // video attached and finishes the post there. This app never
+    // posts anything itself.
+    //
+    // Answers true when the target app was opened. Answers false —
+    // not an error — when the app cannot be opened after all (it was
+    // uninstalled between the installed-check and this call, or none
+    // of its screens accepts a video): Dart then falls back to the
+    // ordinary share chooser. Real problems (no path, missing file)
+    // answer with an error carrying the real reason (rule 3), the
+    // same contract shareVideo keeps.
+    private fun shareVideoToPackage(srcPath: String?, packageName: String?, result: MethodChannel.Result) {
+        try {
+            // Dart must hand over the exported file and the target.
+            if (srcPath.isNullOrEmpty()) {
+                result.error("NO_PATH", "No video file path was given", null)
+                return
+            }
+            if (packageName.isNullOrEmpty()) {
+                result.error("NO_PACKAGE", "No target app package was given", null)
+                return
+            }
+            // The exported file must actually be there.
+            val source = File(srcPath)
+            if (!source.exists()) {
+                result.error("FILE_MISSING", "Video file not found: $srcPath", null)
+                return
+            }
+            // The shareable copy in the cache, clearly named as a
+            // share (same route as shareVideo: other apps cannot
+            // read our private temp folder).
+            val shareFile = File(cacheDir, "share_${source.name}")
+            // Copy only when the source is not already that very
+            // file (copying a file onto itself would corrupt it).
+            if (shareFile.absolutePath != source.absolutePath) {
+                shareFile.outputStream().use { out ->
+                    source.inputStream().use { input -> input.copyTo(out) }
+                }
+            }
+            // A content:// URI the target app may read (with our
+            // grant), through the same FileProvider as every share.
+            // The authority is built from THIS app's package (the
+            // explicit this.packageName — the plain name here is the
+            // target app's, which would name a provider we do not own).
+            val uri = FileProvider.getUriForFile(this, "${this.packageName}.fileprovider", shareFile)
+            // The send intent, aimed at the one named app: setting
+            // the package is what skips the chooser and lands the
+            // user on that app's own posting screen.
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "video/mp4"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                setPackage(packageName)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            // Grant the read permission to that app explicitly too,
+            // so it can open the video even if it reads the grant
+            // lazily after the intent arrives.
+            grantUriPermission(
+                packageName,
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+            try {
+                // Open the target app with the video attached.
+                startActivity(sendIntent)
+                result.success(true)
+            } catch (e: ActivityNotFoundException) {
+                // The app is gone or has no screen for a video:
+                // "could not start" is a normal answer here, not a
+                // failure — Dart falls back to the share chooser.
+                result.success(false)
+            }
         } catch (e: Exception) {
             // The real reason, never a generic message (rule 3).
             result.error("SHARE_FAILED", e.message ?: e.toString(), null)
