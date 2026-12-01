@@ -1,5 +1,6 @@
 // title_png.dart — draws the project's overlays into PNG files:
-// the text title, the emoji sticker, and the graphic badges.
+// the text title, the emoji sticker, the graphic badges, and the
+// user's own photo stickers (resized from the photo file itself).
 //
 // Why PNGs: the export overlays pictures, not live text, so an
 // overlay looks exactly the same on every platform and the ffmpeg
@@ -9,19 +10,32 @@
 //
 // The drawing uses dart:ui directly (TextPainter + Canvas). For the
 // title, the text is laid out in the chosen colour, bold, at a font
-// size scaled to the export width, centred on a transparent canvas
-// exactly as wide as the exported frame; the chosen STYLE changes
+// size scaled to the export width — with the title's letter spacing
+// scaled the same way, and its words capitalised when its ALL CAPS
+// choice is on (TitleSettings.displayText) — centred on a
+// transparent canvas exactly as wide as the exported frame; the
+// chosen STYLE changes
 // the drawing around the letters: Plain is the letters alone, Bar
 // first paints a semi-transparent black rounded bar behind them,
 // Shadow first paints a dark copy of the letters shifted slightly
 // down-right, and Outline paints the letters as a dark translucent
-// fill edged with a stroke in the chosen colour. A sticker is one
+// fill edged with a stroke in the chosen colour. A title with a
+// BEND is drawn cluster by cluster along an arc instead (see
+// _renderBent). A title with an EFFECT is transformed whole-image
+// on top of that drawing: Hollow swaps the letters for a
+// stroke-only drawing, and Glow / Echo / Splice composite copies
+// of the finished drawing around it (see _encodeWithEffect); a
+// bent title draws no effect — the arc paints letter by letter
+// while effects are whole-image, and the Text panel says so where
+// the choice is made. A sticker is one
 // emoji glyph drawn on a canvas of its own size; a badge is a
 // rounded pill in the badge's colour with its words in bold white.
 
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:characters/characters.dart';
 import 'package:flutter/painting.dart';
 
 import '../models/sticker_settings.dart';
@@ -34,11 +48,42 @@ class TitlePngRenderer {
   // writes the PNG to [outputPath] (or a fixed temp file when no path
   // is given). Returns the path written. The caller only calls this
   // when the title has text (TitleSettings.hasTitle).
+  //
+  // [scale] multiplies the render width (and so the font size and
+  // every measurement derived from it — the whole drawing scales
+  // proportionally, layout and wrapping included): it is how a
+  // motion track's sampled moments draw the title at that moment's
+  // size (models/motion_track.dart). The default 1 draws exactly
+  // the PNG this method has always drawn, byte for byte.
   Future<String> render({
     required TitleSettings settings,
     required int exportWidth,
     String? outputPath,
+    double scale = 1.0,
   }) async {
+    // The width this render actually draws at: the export width
+    // scaled (at least one pixel, so a tiny scale on a small
+    // frame can never ask for a zero-width image).
+    exportWidth = (exportWidth * scale).round();
+    if (exportWidth < 1) exportWidth = 1;
+    // A BENT title (TitleSettings.bend != 0) is drawn letter by
+    // letter along an arc — a different layout from everything
+    // below, in its own method. Bend 0 never reaches it, so a
+    // straight title's PNG stays byte-identical to what it has
+    // always been. (An empty title has no clusters to bend and
+    // takes the straight path too, exactly as before.) The
+    // title's EFFECT is not drawn on the arc: effects are
+    // whole-image and the arc paints letter by letter — the
+    // Text panel disables the effect tiles while a bend is on
+    // and prints the limit there, and the stored effect draws
+    // again as soon as the title is straight.
+    if (settings.bend != 0 && settings.displayText.characters.isNotEmpty) {
+      return _renderBent(
+        settings: settings,
+        exportWidth: exportWidth,
+        outputPath: outputPath,
+      );
+    }
     // The font size: the size choice as a share of the export width
     // (medium at 1080 wide is about 70 px — a proper heading).
     final fontSize = exportWidth * settings.size.widthFraction;
@@ -53,18 +98,41 @@ class TitlePngRenderer {
     final shadowOffset = fontSize * 0.03;
     final outlineStroke = fontSize * 0.07;
 
+    // The words as drawn: capitalised when the title's ALL CAPS
+    // choice is on, exactly as typed when it is off (the model
+    // owns the transform — see TitleSettings.displayText). Every
+    // painter below draws THIS string, so the styles can never
+    // disagree about the case.
+    final words = settings.displayText;
+
+    // The letter spacing at THIS render's width: the stored value
+    // is measured at the model's reference width and scales with
+    // the frame like the font size (TitleSettings.letterSpacing).
+    // At the default 0 the TextStyle is built WITHOUT the property
+    // at all, so a default title's layout — and therefore its PNG
+    // bytes — is exactly what it was before the choice existed.
+    final spacing = settings.letterSpacing *
+        exportWidth /
+        TitleSettings.letterSpacingReferenceWidth;
+
     // The text style: bold, the chosen colour, no background — the
-    // canvas stays transparent around the letters.
+    // canvas stays transparent around the letters. The colour is
+    // the title's EFFECTIVE argb (models/title_settings.dart):
+    // a custom My Brand colour when one is chosen, the built-in
+    // colour otherwise — every painter in this file reads that
+    // one getter, so a brand colour draws everywhere the built-in
+    // colour used to (letters, outline stroke, glow tint, arc).
     final style = TextStyle(
       fontSize: fontSize,
       fontWeight: FontWeight.bold,
-      color: Color(settings.color.argb),
+      color: Color(settings.effectiveArgb),
+      letterSpacing: settings.letterSpacing == 0 ? null : spacing,
     );
 
     // Lay the words out across the full export width so long titles
     // wrap instead of running off the frame.
     final painter = TextPainter(
-      text: TextSpan(text: settings.text, style: style),
+      text: TextSpan(text: words, style: style),
       textAlign: TextAlign.center,
       textDirection: TextDirection.ltr,
     )..layout(maxWidth: exportWidth.toDouble());
@@ -75,7 +143,7 @@ class TitlePngRenderer {
     final shadowPainter = settings.style == TitleStyle.shadow
         ? (TextPainter(
             text: TextSpan(
-              text: settings.text,
+              text: words,
               style: style.copyWith(color: const Color(0x99000000)),
             ),
             textAlign: TextAlign.center,
@@ -83,31 +151,65 @@ class TitlePngRenderer {
           )..layout(maxWidth: exportWidth.toDouble()))
         : null;
 
+    // True when the Hollow EFFECT is on: the letters draw as a
+    // stroke only, whichever style is chosen (the bar and the
+    // shadow still draw as the style asks — see the painters and
+    // the painting below).
+    final hollow = settings.effect == TitleEffect.hollow;
+
     // The outline style needs TWO painters of its own: the letters
     // as a dark translucent fill, and the same letters stroked in
     // the chosen colour. Together they replace the plain letters
     // painter (which is still laid out above — its metrics size
-    // the canvas for every style).
-    final outlineFillPainter = settings.style == TitleStyle.outline
+    // the canvas for every style). Under the Hollow effect the
+    // pair is not built at all: the hollow painter below replaces
+    // both — a stroke with NO fill under it is the whole effect.
+    final outlineFillPainter = settings.style == TitleStyle.outline &&
+            !hollow
         ? (TextPainter(
             text: TextSpan(
-              text: settings.text,
+              text: words,
               style: style.copyWith(color: const Color(0x80000000)),
             ),
             textAlign: TextAlign.center,
             textDirection: TextDirection.ltr,
           )..layout(maxWidth: exportWidth.toDouble()))
         : null;
-    final outlineStrokePainter = settings.style == TitleStyle.outline
+    final outlineStrokePainter = settings.style == TitleStyle.outline &&
+            !hollow
         ? (TextPainter(
             text: TextSpan(
-              text: settings.text,
+              text: words,
               style: style.copyWith(
                 foreground: Paint()
                   ..style = PaintingStyle.stroke
                   ..strokeWidth = outlineStroke
                   ..strokeJoin = StrokeJoin.round
-                  ..color = Color(settings.color.argb),
+                  ..color = Color(settings.effectiveArgb),
+              ),
+            ),
+            textAlign: TextAlign.center,
+            textDirection: TextDirection.ltr,
+          )..layout(maxWidth: exportWidth.toDouble()))
+        : null;
+
+    // The Hollow effect's painter: the letters as an OUTLINE ONLY
+    // — a TextStyle whose foreground is a stroke Paint makes
+    // TextPainter draw the glyph paths' edges in the chosen
+    // colour and fill nothing (the same stroke route the Outline
+    // style's second painter takes, minus its dark fill). Same
+    // stroke width as the Outline style, so the two hollow looks
+    // sit at the same weight.
+    final hollowStrokePainter = hollow
+        ? (TextPainter(
+            text: TextSpan(
+              text: words,
+              style: style.copyWith(
+                foreground: Paint()
+                  ..style = PaintingStyle.stroke
+                  ..strokeWidth = outlineStroke
+                  ..strokeJoin = StrokeJoin.round
+                  ..color = Color(settings.effectiveArgb),
               ),
             ),
             textAlign: TextAlign.center,
@@ -121,12 +223,23 @@ class TitlePngRenderer {
     // it spills above the letters, half below) — at least one pixel
     // overall, so a degenerate layout can never make a 0-height
     // image ffmpeg would choke on.
+    //
+    // The Hollow effect's stroke spills the same way, so a Plain
+    // or Shadow title under Hollow adds the stroke's width too
+    // (the Bar's padding and the Outline style's own allowance
+    // already cover their hollow spill).
+    final hollowRoom = hollow &&
+            (settings.style == TitleStyle.plain ||
+                settings.style == TitleStyle.shadow)
+        ? outlineStroke
+        : 0.0;
     final extraHeight = switch (settings.style) {
-      TitleStyle.plain => 0.0,
-      TitleStyle.solidBar => barPadY * 2,
-      TitleStyle.shadow => shadowOffset,
-      TitleStyle.outline => outlineStroke,
-    };
+          TitleStyle.plain => 0.0,
+          TitleStyle.solidBar => barPadY * 2,
+          TitleStyle.shadow => shadowOffset,
+          TitleStyle.outline => outlineStroke,
+        } +
+        hollowRoom;
     final width = exportWidth;
     final height = (painter.height + extraHeight).ceil() < 1
         ? 1
@@ -135,11 +248,14 @@ class TitlePngRenderer {
     // Where the letters start: centred horizontally; vertically at
     // the top for Plain/Shadow, one bar-padding down for Bar so the
     // bar wraps them evenly, or half a stroke down for Outline so
-    // the stroke's top half is not clipped off the canvas.
+    // the stroke's top half is not clipped off the canvas. A
+    // Hollow Plain/Shadow title also starts half a stroke down —
+    // its stroke's top half needs the same room (added above).
     final textX = (width - painter.width) / 2;
     final textY = switch (settings.style) {
       TitleStyle.solidBar => barPadY,
       TitleStyle.outline => outlineStroke / 2,
+      _ when hollow => outlineStroke / 2,
       _ => 0.0,
     };
 
@@ -169,7 +285,12 @@ class TitlePngRenderer {
       canvas,
       Offset(textX + shadowOffset, shadowOffset),
     );
-    if (outlineFillPainter != null && outlineStrokePainter != null) {
+    if (hollowStrokePainter != null) {
+      // Hollow effect: the stroke ALONE — no fill of any kind
+      // under it, so the letters are pure outline. (The bar and
+      // the shadow above still drew: they belong to the style.)
+      hollowStrokePainter.paint(canvas, Offset(textX, textY));
+    } else if (outlineFillPainter != null && outlineStrokePainter != null) {
       // Outline style: the dark fill first, then the coloured
       // stroke over it — the plain letters painter is NOT painted.
       outlineFillPainter.paint(canvas, Offset(textX, textY));
@@ -177,6 +298,486 @@ class TitlePngRenderer {
     } else {
       // The letters themselves, on top of whatever the style drew.
       painter.paint(canvas, Offset(textX, textY));
+    }
+    final picture = recorder.endRecording();
+
+    // The whole-image effects (Glow / Echo / Splice) transform
+    // the finished drawing: rasterise it and composite the
+    // effect around it (see _encodeWithEffect). None and Hollow
+    // encode the drawing exactly as recorded — for None that is
+    // byte-for-byte the PNG this method has always written.
+    final path = settings.effect == TitleEffect.glow ||
+            settings.effect == TitleEffect.echo ||
+            settings.effect == TitleEffect.splice
+        ? await _encodeWithEffect(
+            basePicture: picture,
+            baseWidth: width,
+            baseHeight: height,
+            settings: settings,
+            fontSize: fontSize,
+            outputPath: outputPath,
+          )
+        : await _encodeAndWrite(
+            picture,
+            width,
+            height,
+            outputPath,
+            'editor_title.png',
+          );
+    // Release the painters now that the PNG is written.
+    painter.dispose();
+    shadowPainter?.dispose();
+    outlineFillPainter?.dispose();
+    outlineStrokePainter?.dispose();
+    hollowStrokePainter?.dispose();
+    return path;
+  }
+
+  // Rasterises the title drawing [render] recorded and composites
+  // one of the whole-image EFFECTS around it (Glow / Echo /
+  // Splice — see TitleEffect), then writes the result exactly as
+  // [_encodeAndWrite] writes any title PNG. An effect treats the
+  // drawn title — letters with their style — as ONE picture: the
+  // halo, the trailing copies and the cut bands all take the
+  // whole block, bar and shadow included.
+  //
+  // The canvas GROWS to hold the effect (the halo's blur room,
+  // the echo's trail, the splice's shift room), padded evenly
+  // around the drawing wherever the effect allows, so the
+  // overlay — which centres the PNG on the frame — keeps the
+  // title itself where it was; only the effect spills into the
+  // new room.
+  Future<String> _encodeWithEffect({
+    required ui.Picture basePicture,
+    required int baseWidth,
+    required int baseHeight,
+    required TitleSettings settings,
+    required double fontSize,
+    required String? outputPath,
+  }) async {
+    // Rasterise the base drawing: the effects draw COPIES of it.
+    final baseImage = await basePicture.toImage(baseWidth, baseHeight);
+    // The recorded picture has been rasterised; release it.
+    basePicture.dispose();
+
+    // The effect's measurements, all scaled from the font size
+    // so they grow and shrink with the title itself:
+    // Glow — the blur's reach (its sigma) and the room the halo
+    // needs around the drawing (three sigma: past that the blur
+    // has faded to nothing).
+    final glowSigma = fontSize * 0.10;
+    final glowPad = (glowSigma * 3).ceil();
+    // Echo — how far the far copy trails the real title, right
+    // and down.
+    final echoX = fontSize * 0.14;
+    final echoY = fontSize * 0.10;
+    // Splice — how far the middle band shifts (4% of the
+    // drawing's width) and the room that shift needs at the
+    // sides so the shifted band never clips off the canvas.
+    final spliceShift = baseWidth * 0.04;
+    final splicePad = spliceShift.ceil();
+
+    // The grown canvas, per effect (see the note above). Echo's
+    // extra width splits around the title: one offset of room at
+    // the left, the trail's offset at the right.
+    final (width, height) = switch (settings.effect) {
+      TitleEffect.glow => (baseWidth + glowPad * 2, baseHeight + glowPad * 2),
+      TitleEffect.echo => (
+          baseWidth + (echoX * 2).ceil(),
+          baseHeight + echoY.ceil(),
+        ),
+      TitleEffect.splice => (baseWidth + splicePad * 2, baseHeight),
+      // None and Hollow never reach this method (render encodes
+      // them directly); the base size is the honest fallback.
+      _ => (baseWidth, baseHeight),
+    };
+
+    // Record the composite.
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    );
+    switch (settings.effect) {
+      case TitleEffect.glow:
+        // The halo first: the drawing blurred hard and tinted
+        // with the title's colour — the srcIn colour filter
+        // keeps the drawing's alpha shape and replaces its
+        // colours with the one colour, so the halo is the
+        // title's own colour, softened by the blur.
+        canvas.drawImage(
+          baseImage,
+          Offset(glowPad.toDouble(), glowPad.toDouble()),
+          Paint()
+            ..imageFilter = ui.ImageFilter.blur(
+              sigmaX: glowSigma,
+              sigmaY: glowSigma,
+              tileMode: ui.TileMode.decal,
+            )
+            ..colorFilter = ColorFilter.mode(
+              Color(settings.effectiveArgb),
+              BlendMode.srcIn,
+            ),
+        );
+        // The drawing itself, sharp, on top of its halo.
+        canvas.drawImage(
+          baseImage,
+          Offset(glowPad.toDouble(), glowPad.toDouble()),
+          Paint(),
+        );
+      case TitleEffect.echo:
+        // A paint that scales a copy's alpha and leaves its
+        // colours alone: a white modulate filter multiplies
+        // every channel by (1, 1, 1, alpha).
+        Paint faded(double alpha) => Paint()
+          ..colorFilter = ColorFilter.mode(
+            Color.fromRGBO(255, 255, 255, alpha),
+            BlendMode.modulate,
+          );
+        // The far copy first: the full offset down-right, the
+        // faintest of the two.
+        canvas.drawImage(
+          baseImage,
+          Offset(echoX * 2, echoY),
+          faded(0.22),
+        );
+        // The near copy: half the offset, half the strength.
+        canvas.drawImage(
+          baseImage,
+          Offset(echoX * 1.5, echoY / 2),
+          faded(0.45),
+        );
+        // The drawing itself, at full strength, one offset in
+        // from the left — the trail spills right and down from
+        // it, and the title stays centred in the grown canvas.
+        canvas.drawImage(baseImage, Offset(echoX, 0), Paint());
+      case TitleEffect.splice:
+        // The three bands: the drawing cut into horizontal
+        // thirds — top and bottom sitting in the padded centre,
+        // the middle third shifted right by the splice amount.
+        // (Drawn top, bottom, middle: the bands never overlap,
+        // so the order is only for the reader.)
+        final band = baseHeight / 3;
+        // Draws the base rows [y0, y1) at horizontal offset [dx].
+        void drawBand(double y0, double y1, double dx) {
+          canvas.drawImageRect(
+            baseImage,
+            Rect.fromLTWH(0, y0, baseWidth.toDouble(), y1 - y0),
+            Rect.fromLTWH(dx, y0, baseWidth.toDouble(), y1 - y0),
+            Paint(),
+          );
+        }
+
+        drawBand(0, band, splicePad.toDouble());
+        drawBand(band * 2, baseHeight.toDouble(), splicePad.toDouble());
+        drawBand(band, band * 2, splicePad + spliceShift);
+      case TitleEffect.none || TitleEffect.hollow:
+        // Unreachable (see the size switch's note): draw the
+        // base plainly rather than write an empty PNG.
+        canvas.drawImage(baseImage, Offset.zero, Paint());
+    }
+    final picture = recorder.endRecording();
+
+    // Write the composite (the write rasterises it, which is
+    // what the base image had to stay alive for), then release
+    // the base image.
+    final path = await _encodeAndWrite(
+      picture,
+      width,
+      height,
+      outputPath,
+      'editor_title.png',
+    );
+    baseImage.dispose();
+    return path;
+  }
+
+  // Draws [settings]' title BENT along an arc (see
+  // TitleSettings.bend) and writes the PNG exactly as [render]
+  // does. The canvas is the export width, as always — only the
+  // height grows, to hold the arc — so every overlay downstream
+  // treats a bent title exactly like a straight one.
+  //
+  // THE ARC MATHS. The bend amount becomes a total arc angle
+  //   theta = bend / 100 × 120 degrees   (signed: + up, − down)
+  // and the title's laid-out width W is treated as the arc's
+  // LENGTH, which fixes the radius R = W / theta (signed, like
+  // theta). A cluster whose centre sits at arc offset s from the
+  // string's centre (s in −W/2…+W/2) then lands at
+  //   angle    a = (s / W) × theta
+  //   x        = frame centre + R × sin(a)
+  //   y drop   = R × (1 − cos(a))     (from the arc's crown)
+  //   rotation = a                    (tangent to the arc)
+  // The signed R is what makes one formula serve both ways: for
+  // a positive bend R is positive and the ends drop below the
+  // crown (a rainbow); for a negative bend R is negative, the
+  // "drop" comes out negative and the ends RISE (a smile), while
+  // sin(a) keeps the ends on their own sides. Each cluster is
+  // rotated by its own angle, so the letters lean along the arc.
+  //
+  // Two honest differences from the straight renderer: an arc
+  // cannot wrap, so a title wider than the frame SHRINKS to fit
+  // one line instead of wrapping to two; and the letter spacing
+  // is placed by hand between clusters (there is no single
+  // TextPainter to hold the property).
+  Future<String> _renderBent({
+    required TitleSettings settings,
+    required int exportWidth,
+    String? outputPath,
+  }) async {
+    // The words as drawn (capitals applied — the model owns the
+    // transform, as in render), split into grapheme clusters:
+    // the arc is laid out cluster by cluster, so an emoji or an
+    // accented letter is never split in half.
+    final clusters = settings.displayText.characters.toList();
+
+    // The font size, exactly as render() computes it (the fit
+    // step below may shrink it for an over-wide title).
+    var fontSize = exportWidth * settings.size.widthFraction;
+
+    // The letter spacing at THIS render's width (the same
+    // scaling as render), placed by hand between clusters.
+    var spacing = settings.letterSpacing *
+        exportWidth /
+        TitleSettings.letterSpacingReferenceWidth;
+
+    // Builds every cluster's painters at [size]: the main letters
+    // painter, plus the shadow copy (Shadow style) or the fill +
+    // stroke pair (Outline style) when the style asks — the same
+    // painter set render() builds for the whole string, one
+    // cluster at a time. The style carries NO letterSpacing
+    // property: the gaps live between the clusters, not in them.
+    List<_BentGlyph> buildGlyphs(double size) {
+      // The letters' style at this size: bold, the chosen colour.
+      final base = TextStyle(
+        fontSize: size,
+        fontWeight: FontWeight.bold,
+        color: Color(settings.effectiveArgb),
+      );
+      // One cluster's painter in [style], laid out at its
+      // natural width (no maxWidth — a cluster never wraps).
+      TextPainter painterFor(String cluster, TextStyle style) {
+        return TextPainter(
+          text: TextSpan(text: cluster, style: style),
+          textDirection: TextDirection.ltr,
+        )..layout();
+      }
+
+      return [
+        for (final cluster in clusters)
+          _BentGlyph(
+            main: painterFor(cluster, base),
+            // The shadow copy: the same letters in dark glass.
+            shadow: settings.style == TitleStyle.shadow
+                ? painterFor(
+                    cluster,
+                    base.copyWith(color: const Color(0x99000000)),
+                  )
+                : null,
+            // The outline fill: the letters in dark glass.
+            outlineFill: settings.style == TitleStyle.outline
+                ? painterFor(
+                    cluster,
+                    base.copyWith(color: const Color(0x80000000)),
+                  )
+                : null,
+            // The outline stroke: a Paint in the chosen colour,
+            // at the same 7%-of-font-size width render() uses.
+            outlineStroke: settings.style == TitleStyle.outline
+                ? painterFor(
+                    cluster,
+                    base.copyWith(
+                      foreground: Paint()
+                        ..style = PaintingStyle.stroke
+                        ..strokeWidth = size * 0.07
+                        ..strokeJoin = StrokeJoin.round
+                        ..color = Color(settings.effectiveArgb),
+                    ),
+                  )
+                : null,
+          ),
+      ];
+    }
+
+    // The line height a set of glyphs shares: the tallest main
+    // painter. (Single clusters of one font share their metrics;
+    // the max keeps a tall cluster — an emoji — centred right.)
+    double lineHeightOf(List<_BentGlyph> glyphs) =>
+        glyphs.fold(0.0, (m, g) => math.max(m, g.main.height));
+
+    // The line's total advance: every cluster's width plus the
+    // hand-placed spacing between neighbours.
+    double totalWidthOf(List<_BentGlyph> glyphs) =>
+        glyphs.fold(0.0, (sum, g) => sum + g.width) +
+        (glyphs.length > 1 ? spacing * (glyphs.length - 1) : 0.0);
+
+    // The first build, at the promised size.
+    var glyphs = buildGlyphs(fontSize);
+    var lineHeight = lineHeightOf(glyphs);
+    var totalWidth = totalWidthOf(glyphs);
+
+    // FIT: a title wider than the frame cannot wrap on an arc,
+    // so it shrinks to fit one line (the fit every bent-text
+    // tool applies) — painters rebuilt once at the smaller size.
+    if (totalWidth > exportWidth && totalWidth > 0) {
+      // How much smaller the whole line must be.
+      final scale = exportWidth / totalWidth;
+      for (final glyph in glyphs) {
+        glyph.dispose();
+      }
+      fontSize *= scale;
+      spacing *= scale;
+      glyphs = buildGlyphs(fontSize);
+      lineHeight = lineHeightOf(glyphs);
+      totalWidth = totalWidthOf(glyphs);
+    }
+
+    // The style measurements, scaled from the (possibly shrunk)
+    // font size by the same ratios render() uses.
+    final barPadX = fontSize * 0.35;
+    final barPadY = fontSize * 0.18;
+    final shadowOffset = fontSize * 0.03;
+    final outlineStroke = fontSize * 0.07;
+
+    // The arc itself (see the maths note above): the total angle
+    // and the signed radius the width implies.
+    final theta = settings.bend / 100 * (2 * math.pi / 3);
+    final radius = totalWidth / theta;
+
+    // Every cluster's place: its centre (x, yDrop, angle), plus
+    // the whole line's ink bounds — each cluster's box is its
+    // advance width by the line height, rotated by its angle, so
+    // its half-extents grow with the lean.
+    final centres = <(double, double, double)>[];
+    var advance = 0.0;
+    var minY = double.infinity;
+    var maxY = double.negativeInfinity;
+    var minX = double.infinity;
+    var maxX = double.negativeInfinity;
+    for (final glyph in glyphs) {
+      // This cluster's centre as an arc offset from the middle.
+      final s = advance + glyph.width / 2 - totalWidth / 2;
+      // Its angle on the arc (a zero-width line — all spaces —
+      // would divide by zero; its clusters just sit unbent).
+      final a = totalWidth <= 0 ? 0.0 : s / totalWidth * theta;
+      // Its centre in frame coordinates (see the maths note).
+      final x = exportWidth / 2 + radius * math.sin(a);
+      final yDrop = radius * (1 - math.cos(a));
+      // The rotated box's half-extents.
+      final halfW = (glyph.width * math.cos(a).abs() +
+              lineHeight * math.sin(a).abs()) /
+          2;
+      final halfH = (glyph.width * math.sin(a).abs() +
+              lineHeight * math.cos(a).abs()) /
+          2;
+      centres.add((x, yDrop, a));
+      // Grow the ink bounds by this cluster's box.
+      minY = math.min(minY, yDrop - halfH);
+      maxY = math.max(maxY, yDrop + halfH);
+      minX = math.min(minX, x - halfW);
+      maxX = math.max(maxX, x + halfW);
+      // The next cluster starts after this one plus the gap.
+      advance += glyph.width + spacing;
+    }
+
+    // The canvas: the export width (as always), and a height
+    // holding the arc's full rise/fall plus the style's own room
+    // and a safety margin on every side, so a rotated corner can
+    // never touch the edge and get clipped by the overlay. The
+    // margin is a generous 6px, not a hair: a font's INK can
+    // spill a pixel or so past its layout box (the test font's
+    // box glyph does exactly that), and the margin must absorb
+    // the spill as well as the rotation.
+    const safety = 6.0;
+    final topPad = safety +
+        (settings.style == TitleStyle.solidBar ? barPadY : 0) +
+        (settings.style == TitleStyle.outline ? outlineStroke / 2 : 0);
+    final bottomPad = safety +
+        (settings.style == TitleStyle.solidBar ? barPadY : 0) +
+        (settings.style == TitleStyle.outline ? outlineStroke / 2 : 0) +
+        (settings.style == TitleStyle.shadow ? shadowOffset : 0);
+    final width = exportWidth;
+    var height = ((maxY - minY) + topPad + bottomPad).ceil();
+    if (height < 1) height = 1;
+
+    // Horizontal insurance: shift the whole arc sideways if a
+    // rotated corner would cross the safety margin (reachable
+    // only by a frame-filling title; ordinary titles sit well
+    // inside). If the ink were wider than the frame outright,
+    // the second rule wins and the overflow is centred.
+    var shiftX = 0.0;
+    if (minX < safety) shiftX = safety - minX;
+    if (maxX + shiftX > width - safety) shiftX = width - safety - maxX;
+
+    // Record the drawing.
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    );
+    if (settings.style == TitleStyle.solidBar) {
+      // The bar: one rounded rect behind the whole arc, padded
+      // by the same amounts as the straight bar (its rect spans
+      // the ink plus the padding, top to bottom of the canvas
+      // less the safety margins).
+      final barRect = RRect.fromRectAndRadius(
+        Rect.fromLTRB(
+          minX + shiftX - barPadX,
+          topPad - barPadY,
+          maxX + shiftX + barPadX,
+          height - bottomPad + barPadY,
+        ),
+        Radius.circular(barPadY),
+      );
+      canvas.drawRRect(barRect, Paint()..color = const Color(0xA6000000));
+    }
+
+    // Paints one cluster's [painter] at the arc point (cx, cy),
+    // rotated by [angle] so the letters lean along the arc, the
+    // painter centred on the point within the shared line height.
+    void paintGlyph(TextPainter painter, double cx, double cy, double angle) {
+      canvas.save();
+      canvas.translate(cx, cy);
+      canvas.rotate(angle);
+      painter.paint(
+        canvas,
+        Offset(
+          -painter.width / 2,
+          -lineHeight / 2 + (lineHeight - painter.height) / 2,
+        ),
+      );
+      canvas.restore();
+    }
+
+    // First pass: the shadow copies (Shadow style only), each
+    // shifted down-right by the shadow offset, like the straight
+    // renderer's whole-string shadow.
+    if (settings.style == TitleStyle.shadow) {
+      for (var i = 0; i < glyphs.length; i++) {
+        // This cluster's arc point, in canvas coordinates.
+        final (x, yDrop, a) = centres[i];
+        paintGlyph(
+          glyphs[i].shadow!,
+          x + shiftX + shadowOffset,
+          topPad + (yDrop - minY) + shadowOffset,
+          a,
+        );
+      }
+    }
+    // Second pass: the letters themselves — fill then stroke
+    // for Outline, the plain painter for every other style.
+    for (var i = 0; i < glyphs.length; i++) {
+      // This cluster's arc point, in canvas coordinates.
+      final (x, yDrop, a) = centres[i];
+      final cx = x + shiftX;
+      final cy = topPad + (yDrop - minY);
+      final glyph = glyphs[i];
+      if (glyph.outlineFill != null && glyph.outlineStroke != null) {
+        paintGlyph(glyph.outlineFill!, cx, cy, a);
+        paintGlyph(glyph.outlineStroke!, cx, cy, a);
+      } else {
+        paintGlyph(glyph.main, cx, cy, a);
+      }
     }
     final picture = recorder.endRecording();
 
@@ -188,10 +789,9 @@ class TitlePngRenderer {
       outputPath,
       'editor_title.png',
     );
-    painter.dispose();
-    shadowPainter?.dispose();
-    outlineFillPainter?.dispose();
-    outlineStrokePainter?.dispose();
+    for (final glyph in glyphs) {
+      glyph.dispose();
+    }
     return path;
   }
 
@@ -202,14 +802,19 @@ class TitlePngRenderer {
   // choice a sticker must read as a sticker, not as a letter.
   // Returns the path written. The caller only calls this when a
   // sticker is chosen (StickerSettings.hasSticker).
+  //
+  // [scale] multiplies the glyph's size (a motion track's sampled
+  // moments — see render); the default 1 draws exactly the PNG
+  // this method has always drawn.
   Future<String> renderSticker({
     required String emoji,
     required TitleSize size,
     required int exportWidth,
     String? outputPath,
+    double scale = 1.0,
   }) async {
-    // The glyph's font size (see the note above).
-    final fontSize = exportWidth * size.widthFraction * 2;
+    // The glyph's font size (see the note above), scaled.
+    final fontSize = exportWidth * size.widthFraction * 2 * scale;
 
     // Lay the glyph out with no width constraint: the canvas hugs
     // the glyph exactly, so the overlay's centre placement is the
@@ -245,19 +850,100 @@ class TitlePngRenderer {
     return path;
   }
 
+  // Draws one of the user's OWN photos (a My Stickers photo —
+  // StickerSettings.imagePath) into the sticker PNG: the photo
+  // itself, resized. The sticker's WIDTH is the emoji sticker's
+  // own measure — twice the title fraction of the export width,
+  // the width renderSticker's glyph lands at — and the height
+  // follows the photo's own aspect, so a wide photo stays wide
+  // and a tall one stays tall: the photo is never stretched or
+  // cropped into a square it is not. Returns the path written.
+  // The caller only calls this when the photo file is there (a
+  // missing photo is the export's named gap, never a render
+  // attempted on a file that is not there).
+  //
+  // [scale] multiplies the size (a motion track's sampled
+  // moments — see renderSticker); the default 1 draws at exactly
+  // the size choice's measure.
+  Future<String> renderImageSticker({
+    required String imagePath,
+    required TitleSize size,
+    required int exportWidth,
+    String? outputPath,
+    double scale = 1.0,
+  }) async {
+    // Decode the photo file (whatever format the phone saved it
+    // in — the codec reads them all) to learn its true size and
+    // to have its pixels to draw.
+    final bytes = await File(imagePath).readAsBytes();
+    final codec = await ui.instantiateImageCodec(bytes);
+    final frame = await codec.getNextFrame();
+    // The decoded photo (its size is the source rectangle).
+    final source = frame.image;
+
+    // The sticker's width: the emoji sticker's measure (see the
+    // note above), scaled — at least one pixel, as everywhere.
+    var width = (exportWidth * size.widthFraction * 2 * scale).round();
+    if (width < 1) width = 1;
+    // The height the photo's own aspect gives that width (at
+    // least one pixel too).
+    var height = (width * source.height / source.width).round();
+    if (height < 1) height = 1;
+
+    // Record the drawing: the whole photo scaled into the
+    // sticker's rectangle, nothing else on the canvas.
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    );
+    canvas.drawImageRect(
+      source,
+      Rect.fromLTWH(
+        0,
+        0,
+        source.width.toDouble(),
+        source.height.toDouble(),
+      ),
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+      // High-quality scaling: a photo shrunk to sticker size
+      // should stay smooth, not blocky.
+      Paint()..filterQuality = ui.FilterQuality.high,
+    );
+    final picture = recorder.endRecording();
+
+    // Rasterise and write the PNG, then release the photo.
+    final path = await _encodeAndWrite(
+      picture,
+      width,
+      height,
+      outputPath,
+      'editor_sticker.png',
+    );
+    source.dispose();
+    codec.dispose();
+    return path;
+  }
+
   // Draws one graphic badge (StickerBadge) into a PNG: a rounded
   // pill filled with the badge's colour, its words in bold white
   // centred inside. The pill's text is drawn at the title's font
   // size for the size choice, so a badge and a title at the same
   // size choice read at the same scale. Returns the path written.
+  //
+  // [scale] multiplies the pill's size (a motion track's sampled
+  // moments — see render); the default 1 draws exactly the PNG
+  // this method has always drawn.
   Future<String> renderBadge({
     required StickerBadge badge,
     required TitleSize size,
     required int exportWidth,
     String? outputPath,
+    double scale = 1.0,
   }) async {
-    // The words' font size: the title fraction of the export width.
-    final fontSize = exportWidth * size.widthFraction;
+    // The words' font size: the title fraction of the export
+    // width, scaled.
+    final fontSize = exportWidth * size.widthFraction * scale;
 
     // The pill's padding, scaled from the font size like the title
     // bar's: about 0.6em at the sides, 0.3em above and below.
@@ -355,5 +1041,43 @@ class TitlePngRenderer {
         outputPath ?? '${Directory.systemTemp.path}/$fallbackName';
     await File(path).writeAsBytes(byteData.buffer.asUint8List());
     return path;
+  }
+}
+
+// One grapheme cluster's painters for the bent title renderer
+// (TitlePngRenderer._renderBent): the cluster's letters drawn on
+// their own, so the renderer can place and rotate each cluster
+// along the arc. Which painters exist follows the title's style,
+// exactly as in the straight renderer.
+class _BentGlyph {
+  // The cluster's letters in the title's colour.
+  final TextPainter main;
+
+  // Shadow style only: the cluster's letters in dark glass,
+  // painted first and shifted down-right.
+  final TextPainter? shadow;
+
+  // Outline style only: the cluster's letters as a dark fill…
+  final TextPainter? outlineFill;
+
+  // …and as a coloured stroke over that fill.
+  final TextPainter? outlineStroke;
+
+  _BentGlyph({
+    required this.main,
+    this.shadow,
+    this.outlineFill,
+    this.outlineStroke,
+  });
+
+  // This cluster's advance: its laid-out letters' width.
+  double get width => main.width;
+
+  // Releases every painter this cluster holds.
+  void dispose() {
+    main.dispose();
+    shadow?.dispose();
+    outlineFill?.dispose();
+    outlineStroke?.dispose();
   }
 }
