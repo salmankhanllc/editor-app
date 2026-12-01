@@ -11,6 +11,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:editor/models/audio_settings.dart';
+import 'package:editor/models/background_settings.dart';
 import 'package:editor/models/clip.dart';
 import 'package:editor/models/clip_effect.dart';
 import 'package:editor/models/project.dart';
@@ -55,6 +56,11 @@ void main() {
         color: TitleColor.yellow,
         style: TitleStyle.solidBar,
         timing: TitleTiming.first5s,
+        animation: TitleAnimation.typewriter,
+      ),
+      background: const BackgroundSettings(
+        fill: BackgroundFill.blur,
+        colour: BackgroundColour.blue,
       ),
       audio: const AudioSettings(
         musicPath: '/music/song.mp3',
@@ -130,6 +136,11 @@ void main() {
       expect(restored.audio.musicFadeOut, isTrue);
       expect(restored.sticker.badge, StickerBadge.subscribe);
       expect(restored.sticker.hasSticker, isTrue);
+      // And wave 4's fields: the title's animation and the
+      // project's background fill + swatch.
+      expect(restored.title.animation, TitleAnimation.typewriter);
+      expect(restored.background.fill, BackgroundFill.blur);
+      expect(restored.background.colour, BackgroundColour.blue);
     });
 
     test('a save from before the library wave loads with defaults',
@@ -141,6 +152,10 @@ void main() {
       // project saved by the previous version keeps working.
       final oldSave = fullyLoadedProject().toJson();
       oldSave.remove('sticker');
+      // Wave 4's keys go too: no project 'background', no title
+      // 'animation' — the load must default both.
+      oldSave.remove('background');
+      (oldSave['title'] as Map<String, dynamic>).remove('animation');
       (oldSave['filter'] as Map<String, dynamic>)
         ..remove('intensity')
         ..remove('sharpen')
@@ -159,6 +174,9 @@ void main() {
       expect(restored.filter.warmth, 0);
       expect(restored.audio.musicFadeIn, isFalse);
       expect(restored.audio.musicFadeOut, isFalse);
+      // Wave 4's fields default: black background, no animation.
+      expect(restored.background.fill, BackgroundFill.black);
+      expect(restored.title.animation, TitleAnimation.none);
       // The old fields survive untouched.
       expect(restored.filter.preset, VideoFilterPreset.sepia);
       expect(restored.title.text, 'My Holiday');
@@ -192,6 +210,71 @@ void main() {
       // The fresh-install shape: no clips, all defaults.
       final restored = Project.fromJson(Project.empty().toJson());
       expect(restored.toJson(), Project.empty().toJson());
+    });
+  });
+
+  group('wave 4 models', () {
+    test('typewriter prefixes grow one character at a time', () {
+      // Plain ASCII: one prefix per letter, each one longer.
+      const title = TitleSettings(text: 'ABCD');
+      expect(title.typewriterPrefixes, ['A', 'AB', 'ABC', 'ABCD']);
+    });
+
+    test('typewriter prefixes never split an emoji or an accent', () {
+      // 'é' written as e + combining accent is ONE perceived
+      // character, and so is the fire emoji: two prefixes total,
+      // the first already the whole accented letter.
+      const title = TitleSettings(text: 'é🔥');
+      expect(title.typewriterPrefixes, ['é', 'é🔥']);
+    });
+
+    test('the typewriter step is the typing pace for a short title',
+        () {
+      // 4 characters, whole-video window: the natural 0.09s pace
+      // fits easily, so it is used unchanged.
+      const title = TitleSettings(text: 'ABCD');
+      expect(title.typewriterStep,
+          const Duration(milliseconds: 90));
+    });
+
+    test('the typewriter step shrinks so typing fits its window',
+        () {
+      // 100 characters in the first-3s window: 2.7s of typing
+      // budget → 27ms per character, not the 90ms pace (which
+      // would need 9 seconds and be cut off mid-word).
+      final title = TitleSettings(
+        text: 'x' * 100,
+        timing: TitleTiming.first3s,
+      );
+      expect(title.typewriterStep,
+          const Duration(milliseconds: 27));
+      // And the whole typing fits the window with room to spare.
+      expect(
+        title.typewriterStep * 100,
+        lessThan(const Duration(seconds: 3)),
+      );
+    });
+
+    test('an empty title has no prefixes and no step', () {
+      const title = TitleSettings();
+      expect(title.typewriterPrefixes, isEmpty);
+      expect(title.typewriterStep, Duration.zero);
+    });
+
+    test('background colours format as ffmpeg pad colours', () {
+      // 0xRRGGBB, uppercase, alpha dropped.
+      expect(BackgroundColour.white.ffmpegColour, '0xFFFFFF');
+      expect(BackgroundColour.yellow.ffmpegColour, '0xFFEB3B');
+      expect(BackgroundColour.blue.ffmpegColour, '0x1E88E5');
+    });
+
+    test('a damaged background name falls back to the defaults', () {
+      // Unknown enum names in a save load as black + white.
+      final restored = BackgroundSettings.fromJson(
+        const {'fill': 'sparkles', 'colour': 'invisible'},
+      );
+      expect(restored.fill, BackgroundFill.black);
+      expect(restored.colour, BackgroundColour.white);
     });
   });
 
