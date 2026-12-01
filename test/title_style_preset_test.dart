@@ -1,5 +1,5 @@
 // title_style_preset_test.dart — the built-in Title Styles are
-// DATA with a contract: six recipes, honest names, every field
+// DATA with a contract: seven recipes, honest names, every field
 // the value the panel's tiles promise; applying one replaces
 // exactly the six recipe fields (one undo step) and leaves the
 // words, position, timing and bend alone. Plus the Bend field's
@@ -12,7 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('the built-in Title Styles', () {
-    test('six recipes, in the order the tiles show them', () {
+    test('seven recipes, in the order the tiles show them', () {
       expect(
         titleStylePresets.map((p) => p.name).toList(),
         [
@@ -22,6 +22,7 @@ void main() {
           'Soft Vlog',
           'Outline Pop',
           'Bar Dark',
+          'Clipper',
         ],
       );
     });
@@ -86,6 +87,16 @@ void main() {
       expect(dark.letterSpacing, 4);
       expect(dark.allCaps, isTrue);
       expect(dark.animation, TitleAnimation.none);
+
+      // Clipper (wave 67): the GTA6 hook heading — its own
+      // style, white, large, untracked, capitals, no entrance.
+      final clipper = byName('Clipper');
+      expect(clipper.style, TitleStyle.clipper);
+      expect(clipper.color, TitleColor.white);
+      expect(clipper.size, TitleSize.large);
+      expect(clipper.letterSpacing, 0);
+      expect(clipper.allCaps, isTrue);
+      expect(clipper.animation, TitleAnimation.none);
     });
 
     test('applyTo replaces the recipe fields and nothing else', () {
