@@ -5,8 +5,11 @@
 //   * autoSave — whether the open project is written back to the
 //     phone after every edit, so it can resume next launch (the
 //     Settings wave: the user may turn the auto-save off).
-//   * accentArgb — the theme's seed colour; the whole app's theme
-//     grows from this one colour (the Settings wave: Appearance).
+//   * accentArgb — the SHELL theme's accent colour; the shell's
+//     highlights grow from this one colour (the Settings wave:
+//     Appearance). Since wave 28 the accent tints the shell
+//     only — the editor's theme is fixed to the design cyan
+//     (see app_theme.dart's accent-scoping note).
 //
 // Chosen in the Settings screen, saved in the same key-value store
 // as the accounts, and read once at app start (main.dart).
@@ -19,30 +22,34 @@
 //
 // The fallbacks are the app's own long-standing defaults, identical
 // to the Project constructor's: 9:16, 1080p, auto-save ON, and the
-// app's original green accent. A fresh install (or a damaged stored
-// value) therefore behaves exactly as the app always has.
+// design cyan accent (the default since the wave-28 redesign; it
+// was the original green before that). A fresh install (or a
+// damaged stored value) therefore behaves exactly as the app
+// always has.
 
 import '../account/key_value_store.dart';
 import '../models/project.dart';
 
 // One accent colour the user can pick in Settings → Appearance:
-// a plain-words name (what the screen shows) and the seed colour
-// value (ARGB) the theme is built from.
+// a plain-words name (what the screen shows) and the colour
+// value (ARGB) the shell theme's highlights are built from.
 class AccentOption {
   // The colour's name, the way the Settings screen says it.
   final String name;
 
-  // The seed colour as an ARGB integer (e.g. 0xFF2EE6A8).
+  // The accent colour as an ARGB integer (e.g. 0xFF00D9C5).
   final int argb;
 
   const AccentOption(this.name, this.argb);
 }
 
 // The accent colours on offer, in the order the Appearance section
-// shows them. The first one is the app's original green — picking
-// it is "back to how the app always looked".
+// shows them. The first one is the design cyan — the wave-28
+// redesign's own accent, and the app's default; the rest are the
+// long-standing alternatives. (The pre-redesign green left the
+// list when cyan took its place as the default.)
 const List<AccentOption> accentOptions = [
-  AccentOption('Green', 0xFF2EE6A8),
+  AccentOption('Cyan', 0xFF00D9C5),
   AccentOption('Blue', 0xFF64B5F6),
   AccentOption('Purple', 0xFFBA68C8),
   AccentOption('Pink', 0xFFF48FB1),
@@ -63,7 +70,9 @@ class EditorDefaults {
   // written, and the next launch starts fresh).
   final bool autoSave;
 
-  // The theme seed colour, as an ARGB integer (see accentOptions).
+  // The shell accent colour, as an ARGB integer (see
+  // accentOptions). Tints shell highlights only — the editor's
+  // theme is fixed cyan (wave 28).
   final int accentArgb;
 
   const EditorDefaults({
@@ -73,9 +82,11 @@ class EditorDefaults {
     this.accentArgb = defaultAccentArgb,
   });
 
-  // The app's original accent: the green the theme has used since
-  // v1.0, and the first entry of accentOptions.
-  static const int defaultAccentArgb = 0xFF2EE6A8;
+  // The app's default accent: the design cyan of the wave-28
+  // redesign, and the first entry of accentOptions. (Before the
+  // redesign the default was the original green, 0xFF2EE6A8; a
+  // stored pick of any colour is still honoured as-is.)
+  static const int defaultAccentArgb = 0xFF00D9C5;
 
   // The fallback set: the Project constructor's own defaults, the
   // auto-save on, and the original accent.
