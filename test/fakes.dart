@@ -43,6 +43,11 @@
 // to), so the find → confirm → cut flow runs without a real file
 // ever being listened to.
 //
+// FakeMomentFinder hands the Audio panel's Loud moments
+// section a canned per-second loudness series (and records
+// what it was asked to listen to), so the find → list → trim
+// flow runs without a real file ever being listened to.
+//
 // FakeNoiseFloorMeasurer hands the Audio panel's Noise Fix
 // section a canned noise floor (and records what it was asked to
 // listen to), so the measure → store flow runs without a real
@@ -69,15 +74,29 @@
 // facts about it — real, because the project library drops
 // clips whose files are gone, so a made-up path would silently
 // empty the created project.
+//
+// FakeClipperSource (wave 63) answers the Clipper door's
+// fetch with canned video facts (or a canned failure) and
+// "downloads" by writing a real dummy file into a temp
+// folder — real for the same library reason as the photo-
+// to-video fake. Its downloads can be made to hang (so a
+// test can watch the progress state and press Cancel), to
+// fail with a canned error, or to finish at once.
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:editor/account/key_value_store.dart';
+import 'package:editor/clipper/clipper_source.dart';
+import 'package:editor/engine/caption_recognizer.dart';
 import 'package:editor/engine/collage_preview_service.dart';
 import 'package:editor/engine/ffmpeg_runner.dart';
 import 'package:editor/engine/filter_preview_service.dart';
 import 'package:editor/engine/frame_save_service.dart';
+import 'package:editor/engine/layout_service.dart';
+import 'package:editor/models/facecam_box.dart';
 import 'package:editor/engine/media_probe.dart';
+import 'package:editor/engine/moment_finder.dart';
 import 'package:editor/engine/photo_preview_service.dart';
 import 'package:editor/engine/scope_service.dart';
 import 'package:editor/engine/noise_floor.dart';
@@ -404,6 +423,132 @@ class FakeSilenceFinder implements SilenceFinder {
   }
 }
 
+// A CaptionRecognizer that never listens to anything
+// (wave 68): it answers the same canned segments for every
+// window and records each ask, so a widget test can prove
+// the Auto captions sheet asked about the right window in
+// the right language and then stored the grouped cues.
+// Pass [error] to make the ask fail with that error instead
+// (the sheet's failure path), and [waitForCancel] to make
+// the ask hang until cancel() is called — it then throws
+// the 'cancelled' exception, the way the real listener
+// answers a cancel (the sheet's cancel path). [progress]
+// is reported through the ask's onProgress before it
+// answers, in order.
+class FakeCaptionRecognizer implements CaptionRecognizer {
+  FakeCaptionRecognizer({
+    this.segments = const [],
+    this.error,
+    this.progress = const [],
+    this.waitForCancel = false,
+  });
+
+  // The segments handed back for any window.
+  final List<RecognizedSegment> segments;
+
+  // When set, recognize() throws this instead of answering.
+  final Object? error;
+
+  // The progress fractions reported before answering.
+  final List<double> progress;
+
+  // When true, recognize() waits until cancel() is called
+  // and then throws the 'cancelled' exception.
+  final bool waitForCancel;
+
+  // Every (path, windowStart, windowLength, language) this
+  // recogniser was asked about, in order.
+  final List<(String, Duration, Duration, CaptionLanguage)> asks = [];
+
+  // How many times cancel() was called.
+  int cancelCalls = 0;
+
+  // The completer a waitForCancel ask hangs on; cancel()
+  // completes it with the 'cancelled' exception.
+  Completer<List<RecognizedSegment>>? _pending;
+
+  @override
+  Future<List<RecognizedSegment>> recognize({
+    required String sourcePath,
+    required Duration windowStart,
+    required Duration windowLength,
+    required CaptionLanguage language,
+    void Function(double progress)? onProgress,
+  }) async {
+    // Remember the ask for the test's assertions.
+    asks.add((sourcePath, windowStart, windowLength, language));
+    // Report the canned progress, in order.
+    for (final fraction in progress) {
+      onProgress?.call(fraction);
+    }
+    // The hanging ask: completes only through cancel().
+    if (waitForCancel) {
+      // The completer this ask waits on.
+      final pending = Completer<List<RecognizedSegment>>();
+      _pending = pending;
+      return pending.future;
+    }
+    // The canned failure, when the test asked for one.
+    final failure = error;
+    if (failure != null) throw failure;
+    return segments;
+  }
+
+  @override
+  void cancel() {
+    // Remember the call for the test's assertions.
+    cancelCalls++;
+    // A hanging ask answers as cancelled (the real
+    // listener's own answer to a cancel).
+    final pending = _pending;
+    if (pending != null && !pending.isCompleted) {
+      pending.completeError(
+        const CaptionRecognitionException(
+          'cancelled',
+          'Listening was cancelled — your captions were not changed.',
+        ),
+      );
+    }
+    _pending = null;
+  }
+}
+
+// A MomentFinder that never listens to anything: it answers
+// the same canned per-second loudness series for every window
+// and records each ask, so a widget test can prove the panel
+// asked about the right window and then drive the find →
+// list → trim flow (the panel runs the REAL peak picker over
+// the canned series, so the moments a test sees are the
+// picker's own). Pass [error] to make the ask fail with that
+// error instead (the panel's failure path).
+class FakeMomentFinder implements MomentFinder {
+  FakeMomentFinder({this.series = const [], this.error});
+
+  // The per-second loudness series handed back for any window.
+  final List<double> series;
+
+  // When set, measure() throws this instead of answering.
+  final Object? error;
+
+  // Every (path, start, duration) this finder was asked about,
+  // in order.
+  final List<(String, Duration, Duration)> asks = [];
+
+  @override
+  Future<List<double>> measure(
+    String path, {
+    required Duration start,
+    required Duration duration,
+  }) async {
+    // Remember the ask for the test's assertions.
+    asks.add((path, start, duration));
+    // The canned failure, when the test asked for one.
+    final failure = error;
+    if (failure != null) throw failure;
+    return series;
+  }
+}
+
 // A NoiseFloorMeasurer that never listens to anything: it
 // answers the same canned floor for every window and records
 // each ask, so a widget test can prove the panel asked about
@@ -592,6 +737,53 @@ class FakeCollagePreviewService implements CollagePreviewService {
   }
 }
 
+// A ClipLayoutService that never bakes anything real
+// (wave 67): it writes a small dummy file into [dir] and
+// answers the canned tall facts — or, when [failure] is set,
+// throws it as a LayoutException, the way the real service
+// refuses. Every ask is recorded for assertions.
+class FakeClipLayoutService implements ClipLayoutService {
+  FakeClipLayoutService(this.dir, {this.failure});
+
+  // The folder the dummy bakes are written into.
+  final Directory dir;
+
+  // When set, every bake throws a LayoutException with this
+  // message instead of baking (a named refusal, e.g. the
+  // already-tall words).
+  final String? failure;
+
+  // Every (sourcePath, box) this service was asked to bake,
+  // in order.
+  final List<(String, FacecamBox)> asks = [];
+
+  @override
+  Future<LayoutResult> bake({
+    required String sourcePath,
+    required int sourceWidth,
+    required int sourceHeight,
+    required Duration sourceDuration,
+    required FacecamBox box,
+  }) async {
+    // Remember the ask for the test's assertions.
+    asks.add((sourcePath, box));
+    // The planted refusal, when one is set.
+    if (failure != null) throw LayoutException(failure!);
+    // The dummy bake: a real file with a few bytes.
+    final file = File(
+        '${dir.path}/layout_fake_${asks.length}.mp4');
+    await file.writeAsBytes(const [1, 2, 3]);
+    // The canned facts: the tall frame, the asked length.
+    return LayoutResult(
+      filePath: file.path,
+      width: 1080,
+      height: 1920,
+      duration: sourceDuration,
+      hasAudio: true,
+    );
+  }
+}
+
 // A PhotoToVideoService that never renders anything real: it
 // writes a small dummy file into [dir] (named from the photo,
 // like the real service names its renders) and answers the
@@ -737,5 +929,405 @@ class FakePhotoEditShareService implements PhotoEditShareService {
     } catch (_) {
       return null;
     }
+  }
+}
+
+// The canned Clipper facts a FakeClipperSource fetch answers
+// with (unless the test plants its own): a 12:34 stream
+// whose one quality is a single-file 1280×720 MP4 of about
+// 10 MB (wave 66's option shape over wave 63's facts). The
+// thumbnail URL is deliberately unroutable (example.invalid)
+// so widget tests exercise the card's picture fallback and
+// no test ever touches the network.
+ClipperVideoInfo fakeClipperInfo(String videoId) {
+  return ClipperVideoInfo(
+    videoId: videoId,
+    title: 'Fake Stream Title',
+    author: 'Fake Channel',
+    duration: const Duration(minutes: 12, seconds: 34),
+    thumbnailUrl: 'https://example.invalid/thumb.jpg',
+    options: const [
+      // The one quality: a muxed (single-file) 720p MP4.
+      ClipperQualityOption(
+        width: 1280,
+        height: 720,
+        container: 'mp4',
+        sizeBytes: 10 * 1024 * 1024,
+        videoPart: ClipperStreamCandidate(
+          kind: ClipperStreamKind.muxed,
+          width: 1280,
+          height: 720,
+          sizeBytes: 10 * 1024 * 1024,
+          container: 'mp4',
+          videoCodec: 'avc1.64001f',
+          audioCodec: 'mp4a.40.2',
+        ),
+      ),
+    ],
+  );
+}
+
+// The wave-66 canned facts: a fetch offering THREE
+// qualities — a 1080p MP4 PAIR (a 190 MB picture part and
+// a 10 MB sound part, 200 MB in all), a 720p single-file
+// MP4 of 45 MB, and a 360p single-file WebM of 12 MB — so
+// the picker's rows, the default (the tallest), the
+// retargeting and the pair's merge phase can all be
+// exercised without the network.
+ClipperVideoInfo fakeClipperQualityInfo(String videoId) {
+  return ClipperVideoInfo(
+    videoId: videoId,
+    title: 'Fake Stream Title',
+    author: 'Fake Channel',
+    duration: const Duration(minutes: 12, seconds: 34),
+    thumbnailUrl: 'https://example.invalid/thumb.jpg',
+    options: const [
+      // 1080p: an MP4 pair (picture-only AVC + AAC sound).
+      ClipperQualityOption(
+        width: 1920,
+        height: 1080,
+        container: 'mp4',
+        sizeBytes: 200 * 1024 * 1024,
+        videoPart: ClipperStreamCandidate(
+          kind: ClipperStreamKind.videoOnly,
+          width: 1920,
+          height: 1080,
+          sizeBytes: 190 * 1024 * 1024,
+          container: 'mp4',
+          videoCodec: 'avc1.640028',
+          bitrateBps: 2500000,
+        ),
+        audioPart: ClipperStreamCandidate(
+          kind: ClipperStreamKind.audioOnly,
+          width: 0,
+          height: 0,
+          sizeBytes: 10 * 1024 * 1024,
+          container: 'mp4',
+          audioCodec: 'mp4a.40.2',
+          bitrateBps: 128000,
+          isDefaultAudio: true,
+        ),
+      ),
+      // 720p: a single-file MP4.
+      ClipperQualityOption(
+        width: 1280,
+        height: 720,
+        container: 'mp4',
+        sizeBytes: 45 * 1024 * 1024,
+        videoPart: ClipperStreamCandidate(
+          kind: ClipperStreamKind.muxed,
+          width: 1280,
+          height: 720,
+          sizeBytes: 45 * 1024 * 1024,
+          container: 'mp4',
+          videoCodec: 'avc1.64001f',
+          audioCodec: 'mp4a.40.2',
+        ),
+      ),
+      // 360p: a single-file WebM.
+      ClipperQualityOption(
+        width: 640,
+        height: 360,
+        container: 'webm',
+        sizeBytes: 12 * 1024 * 1024,
+        videoPart: ClipperStreamCandidate(
+          kind: ClipperStreamKind.muxed,
+          width: 640,
+          height: 360,
+          sizeBytes: 12 * 1024 * 1024,
+          container: 'webm',
+          videoCodec: 'vp09.00.31.08',
+          audioCodec: 'opus',
+        ),
+      ),
+    ],
+  );
+}
+
+// A ClipperSource that never touches the network (wave 63):
+// fetchInfo answers the canned facts (or throws the planted
+// failure), and startDownload hands back a
+// FakeClipperDownload that writes a real dummy file into
+// [dir] — real, because the project library drops clips
+// whose files are gone (the photo-to-video fake's lesson).
+// Wave 66: the download takes the picked quality option,
+// and a pair option runs the pair's course — part files
+// written, the merging stage, parts removed — so the
+// screen's pair flow is exercised end to end.
+class FakeClipperSource implements ClipperSource {
+  FakeClipperSource(this.dir);
+
+  // The folder the dummy downloads are written into.
+  final Directory dir;
+
+  // The facts the next fetch answers with (the canned ones
+  // when null). A test may plant its own to vary the card.
+  ClipperVideoInfo? info;
+
+  // When set, fetchInfo throws this instead of answering.
+  ClipperException? fetchError;
+
+  // When set, every download fails with this.
+  ClipperException? downloadError;
+
+  // When set, a pair download's merge fails with this
+  // (wave 66): the parts are removed and no file lands.
+  ClipperException? mergeError;
+
+  // When true, downloads neither finish nor fail on their
+  // own: they end only through cancel() (or the test calling
+  // the download's succeed()). For the progress/cancel tests.
+  bool downloadsHang = false;
+
+  // When true, a pair download writes its picture part and
+  // a PARTIAL sound part, reports 60%, then hangs: only
+  // cancel() ends it (wave 66, for the cleanup test).
+  bool hangDuringAudioPart = false;
+
+  // When true, a pair download lands both parts and stands
+  // in its merging stage until the test calls the
+  // download's succeed() (or cancel()) (wave 66).
+  bool hangDuringMerge = false;
+
+  // Every video id this source was asked to fetch, in order.
+  final List<String> fetchedIds = [];
+
+  // Every download this source started, in order.
+  final List<FakeClipperDownload> downloads = [];
+
+  @override
+  Future<ClipperVideoInfo> fetchInfo(String videoId) async {
+    // Remember the ask for the test's assertions.
+    fetchedIds.add(videoId);
+    // A planted failure wins over the canned facts.
+    final error = fetchError;
+    if (error != null) throw error;
+    return info ?? fakeClipperInfo(videoId);
+  }
+
+  @override
+  ClipperDownload startDownload(
+    ClipperVideoInfo info,
+    ClipperQualityOption option,
+  ) {
+    // The download task, remembered for the test (with the
+    // option it was started for, so a test can prove the
+    // picker retargeted the download).
+    final download = FakeClipperDownload(this, info, option);
+    downloads.add(download);
+    return download;
+  }
+}
+
+// One FakeClipperSource download (see ClipperDownload for
+// the contract). A single-file option reports a halfway
+// fraction, then either finishes by writing its dummy file,
+// fails with the source's planted error, or — when the
+// source's downloadsHang stands — waits for cancel() /
+// succeed(). A pair option (wave 66) writes its two part
+// files with combined fractions, turns to its merging
+// stage, removes the parts and lands the joined dummy
+// file — with the source's hangDuringAudioPart /
+// hangDuringMerge / mergeError steering the course.
+class FakeClipperDownload implements ClipperDownload {
+  FakeClipperDownload(this._source, this._info, this.option) {
+    // Start on the next microtask, so the screen's awaits
+    // are attached before anything can land.
+    scheduleMicrotask(_start);
+  }
+
+  // The source whose planted outcomes steer this download.
+  final FakeClipperSource _source;
+
+  // The fetched video being "downloaded".
+  final ClipperVideoInfo _info;
+
+  // The quality option this download was started for (the
+  // test reads it to prove the picker retargeted).
+  final ClipperQualityOption option;
+
+  // Progress events, closed when the download ends.
+  final StreamController<double?> _progress = StreamController<double?>();
+
+  // Stage events, closed when the download ends.
+  final StreamController<ClipperDownloadStage> _stage =
+      StreamController<ClipperDownloadStage>();
+
+  // The stage the download currently stands in.
+  ClipperDownloadStage currentStage = ClipperDownloadStage.downloading;
+
+  // The part files this download wrote, in order (a pair
+  // only): kept after they are removed, so a test can
+  // prove the cleanup by their absence from the disk.
+  final List<String> writtenPartPaths = [];
+
+  // The result the screen awaits.
+  final Completer<File> _result = Completer<File>();
+
+  // True once cancel() was called (the test can assert the
+  // screen's Cancel really reached the download).
+  bool cancelled = false;
+
+  // True once the download has ended in any way.
+  bool ended = false;
+
+  @override
+  Stream<double?> get progress => _progress.stream;
+
+  @override
+  Stream<ClipperDownloadStage> get stage => _stage.stream;
+
+  @override
+  Future<File> get result => _result.future;
+
+  // The automatic course: a planted failure first; then a
+  // pair takes the pair's course and a single file the
+  // single course (see the class note).
+  Future<void> _start() async {
+    if (ended) return;
+    // Every download starts in its downloading stage.
+    _setStage(ClipperDownloadStage.downloading);
+    // A planted failure ends the download with it.
+    final error = _source.downloadError;
+    if (error != null) {
+      ended = true;
+      await _closeStreams();
+      _result.completeError(error);
+      return;
+    }
+    if (option.isPair) {
+      await _startPair();
+      return;
+    }
+    // The single-file course: a halfway fraction, then a
+    // hang if asked, or success.
+    _progress.add(0.5);
+    if (_source.downloadsHang) return;
+    await succeed();
+  }
+
+  // The pair's course (wave 66): the picture part lands
+  // (30% of the combined whole), the sound part lands
+  // (80%), the stage turns to merging, and the merge
+  // finishes the download — unless a planted hang or the
+  // merge failure steers it elsewhere.
+  Future<void> _startPair() async {
+    // The picture part lands: a real dummy part file.
+    await _writePart('video', 'mp4', const [1, 2, 3]);
+    _progress.add(0.3);
+    if (_source.hangDuringAudioPart) {
+      // A PARTIAL sound part, the combined 60%, then the
+      // hang: only cancel() ends this download now.
+      await _writePart('audio', 'm4a', const [1]);
+      _progress.add(0.6);
+      return;
+    }
+    // The sound part lands whole.
+    await _writePart('audio', 'm4a', const [4, 5, 6]);
+    _progress.add(0.8);
+    // Both parts in: the merging stage.
+    _setStage(ClipperDownloadStage.merging);
+    // A planted merge failure: the parts are removed, no
+    // file lands, and the failure is the outcome.
+    final mergeError = _source.mergeError;
+    if (mergeError != null) {
+      ended = true;
+      await _deleteParts();
+      await _closeStreams();
+      _result.completeError(mergeError);
+      return;
+    }
+    // A planted merge hang: succeed() (or cancel()) ends it.
+    if (_source.hangDuringMerge) return;
+    await _finishMerge();
+  }
+
+  // Stands the download in [stage], on the field and the
+  // stream alike.
+  void _setStage(ClipperDownloadStage stage) {
+    currentStage = stage;
+    if (!_stage.isClosed) _stage.add(stage);
+  }
+
+  // Writes one dummy part file and remembers its path for
+  // the cleanup (and the tests' absence checks).
+  Future<void> _writePart(String kind, String ext, List<int> bytes) async {
+    // The part's path, named from the video id.
+    final path = '${_source.dir.path}/${_info.videoId}_fake.$kind.$ext';
+    await File(path).writeAsBytes(bytes);
+    writtenPartPaths.add(path);
+  }
+
+  // Removes every part file this download wrote (the real
+  // source's habit: a merge — done, failed or cancelled —
+  // leaves no parts behind).
+  Future<void> _deleteParts() async {
+    for (final path in writtenPartPaths) {
+      // The part file, removed when it stands.
+      final file = File(path);
+      if (await file.exists()) await file.delete();
+    }
+  }
+
+  // The merge's success: the parts go away and the joined
+  // dummy file lands as the result.
+  Future<void> _finishMerge() async {
+    if (ended) return;
+    ended = true;
+    await _deleteParts();
+    _progress.add(1.0);
+    await _closeStreams();
+    // The joined file: a few bytes standing in for it,
+    // under the option's own finished extension.
+    final file = File(
+        '${_source.dir.path}/${_info.videoId}_fake.${option.fileExtension}');
+    await file.writeAsBytes(const [1, 2, 3]);
+    _result.complete(file);
+  }
+
+  // Closes the progress and stage streams.
+  Future<void> _closeStreams() async {
+    await _progress.close();
+    await _stage.close();
+  }
+
+  // Finishes the download the successful way: for a pair
+  // standing in its merge, the merge finishes (parts
+  // removed, joined file landed); otherwise the dummy
+  // file is written directly, named from the video id the
+  // way the real source names it.
+  Future<void> succeed() async {
+    if (ended) return;
+    // A pair in its merge finishes AS a merge.
+    if (option.isPair && currentStage == ClipperDownloadStage.merging) {
+      await _finishMerge();
+      return;
+    }
+    ended = true;
+    _progress.add(1.0);
+    await _closeStreams();
+    // The dummy file: a few bytes standing in for the video,
+    // under the option's own finished extension.
+    final file = File(
+        '${_source.dir.path}/${_info.videoId}_fake.${option.fileExtension}');
+    await file.writeAsBytes(const [1, 2, 3]);
+    _result.complete(file);
+  }
+
+  @override
+  Future<void> cancel() async {
+    // Already ended: nothing to do (the real one's habit).
+    if (ended) return;
+    cancelled = true;
+    ended = true;
+    // A cancelled pair leaves no parts behind.
+    await _deleteParts();
+    await _closeStreams();
+    _result.completeError(
+      const ClipperException(
+        ClipperErrorKind.cancelled,
+        'Download cancelled.',
+      ),
+    );
   }
 }
