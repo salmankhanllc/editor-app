@@ -66,7 +66,7 @@ class LegalScreen extends StatelessWidget {
             trailing: const Icon(Icons.chevron_right),
             onTap: () => showLicensePage(
               context: context,
-              applicationName: 'Editor',
+              applicationName: 'Cutroom',
               applicationVersion: versionLabel,
             ),
           ),
@@ -85,7 +85,7 @@ class TermsScreen extends StatelessWidget {
     return const _LegalTextScreen(
       title: 'Terms of Service',
       paragraphs: [
-        'Editor is a video editing app that runs on your phone. '
+        'Cutroom is a video editing app that runs on your phone. '
             'By using it, you agree to these terms.',
         'The app is provided as-is. We work hard to keep it '
             'working well, but we cannot promise it will never '
