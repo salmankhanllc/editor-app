@@ -99,12 +99,71 @@
 //                                panel open, a Medium white
 //                                border standing on the
 //                                preview (wave 62).
+//   wave-63-clipper.png        — the Clipper screen's
+//                                confirm card over the fake
+//                                source's fetched stream:
+//                                picture, title, length and
+//                                the exact file to download
+//                                (wave 63).
+//   wave-64-loud-moments.png   — the Audio panel's Loud
+//                                moments list after a scan:
+//                                two moments standing with
+//                                their starts, lengths and
+//                                heights over the clip's
+//                                usual loudness (wave 64).
+//   wave-65-clipper-pro.png    — the Clipper screen in
+//                                its professional dress:
+//                                branded header, filled
+//                                link field with Paste,
+//                                the elevated confirm card
+//                                with its duration badge,
+//                                play badge, channel avatar
+//                                and spec chips (wave 65).
+//   wave-66-clipper-quality.png — the Clipper confirm
+//                                card's quality picker:
+//                                the 1080p MP4 pair standing
+//                                selected (the tallest) over
+//                                the 720p and 360p rows,
+//                                the spec chips speaking for
+//                                the pair (wave 66).
+//   wave-67-layout.png         — the Layout setup sheet
+//                                over the Trim panel: the
+//                                clip's frame with the yellow
+//                                facecam box standing at the
+//                                streamer corner (wave 67).
+//   wave-67-clipper-title.png  — the Text panel with the
+//                                Clipper title style applied:
+//                                its Styles tile renders the
+//                                real heading sample — Anton
+//                                capitals on the bordered
+//                                black box (wave 67).
+//   wave-68-auto-captions.png  — the Auto captions sheet
+//                                over the Captions panel: the
+//                                on-phone promise, the
+//                                selected clip, the language
+//                                picker and Start (wave 68).
+//   wave-68-caption-style.png  — a preview frame wearing a
+//                                Clipper caption: the real
+//                                renderer's PNG — Montserrat
+//                                Black capitals, white with a
+//                                black outline, the spoken
+//                                word yellow (wave 68).
+//   wave-69-export-name.png    — the Export panel's File
+//                                name field holding a typed
+//                                name ("My First Reel") with
+//                                its ".mp4" suffix standing
+//                                outside the text, the
+//                                success line below naming
+//                                the file it saved (wave 69).
 
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:editor/engine/media_probe.dart';
+import 'package:editor/engine/title_png.dart';
 import 'package:editor/main.dart';
+import 'package:editor/ui/clipper_screen.dart';
 import 'package:editor/models/audio_settings.dart';
 import 'package:editor/models/captions.dart';
 import 'package:editor/models/clip.dart';
@@ -163,6 +222,18 @@ Future<void> loadDesignFonts() async {
     inter.addFont(rootBundle.load('assets/fonts/Inter-$weight.ttf'));
   }
   await inter.load();
+  // Anton (wave 67): the Clipper title style's face, so its
+  // Styles-tile sample renders in the real letters.
+  final anton = FontLoader('Anton');
+  anton.addFont(rootBundle.load('assets/fonts/Anton-Regular.ttf'));
+  await anton.load();
+  // Montserrat (wave 68): the Clipper caption style's face,
+  // so its preview-frame capture renders in the real letters.
+  final montserrat = FontLoader('Montserrat');
+  montserrat.addFont(
+    rootBundle.load('assets/fonts/Montserrat-Black.ttf'),
+  );
+  await montserrat.load();
   // Material Icons: the font behind every Icons.* glyph.
   final icons = FontLoader('MaterialIcons');
   icons.addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'));
@@ -2075,4 +2146,678 @@ void main() {
     // Write the review capture.
     await captureApp(tester, 'wave-62-photo-frame.png');
   });
+
+  testWidgets('capture: the Clipper confirm card', (tester) async {
+    // The review phone.
+    useReviewPhone(tester);
+
+    // The whole capture runs inside an HTTP-override zone
+    // that serves the drawn frame for every ask, so the
+    // confirm card's thumbnail paints in the capture (the
+    // test binding's own HTTP answer is an error, which
+    // would leave the card's fallback tile standing
+    // instead; the binding's mock zone shadows a plain
+    // HttpOverrides.global assignment, so the zone is the
+    // way in).
+    await HttpOverrides.runZoned(
+      () async {
+        // The real app over the fake store and media
+        // services, with the fake Clipper source answering
+        // the fetch.
+        final source = FakeClipperSource(shotDir);
+        await tester.pumpWidget(EditorApp(
+          keyValueStore: MemoryKeyValueStore(),
+          thumbnailService: FakeThumbnailService([frameFile]),
+          filterPreviewService: FakeFilterPreviewService(frameFile),
+          clipperSource: source,
+        ));
+        await tester.pumpAndSettle();
+
+        // Open the Clipper door from Home (scrolled into
+        // view first — the door rows stand below the fold).
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('home-clipper')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('home-clipper')));
+        await tester.pumpAndSettle();
+        expect(find.byType(ClipperScreen), findsOneWidget);
+
+        // Paste the stream link and fetch: the confirm
+        // card stands with the fake's facts.
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('clipper-link-field')),
+          'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('clipper-fetch')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('clipper-confirm-card')),
+          findsOneWidget,
+        );
+        expect(find.text('Fake Stream Title'), findsOneWidget);
+        // Wave 65's dress: the length stands on the
+        // thumbnail as its duration badge.
+        expect(
+          find.descendant(
+            of: find.byKey(
+                const ValueKey<String>('clipper-duration-badge')),
+            matching: find.text('12:34'),
+          ),
+          findsOneWidget,
+        );
+        // The thumbnail paints the real-time way (image
+        // codecs need real time, the wave-56 lesson).
+        await letPicturesPaint(tester);
+
+        // Write the review capture.
+        await captureApp(tester, 'wave-63-clipper.png');
+      },
+      createHttpClient: (context) =>
+          _ThumbnailHttpClient(frameFile.readAsBytesSync()),
+    );
+  });
+
+  testWidgets('capture: the Clipper screen in its professional dress',
+      (tester) async {
+    // The review phone.
+    useReviewPhone(tester);
+
+    // The same HTTP-override zone as the wave-63 capture,
+    // so the confirm card's thumbnail paints.
+    await HttpOverrides.runZoned(
+      () async {
+        // The real app over the fake store and media
+        // services, with the fake Clipper source answering
+        // the fetch.
+        final source = FakeClipperSource(shotDir);
+        await tester.pumpWidget(EditorApp(
+          keyValueStore: MemoryKeyValueStore(),
+          thumbnailService: FakeThumbnailService([frameFile]),
+          filterPreviewService: FakeFilterPreviewService(frameFile),
+          clipperSource: source,
+        ));
+        await tester.pumpAndSettle();
+
+        // Open the Clipper door from Home (scrolled into
+        // view first — the door rows stand below the fold).
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('home-clipper')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('home-clipper')));
+        await tester.pumpAndSettle();
+        expect(find.byType(ClipperScreen), findsOneWidget);
+
+        // Paste the stream link and fetch: the confirm
+        // card stands in wave 65's dress — the duration
+        // badge on the thumbnail and the file's facts as
+        // spec chips.
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('clipper-link-field')),
+          'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('clipper-fetch')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('clipper-confirm-card')),
+          findsOneWidget,
+        );
+        expect(find.text('Fake Stream Title'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(
+                const ValueKey<String>('clipper-duration-badge')),
+            matching: find.text('12:34'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('1280 × 720'), findsOneWidget);
+        expect(find.text('MP4'), findsOneWidget);
+        expect(find.text('about 10 MB'), findsOneWidget);
+        // The thumbnail paints the real-time way (image
+        // codecs need real time, the wave-56 lesson).
+        await letPicturesPaint(tester);
+
+        // Write the review capture.
+        await captureApp(tester, 'wave-65-clipper-pro.png');
+      },
+      createHttpClient: (context) =>
+          _ThumbnailHttpClient(frameFile.readAsBytesSync()),
+    );
+  });
+
+  testWidgets('capture: the Clipper quality picker — 1080p '
+      'standing selected', (tester) async {
+    // The review phone.
+    useReviewPhone(tester);
+
+    // The same HTTP-override zone as the other Clipper
+    // captures, so the confirm card's thumbnail paints.
+    await HttpOverrides.runZoned(
+      () async {
+        // The real app over the fake store and media
+        // services, with the fake Clipper source answering
+        // the wave-66 quality facts (a 1080p MP4 pair over
+        // 720p and 360p singles).
+        final source = FakeClipperSource(shotDir)
+          ..info = fakeClipperQualityInfo('dQw4w9WgXcQ');
+        await tester.pumpWidget(EditorApp(
+          keyValueStore: MemoryKeyValueStore(),
+          thumbnailService: FakeThumbnailService([frameFile]),
+          filterPreviewService: FakeFilterPreviewService(frameFile),
+          clipperSource: source,
+        ));
+        await tester.pumpAndSettle();
+
+        // Open the Clipper door from Home (scrolled into
+        // view first — the door rows stand below the fold).
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('home-clipper')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('home-clipper')));
+        await tester.pumpAndSettle();
+        expect(find.byType(ClipperScreen), findsOneWidget);
+
+        // Paste the stream link and fetch: the confirm
+        // card stands with the quality picker under its
+        // chips, the tallest (1080p) standing selected.
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('clipper-link-field')),
+          'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('clipper-fetch')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('clipper-confirm-card')),
+          findsOneWidget,
+        );
+        // The picker stands with all three rows, and the
+        // chips speak for the selected pair.
+        expect(
+          find.byKey(const ValueKey<String>('clipper-quality-picker')),
+          findsOneWidget,
+        );
+        expect(find.text('1080p'), findsOneWidget);
+        expect(find.text('MP4 · about 200 MB'), findsOneWidget);
+        expect(find.text('1920 × 1080'), findsOneWidget);
+        // Bring the picker into the frame for the capture
+        // (the card is tall; the picker stands below the
+        // chips).
+        await tester.ensureVisible(
+          find.byKey(const ValueKey<String>('clipper-quality-picker')),
+        );
+        await tester.pumpAndSettle();
+        // The thumbnail paints the real-time way (image
+        // codecs need real time, the wave-56 lesson).
+        await letPicturesPaint(tester);
+
+        // Write the review capture.
+        await captureApp(tester, 'wave-66-clipper-quality.png');
+      },
+      createHttpClient: (context) =>
+          _ThumbnailHttpClient(frameFile.readAsBytesSync()),
+    );
+  });
+
+  testWidgets('capture: the Audio panel\u2019s Loud moments '
+      'list — two moments found', (tester) async {
+    useReviewPhone(tester);
+    // A ninety-second clip, scanned by the fake finder: its
+    // canned series sits at -45 dB with a burst at second 12
+    // (-8 dB) and a smaller one at second 55 (-14 dB), so the
+    // panel's real picker lists two moments — [9s, 39s] at
+    // +37 and [52s, 82s] at +31 — and the capture shows the
+    // list standing in the section.
+    final state = EditorState();
+    state.addClips([
+      state.makeClip(
+        sourcePath: '/media/stream.mp4',
+        fileName: 'stream.mp4',
+        sourceDuration: const Duration(seconds: 90),
+        sourceWidth: 1280,
+        sourceHeight: 720,
+      ),
+    ]);
+    // The canned per-second series (ninety values).
+    final series = List<double>.filled(90, -45);
+    series[12] = -8;
+    series[55] = -14;
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            momentFinder: FakeMomentFinder(series: series),
+            // Every file "exists": the open-time
+            // missing-files check must not flag the seeded
+            // clip's made-up path over the capture.
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    await openVideoTool(tester, 'Audio');
+    // Bring the section into view and run its scan.
+    await revealInVideoPanel(
+      tester,
+      'audio-panel-scroll',
+      find.text('Loud moments'),
+    );
+    expect(find.text('Loud moments'), findsOneWidget);
+    await revealInVideoPanel(
+      tester,
+      'audio-panel-scroll',
+      find.text('Find loud moments'),
+    );
+    await tester.tap(find.text('Find loud moments'));
+    await pumpFrames(tester);
+    // The found list stands: the count line and both rows.
+    await revealInVideoPanel(
+      tester,
+      'audio-panel-scroll',
+      find.text('Found 2 loud moments'),
+    );
+    expect(find.text('Found 2 loud moments'), findsOneWidget);
+    expect(
+      find.text('0:09.0 · 30.0s · +37 dB louder than usual'),
+      findsOneWidget,
+    );
+    expect(
+      find.text('0:52.0 · 30.0s · +31 dB louder than usual'),
+      findsOneWidget,
+    );
+    await letImagesDecode(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-64-loud-moments.png');
+  });
+
+  testWidgets('capture: the Layout setup sheet with the '
+      'facecam box standing', (tester) async {
+    useReviewPhone(tester);
+    // A one-clip editor (16:9), the Layout seam faked: the
+    // Trim panel's Layout button opens the setup sheet over
+    // the clip's frame (the fake thumbnails' drawn frame).
+    final state = oneClipState();
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            layoutService: FakeClipLayoutService(shotDir),
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    await openVideoTool(tester, 'Trim');
+    // The Layout row stands low in the panel: scroll it in
+    // and open the sheet (its open awaits the frame, so poll
+    // for the sheet).
+    final layoutButton =
+        find.byKey(const ValueKey<String>('trim-layout'));
+    await revealInVideoPanel(tester, 'trim-panel-scroll', layoutButton);
+    await tester.tap(layoutButton);
+    await pumpUntil(
+      tester,
+      () => found(
+          find.byKey(const ValueKey<String>('trim-layout-sheet'))),
+    );
+    await pumpFrames(tester);
+    // The sheet stands: the frame, the yellow box at the
+    // streamer corner, and its size readout.
+    expect(
+      find.byKey(const ValueKey<String>('trim-layout-box')),
+      findsOneWidget,
+    );
+    expect(find.text('Camera box: 30% wide, 30% tall'), findsOneWidget);
+    // The frame picture paints the real-time way — TWICE
+    // the usual rounds: under a full-suite run's CPU
+    // contention one round left this capture's frame
+    // undecoded (a black stage), and the frame standing
+    // painted is the whole point of the shot.
+    await letPicturesPaint(tester);
+    await letPicturesPaint(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-67-layout.png');
+  });
+
+  testWidgets('capture: the Text panel with the Clipper '
+      'title style applied', (tester) async {
+    useReviewPhone(tester);
+    // A clip whose title is a stream heading with one word
+    // shouted in capitals — the Clipper style's home ground.
+    final state = oneClipState();
+    state.setTitle(const TitleSettings(text: 'CRAZY clutch win'));
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    await openVideoTool(tester, 'Text');
+    // The Styles row: bring the Clipper tile in and tap it —
+    // the recipe applies (one undo step), and its tile shows
+    // the renderer's real sample: Anton capitals on the
+    // bordered black box. (The tile is found by its key: the
+    // Style choices below the row carry a "Clipper" chip of
+    // their own since wave 67, so the bare name matches
+    // twice.) The samples render as real files, so poll for
+    // the tile, then give the pictures real time to paint.
+    final clipperTile =
+        find.byKey(const ValueKey<String>('title-preset-Clipper'));
+    await revealInVideoPanel(tester, 'text-panel-scroll', clipperTile);
+    await tester.tap(clipperTile);
+    await pumpFrames(tester);
+    expect(state.project.title.style, TitleStyle.clipper);
+    // Frame the whole Styles shelf for the capture: scroll
+    // back to its heading, so all seven tiles stand in the
+    // frame — the Clipper tile among them, its sample the
+    // bordered black box.
+    await revealInVideoPanel(
+      tester,
+      'text-panel-scroll',
+      find.text('Styles'),
+    );
+    await letPicturesPaint(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-67-clipper-title.png');
+  });
+
+  // WAVE 68: the Auto captions sheet over the Captions
+  // panel — the on-phone promise, the selected clip, the
+  // language picker with English chosen, and Start.
+  testWidgets('wave 68 auto captions sheet capture', (tester) async {
+    // The review phone.
+    useReviewPhone(tester);
+    // One clip on the timeline, captions untouched.
+    final state = oneClipState();
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService: FakeFilterPreviewService(frameFile),
+            fileExists: (_) => true,
+            captionRecognizer: FakeCaptionRecognizer(),
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    await openVideoTool(tester, 'Captions');
+    // Open the sheet and let it stand.
+    await tester.tap(find.byKey(const ValueKey<String>('captions-auto')));
+    await pumpFrames(tester);
+    await pumpUntil(
+      tester,
+      () => found(
+        find.byKey(const ValueKey<String>('auto-captions-sheet')),
+      ),
+    );
+    await pumpFrames(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-68-auto-captions.png');
+  });
+
+  // WAVE 68: a preview frame wearing a Clipper caption —
+  // the real renderer's PNG (Montserrat Black capitals,
+  // white with a black outline) over the drawn frame, with
+  // the word being spoken standing yellow.
+  testWidgets('wave 68 clipper caption style capture', (tester) async {
+    // The review phone.
+    useReviewPhone(tester);
+    // Render the caption line for real, with its third word
+    // lit — real file work, so it runs inside runAsync.
+    final captionPath = await tester.runAsync(() async {
+      final path = '${shotDir.path}/wave68_caption.png';
+      await TitlePngRenderer().renderCaption(
+        text: 'THIS IS INSANE',
+        size: TitleSize.large,
+        exportWidth: 1080,
+        highlightWord: 2,
+        outputPath: path,
+      );
+      return path;
+    });
+    // The scene: the drawn frame full-bleed (as the preview
+    // would show the clip), the caption PNG standing where
+    // captions stand, low on the frame.
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Scaffold(
+          backgroundColor: const Color(0xFF000000),
+          body: Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned.fill(
+                child: Image.file(frameFile, fit: BoxFit.cover),
+              ),
+              Positioned(
+                left: 24,
+                right: 24,
+                bottom: 150,
+                child: Image.file(File(captionPath!)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await letPicturesPaint(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-68-caption-style.png');
+  });
+
+  // WAVE 69: the Export panel's File name field holding a
+  // user-typed name — the project remembers "My First Reel",
+  // so the field opens with it (the ".mp4" standing as the
+  // suffix, outside the text), and the export the capture
+  // runs lands under exactly that name, its success line
+  // naming the file.
+  testWidgets('capture: the Export panel File name field '
+      'with a typed name', (tester) async {
+    useReviewPhone(tester);
+    // The Gallery channel, mocked for this capture: saves
+    // land with plausible locations, and the name probe
+    // answers "not there" (an empty album).
+    const channel = MethodChannel('editor/media');
+    final messenger = TestDefaultBinaryMessengerBinding
+        .instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'saveToGallery') {
+        final args = call.arguments as Map;
+        return 'Movies/Editor/${args['name']}';
+      }
+      if (call.method == 'galleryNameExists') return false;
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(channel, null),
+    );
+    // A one-clip project whose owner already chose the name
+    // (the remembered words on the project — the field's
+    // pre-fill when the editor opens).
+    final state = oneClipState();
+    state.setExportName('My First Reel');
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            runner: FakeFfmpegRunner(),
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    // Run the export from the header pill: the panel opens
+    // as it runs, and the save lands under the typed name.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('header-export')),
+    );
+    // The flow runs on real futures: poll in real time until
+    // the success line stands.
+    await pumpUntil(
+      tester,
+      () => found(find.text(
+        'Saved as My First Reel.mp4 — look in the album '
+        'Movies/Editor',
+      )),
+    );
+    await pumpFrames(tester);
+    // The field stands at the panel's top, holding the typed
+    // name (no extension in the text — it is the suffix).
+    final field = tester.widget<TextField>(
+      find.byKey(const ValueKey<String>('export-file-name')),
+    );
+    expect(field.controller!.text, 'My First Reel');
+    expect(field.decoration!.suffixText, '.mp4');
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-69-export-name.png');
+  });
+}
+
+// An HTTP client that answers every request with the
+// given PNG bytes (the wave-63 capture's thumbnail): the
+// test binding's built-in HTTP answer is an error page, so
+// without this the confirm card's picture could never
+// paint in a capture. Only the members the image loader
+// touches are real; the rest fall to Fake's noSuchMethod.
+
+// The override's client: every URL opens the one request.
+class _ThumbnailHttpClient extends Fake implements HttpClient {
+  // The bytes the request's response serves.
+  final List<int> bytes;
+
+  _ThumbnailHttpClient(this.bytes);
+
+  // The framework's shared image client is created with
+  // autoUncompress set to false: the setter must exist and
+  // accept, or the client creation itself throws and every
+  // picture falls back.
+  @override
+  bool get autoUncompress => false;
+
+  @override
+  set autoUncompress(bool value) {}
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) async =>
+      _ThumbnailHttpRequest(bytes);
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) async =>
+      _ThumbnailHttpRequest(bytes);
+
+  @override
+  void close({bool force = false}) {}
+}
+
+// The override's request: closing it answers the response.
+class _ThumbnailHttpRequest extends Fake implements HttpClientRequest {
+  // The bytes the response serves.
+  final List<int> bytes;
+
+  _ThumbnailHttpRequest(this.bytes);
+
+  @override
+  HttpHeaders get headers => _ThumbnailHttpHeaders();
+
+  @override
+  Future<HttpClientResponse> close() async =>
+      _ThumbnailHttpResponse(bytes);
+}
+
+// The override's headers: the image loader sets none that
+// matter here, so every write is simply accepted.
+class _ThumbnailHttpHeaders extends Fake implements HttpHeaders {
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {}
+
+  @override
+  void add(String name, Object value, {bool preserveHeaderCase = false}) {}
+}
+
+// The override's response: a 200 stream of the PNG bytes.
+class _ThumbnailHttpResponse extends Fake implements HttpClientResponse {
+  // The bytes this response streams.
+  final List<int> bytes;
+
+  _ThumbnailHttpResponse(this.bytes);
+
+  @override
+  int get statusCode => 200;
+
+  @override
+  int get contentLength => bytes.length;
+
+  @override
+  HttpClientResponseCompressionState get compressionState =>
+      HttpClientResponseCompressionState.notCompressed;
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    return Stream<List<int>>.fromIterable([bytes]).listen(
+      onData,
+      onError: onError,
+      onDone: onDone,
+      cancelOnError: cancelOnError,
+    );
+  }
 }
