@@ -155,6 +155,19 @@
 //                                outside the text, the
 //                                success line below naming
 //                                the file it saved (wave 69).
+//   wave-70-sfx-library.png    — the Sound effects library
+//                                sheet open on the Fun shelf:
+//                                the search field standing,
+//                                the shelf chips, and the
+//                                effects with their lengths
+//                                (wave 70).
+//   hotfix-download-progress.png — the Clipper screen
+//                                mid-download after the
+//                                download hotfix: the bar
+//                                standing at 50% with its
+//                                percentage and the Cancel
+//                                download button under it
+//                                (Dec 2026 hotfix).
 
 import 'dart:async';
 import 'dart:io';
@@ -2725,6 +2738,132 @@ void main() {
 
     // Write the review capture.
     await captureApp(tester, 'wave-69-export-name.png');
+  });
+
+  testWidgets('capture: the Sound effects library open on '
+      'the Fun shelf', (tester) async {
+    useReviewPhone(tester);
+    // A temp folder for the wave-70 fakes' dummy files.
+    final sfxDir =
+        Directory.systemTemp.createTempSync('feature_shot_sfx_');
+    addTearDown(() => sfxDir.delete(recursive: true));
+    // A one-clip project, as the review captures seed it.
+    final state = oneClipState();
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            // The wave-70 seams, faked: nothing renders and
+            // nothing sounds for a capture.
+            sfxService: FakeSfxService(sfxDir),
+            mySoundsStore: FakeMySoundsStore(sfxDir),
+            sfxPreviewPlayerFactory: () => FakeSfxPreviewPlayer(),
+            // Every file "exists": the open-time
+            // missing-files check must not flag the seeded
+            // clip's made-up path over the capture.
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    await openVideoTool(tester, 'Audio');
+    // Bring the section's Browse button into view and open
+    // the library.
+    await revealInVideoPanel(
+      tester,
+      'audio-panel-scroll',
+      find.byKey(const ValueKey<String>('audio-sfx-browse')),
+    );
+    await tester.tap(
+      find.byKey(const ValueKey<String>('audio-sfx-browse')),
+    );
+    await pumpFrames(tester);
+    // The Fun shelf: several effects with their lengths.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('sfx-chip-fun')),
+    );
+    await pumpFrames(tester);
+    expect(find.text('Pop'), findsOneWidget);
+    expect(find.text('Bell Chime'), findsOneWidget);
+    expect(find.text('1.8s'), findsOneWidget);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-70-sfx-library.png');
+  });
+
+  testWidgets('capture: the Clipper screen mid-download — '
+      'progress standing, Cancel standing', (tester) async {
+    // The review phone.
+    useReviewPhone(tester);
+
+    // The same HTTP-override zone as the other Clipper
+    // captures, so the confirm card's thumbnail paints.
+    await HttpOverrides.runZoned(
+      () async {
+        // The real app over the fake Clipper source, whose
+        // download hangs at its halfway fraction: the
+        // screen stands mid-download for the capture, the
+        // state the hotfix's progress and Cancel serve.
+        final source = FakeClipperSource(shotDir)..downloadsHang = true;
+        await tester.pumpWidget(EditorApp(
+          keyValueStore: MemoryKeyValueStore(),
+          thumbnailService: FakeThumbnailService([frameFile]),
+          filterPreviewService: FakeFilterPreviewService(frameFile),
+          clipperSource: source,
+        ));
+        await tester.pumpAndSettle();
+
+        // Open the Clipper door from Home.
+        await tester.ensureVisible(
+          find.byKey(const ValueKey('home-clipper')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('home-clipper')));
+        await tester.pumpAndSettle();
+        expect(find.byType(ClipperScreen), findsOneWidget);
+
+        // Fetch the fake's stream, then start the download.
+        await tester.enterText(
+          find.byKey(const ValueKey<String>('clipper-link-field')),
+          'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('clipper-fetch')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey<String>('clipper-download')),
+          findsOneWidget,
+        );
+        await tester.tap(
+          find.byKey(const ValueKey<String>('clipper-download')),
+        );
+        // Pump (never settle — the download hangs by
+        // design) until the halfway fraction stands.
+        await pumpFrames(tester);
+        expect(find.text('Downloading… 50%'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey<String>('clipper-cancel')),
+          findsOneWidget,
+        );
+        expect(find.text('Cancel download'), findsOneWidget);
+        // The thumbnail paints the real-time way.
+        await letPicturesPaint(tester);
+
+        // Write the review capture.
+        await captureApp(tester, 'hotfix-download-progress.png');
+      },
+      createHttpClient: (context) =>
+          _ThumbnailHttpClient(frameFile.readAsBytesSync()),
+    );
   });
 }
 
