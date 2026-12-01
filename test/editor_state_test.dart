@@ -3,8 +3,11 @@
 // These run against EditorState directly (no UI, no files), using clips
 // built from fake paths — the state never touches the files themselves.
 
+import 'package:editor/models/audio_fix.dart';
+import 'package:editor/models/clip.dart';
 import 'package:editor/models/clip_effect.dart';
 import 'package:editor/models/project.dart';
+import 'package:editor/models/silence_range.dart';
 import 'package:editor/models/sticker_settings.dart';
 import 'package:editor/models/title_settings.dart';
 import 'package:editor/models/transition.dart';
@@ -188,6 +191,70 @@ void main() {
     expect(state.project.totalDuration, const Duration(seconds: 25));
   });
 
+  test('setSpeedCurve and setSpeed are mutually exclusive', () {
+    final state = loadedState();
+    final a = state.project.clips[0]; // a 10-second clip
+
+    // Choosing a curve replaces the plain speed's effect: Hero
+    // Time's pieces sum to the window, so the clip still plays
+    // 10s — but through the curve, not the parked 1x. (Thirds of
+    // a 10s window leave a microsecond of rounding dust in the
+    // sum, so the length is checked to within 2µs.)
+    state.setSpeedCurve(a.id, SpeedCurve.heroTime);
+    expect(state.project.clips[0].speedCurve, SpeedCurve.heroTime);
+    expect(state.project.clips[0].effectiveDuration.inMicroseconds,
+        closeTo(10000000, 2));
+
+    // The constant speed stays parked while the curve rules.
+    expect(state.project.clips[0].speed, 1.0);
+
+    // Picking a plain speed retires the curve in the same step.
+    state.setSpeed(a.id, 2.0);
+    expect(state.project.clips[0].speedCurve, SpeedCurve.none);
+    expect(state.project.clips[0].speed, 2.0);
+    expect(state.project.clips[0].effectiveDuration,
+        const Duration(seconds: 5));
+
+    // Choosing None hands the clip back to its parked speed.
+    state.setSpeedCurve(a.id, SpeedCurve.fastIn);
+    state.setSpeedCurve(a.id, SpeedCurve.none);
+    expect(state.project.clips[0].speedCurve, SpeedCurve.none);
+    expect(state.project.clips[0].speed, 2.0);
+    expect(state.project.clips[0].effectiveDuration,
+        const Duration(seconds: 5));
+  });
+
+  test('splitClip measures its offset through the speed curve', () {
+    final state = loadedState();
+    final a = state.project.clips[0]; // 10 source seconds
+    state.setSpeedCurve(a.id, SpeedCurve.heroTime);
+    // Hero Time over 10s: out 0–1.667 ↔ src 0–3.333 (2x),
+    // out 1.667–8.333 ↔ src 3.333–6.667 (0.5x), then 2x again.
+    // A cut 5 export-seconds in lands at src 3.333 + (5−1.667)·0.5
+    // = 5 source seconds.
+    state.splitClip(a.id, const Duration(seconds: 5));
+    expect(state.project.clips.length, 4);
+    expect(state.project.clips[0].trimLength, const Duration(seconds: 5));
+    expect(state.project.clips[1].trimStart, const Duration(seconds: 5));
+    // Both halves keep the curve.
+    expect(state.project.clips[0].speedCurve, SpeedCurve.heroTime);
+    expect(state.project.clips[1].speedCurve, SpeedCurve.heroTime);
+  });
+
+  test('filter character clamps to 0..1 and undoes', () {
+    final state = loadedState();
+    state.setFilterCharacter(1.4); // past the maximum
+    expect(state.project.filter.character, 1.0);
+    state.setFilterCharacter(-0.2); // below the minimum
+    expect(state.project.filter.character, 0.0);
+    state.setFilterCharacter(0.5);
+    expect(state.project.filter.character, 0.5);
+    // The grade and intensity are untouched by the dose.
+    expect(state.project.filter.preset, VideoFilterPreset.none);
+    state.undo();
+    expect(state.project.filter.character, 0.0);
+  });
+
   test('filter preset is stored on the project and undone like any edit',
       () {
     final state = loadedState();
@@ -273,6 +340,110 @@ void main() {
     expect(state.project.filter.sharpen, 0);
     expect(state.project.filter.warmth, 0);
     expect(state.project.filter.adjustIsNeutral, isTrue);
+  });
+
+  test('the Levels trio clamps to -100..100 and resets with the '
+      'other sliders (wave 22)', () {
+    final state = loadedState();
+    // Past-the-end values land on the range ends, stored whole.
+    state.setFilterAdjustments(
+      blackPoint: 250,
+      midtones: -140,
+      whitePoint: 75,
+    );
+    expect(state.project.filter.blackPoint, FilterSettings.blackPointMax);
+    expect(state.project.filter.midtones, FilterSettings.midtonesMin);
+    expect(state.project.filter.whitePoint, 75);
+    expect(state.project.filter.levelsChain, isNotNull);
+    // A partial update leaves the other two where they were.
+    state.setFilterAdjustments(midtones: 20);
+    expect(state.project.filter.blackPoint, FilterSettings.blackPointMax);
+    expect(state.project.filter.midtones, 20);
+    // Reset clears the trio with the rest of the sliders.
+    state.resetFilterAdjustments();
+    expect(state.project.filter.blackPoint, 0);
+    expect(state.project.filter.midtones, 0);
+    expect(state.project.filter.whitePoint, 0);
+    expect(state.project.filter.adjustIsNeutral, isTrue);
+  });
+
+  test('setFilterLut loads the LUT and clears the preset in one step',
+      () {
+    final state = loadedState();
+    state.setFilterPreset(VideoFilterPreset.vivid);
+    state.setFilterLut('/luts/lut_1_warm.cube', 'warm.cube');
+    final look = state.project.filter;
+    // One grade slot, two sources: the LUT is in, the preset out.
+    expect(look.hasLut, isTrue);
+    expect(look.lutPath, '/luts/lut_1_warm.cube');
+    expect(look.lutName, 'warm.cube');
+    expect(look.preset, VideoFilterPreset.none);
+    // One undo restores the preset look the LUT replaced.
+    state.undo();
+    expect(state.project.filter.hasLut, isFalse);
+    expect(state.project.filter.preset, VideoFilterPreset.vivid);
+  });
+
+  test('choosing a preset clears a loaded LUT', () {
+    final state = loadedState();
+    state.setFilterLut('/luts/lut_1_warm.cube', 'warm.cube');
+    state.setFilterPreset(VideoFilterPreset.food);
+    final look = state.project.filter;
+    expect(look.preset, VideoFilterPreset.food);
+    expect(look.hasLut, isFalse);
+    expect(look.lutName, '');
+  });
+
+  test('clearFilterPreset also removes a loaded LUT, in one step',
+      () {
+    final state = loadedState();
+    state.setFilterLut('/luts/lut_1_warm.cube', 'warm.cube');
+    state.setFilterIntensity(0.4);
+    state.clearFilterPreset();
+    expect(state.project.filter.hasLut, isFalse);
+    expect(state.project.filter.preset, VideoFilterPreset.none);
+    expect(state.project.filter.intensity, 1.0);
+    // One undo restores BOTH the LUT and the intensity.
+    state.undo();
+    expect(state.project.filter.hasLut, isTrue);
+    expect(state.project.filter.intensity, 0.4);
+  });
+
+  test('highlights, shadows and tint clamp to their slider ranges',
+      () {
+    final state = loadedState();
+    state.setFilterAdjustments(
+      highlights: 140, // past the 100 maximum
+      shadows: -140, // past the -100 minimum
+      tint: 250, // past the 100 maximum
+    );
+    final look = state.project.filter;
+    expect(look.highlights, FilterSettings.highlightsMax);
+    expect(look.shadows, FilterSettings.shadowsMin);
+    expect(look.tint, FilterSettings.tintMax);
+    // Untouched sliders keep their values across partial updates.
+    state.setFilterAdjustments(tint: -250);
+    expect(state.project.filter.tint, FilterSettings.tintMin);
+    expect(state.project.filter.highlights, FilterSettings.highlightsMax);
+  });
+
+  test('resetFilterAdjustments clears all eight sliders', () {
+    final state = loadedState();
+    state.setFilterAdjustments(
+      brightness: 0.2,
+      highlights: 60,
+      shadows: -40,
+      sharpen: 50,
+      warmth: 20,
+      tint: -30,
+    );
+    expect(state.project.filter.adjustIsNeutral, isFalse);
+    state.resetFilterAdjustments();
+    final look = state.project.filter;
+    expect(look.highlights, 0);
+    expect(look.shadows, 0);
+    expect(look.tint, 0);
+    expect(look.adjustIsNeutral, isTrue);
   });
 
   test('setEffect changes one clip and split halves keep the effect',
@@ -510,6 +681,295 @@ void main() {
       expect(changes, 2);
       state.redo();
       expect(changes, 3);
+    });
+  });
+
+  group('ignore state (wave 8)', () {
+    test('setClipIgnored drops the clip from the total but keeps it '
+        'on the timeline, and undo restores it', () {
+      final state = loadedState();
+      final b = state.project.clips[1];
+      state.setClipIgnored(b.id, true);
+      // Still three clips — but only 20 of the 30 seconds count.
+      expect(state.project.clips.length, 3);
+      expect(state.project.clips[1].ignored, isTrue);
+      expect(state.project.totalDuration, const Duration(seconds: 20));
+      // One undo step brings the clip (and its seconds) back.
+      state.undo();
+      expect(state.project.clips[1].ignored, isFalse);
+      expect(state.project.totalDuration, const Duration(seconds: 30));
+    });
+
+    test('setting the flag the clip already has spends no undo step',
+        () {
+      // An initial project starts with an EMPTY history, so the
+      // undo bookkeeping below counts only this test's own edits.
+      final state = EditorState(
+        initialProject: Project(clips: [
+          Clip(
+            id: 'clip-1',
+            sourcePath: '/fake/a.mp4',
+            fileName: 'a.mp4',
+            sourceDuration: const Duration(seconds: 10),
+            trimStart: Duration.zero,
+            trimEnd: const Duration(seconds: 10),
+          ),
+        ]),
+      );
+      state.setClipIgnored('clip-1', true);
+      state.setClipIgnored('clip-1', true);
+      // ONE undo must fully restore the clip — and leave the
+      // history empty: the second call was a no-op, not a second
+      // history entry.
+      state.undo();
+      expect(state.project.clips.single.ignored, isFalse);
+      expect(state.canUndo, isFalse);
+    });
+
+    test('setClipIgnored on a missing clip is a safe no-op', () {
+      final state = loadedState();
+      state.setClipIgnored('nope', true);
+      expect(state.project.clips.every((c) => !c.ignored), isTrue);
+      expect(state.project.totalDuration, const Duration(seconds: 30));
+    });
+  });
+
+  group('cutSilences (wave 8)', () {
+    // A state holding ONE 10-second clip, selected, with an EMPTY
+    // undo history (an initial project is not an undo step), so
+    // the tests can count exactly the steps cutSilences spends.
+    EditorState oneClipState() {
+      final state = EditorState(
+        initialProject: Project(clips: [
+          Clip(
+            id: 'clip-1',
+            sourcePath: '/fake/a.mp4',
+            fileName: 'a.mp4',
+            sourceDuration: const Duration(seconds: 10),
+            trimStart: Duration.zero,
+            trimEnd: const Duration(seconds: 10),
+          ),
+        ]),
+      );
+      // The import flow's habit: the clip on the timeline is the
+      // selected one.
+      state.selectClip('clip-1');
+      return state;
+    }
+
+    test('splits at the silence and ignores the silent piece, in '
+        'one undo step', () {
+      final state = oneClipState();
+      final clip = state.project.clips.single;
+      final result = state.cutSilences(clip.id, [
+        const SilenceRange(
+          start: Duration(seconds: 3),
+          end: Duration(milliseconds: 4500),
+        ),
+      ]);
+      expect(result.cut, 1);
+      expect(result.tooSmall, 0);
+      // Three pieces: sound / silence (ignored) / sound.
+      final pieces = state.project.clips;
+      expect(pieces.length, 3);
+      expect(pieces[0].trimStart, Duration.zero);
+      expect(pieces[0].trimEnd, const Duration(seconds: 3));
+      expect(pieces[0].ignored, isFalse);
+      expect(pieces[1].trimStart, const Duration(seconds: 3));
+      expect(pieces[1].trimEnd, const Duration(milliseconds: 4500));
+      expect(pieces[1].ignored, isTrue);
+      expect(pieces[2].trimStart, const Duration(milliseconds: 4500));
+      expect(pieces[2].trimEnd, const Duration(seconds: 10));
+      expect(pieces[2].ignored, isFalse);
+      // The first piece keeps the clip's id (selection survives),
+      // and the total is the window minus the silence.
+      expect(pieces[0].id, clip.id);
+      expect(state.project.totalDuration,
+          const Duration(milliseconds: 8500));
+      // ONE undo restores the single original clip — and the
+      // history is then empty, proving the whole cut was a
+      // single step.
+      state.undo();
+      expect(state.project.clips.length, 1);
+      expect(state.project.clips.single.id, clip.id);
+      expect(state.project.totalDuration, const Duration(seconds: 10));
+      expect(state.canUndo, isFalse);
+    });
+
+    test('ranges are measured from the trim window, not the file',
+        () {
+      final state = oneClipState();
+      final clip = state.project.clips.single;
+      // Trim the clip to 2–8s first: the silence at window 1–2s is
+      // the file's 3–4s.
+      state.setTrim(clip.id,
+          trimStart: const Duration(seconds: 2),
+          trimEnd: const Duration(seconds: 8));
+      final result = state.cutSilences(clip.id, [
+        const SilenceRange(
+          start: Duration(seconds: 1),
+          end: Duration(seconds: 2),
+        ),
+      ]);
+      expect(result.cut, 1);
+      final pieces = state.project.clips;
+      expect(pieces.length, 3);
+      expect(pieces[0].trimStart, const Duration(seconds: 2));
+      expect(pieces[0].trimEnd, const Duration(seconds: 3));
+      expect(pieces[1].trimStart, const Duration(seconds: 3));
+      expect(pieces[1].trimEnd, const Duration(seconds: 4));
+      expect(pieces[1].ignored, isTrue);
+      expect(pieces[2].trimStart, const Duration(seconds: 4));
+      expect(pieces[2].trimEnd, const Duration(seconds: 8));
+    });
+
+    test('a silence touching both edges leaves one ignored clip',
+        () {
+      final state = oneClipState();
+      final clip = state.project.clips.single;
+      final result = state.cutSilences(clip.id, [
+        const SilenceRange(
+          start: Duration.zero,
+          end: Duration(seconds: 10),
+        ),
+      ]);
+      expect(result.cut, 1);
+      expect(state.project.clips.length, 1);
+      expect(state.project.clips.single.ignored, isTrue);
+      expect(state.project.totalDuration, Duration.zero);
+    });
+
+    test('a silence too close to the window start is left as is',
+        () {
+      final state = oneClipState();
+      final clip = state.project.clips.single;
+      // Cutting this silence would strand a 50 ms sound piece
+      // before it — under the 100 ms floor.
+      final result = state.cutSilences(clip.id, [
+        const SilenceRange(
+          start: Duration(milliseconds: 50),
+          end: Duration(seconds: 2),
+        ),
+      ]);
+      expect(result.cut, 0);
+      expect(result.tooSmall, 1);
+      // Untouched: one clip, no undo step spent.
+      expect(state.project.clips.length, 1);
+      expect(state.project.clips.single.ignored, isFalse);
+      expect(state.canUndo, isFalse);
+    });
+
+    test('a small gap between two silences spares the first and '
+        'cuts the second', () {
+      final state = oneClipState();
+      final clip = state.project.clips.single;
+      final result = state.cutSilences(clip.id, [
+        const SilenceRange(
+          start: Duration(seconds: 2),
+          end: Duration(seconds: 3),
+        ),
+        const SilenceRange(
+          start: Duration(milliseconds: 3050),
+          end: Duration(seconds: 4),
+        ),
+      ]);
+      // The 50 ms of sound between them cannot stand alone, so
+      // the first silence stays (left as is) and the second —
+      // whose left side is now the whole opening — is cut.
+      expect(result.cut, 1);
+      expect(result.tooSmall, 1);
+      final pieces = state.project.clips;
+      expect(pieces.length, 3);
+      expect(pieces[0].trimEnd, const Duration(milliseconds: 3050));
+      expect(pieces[0].ignored, isFalse);
+      expect(pieces[1].trimStart, const Duration(milliseconds: 3050));
+      expect(pieces[1].trimEnd, const Duration(seconds: 4));
+      expect(pieces[1].ignored, isTrue);
+      expect(pieces[2].trimStart, const Duration(seconds: 4));
+      expect(state.project.totalDuration,
+          const Duration(milliseconds: 9050));
+    });
+
+    test('no silences (or a missing clip) changes nothing', () {
+      final state = oneClipState();
+      final clip = state.project.clips.single;
+      expect(state.cutSilences(clip.id, const []), (cut: 0, tooSmall: 0));
+      expect(
+        state.cutSilences('nope', [
+          const SilenceRange(
+            start: Duration(seconds: 1),
+            end: Duration(seconds: 2),
+          ),
+        ]),
+        (cut: 0, tooSmall: 0),
+      );
+      expect(state.project.clips.length, 1);
+      expect(state.canUndo, isFalse);
+    });
+  });
+
+  group('setAudioFix', () {
+    test('stores the fix on the named clip only, as one undo '
+        'step', () {
+      final state = loadedState();
+      // The first clip gets the Voice preset...
+      final a = state.project.clips[0];
+      state.setAudioFix(a.id, AudioFix.voice);
+      expect(state.project.clips[0].audioFix, AudioFix.voice);
+      // ...the others stay untouched...
+      expect(state.project.clips[1].audioFix, const AudioFix());
+      expect(state.project.clips[2].audioFix, const AudioFix());
+      // ...and one Undo takes the whole fix back off.
+      state.undo();
+      expect(state.project.clips[0].audioFix, const AudioFix());
+    });
+
+    test('the stored fix is clamped to the honest ranges', () {
+      final state = loadedState();
+      // A fix with numbers outside every range (a hand-fed or
+      // corrupt value) is stored clamped, never raw.
+      final a = state.project.clips[0];
+      state.setAudioFix(
+        a.id,
+        const AudioFix(
+          gateOn: true,
+          gateThresholdDb: -100,
+          compOn: true,
+          compRatio: 99,
+          eqLow: -99,
+        ),
+      );
+      final stored = state.project.clips[0].audioFix;
+      expect(stored.gateThresholdDb, AudioFix.gateMinDb);
+      expect(stored.compRatio, AudioFix.ratioMax);
+      expect(stored.eqLow, AudioFix.eqMinDb);
+    });
+
+    test('setting the fix the clip already has spends no undo '
+        'step', () {
+      // An initial-project state, so the undo history starts
+      // empty (addClips would have committed the add itself).
+      final state = EditorState(
+        initialProject: Project(clips: [
+          Clip(
+            id: 'clip-1',
+            sourcePath: '/fake/a.mp4',
+            fileName: 'a.mp4',
+            sourceDuration: const Duration(seconds: 10),
+            trimStart: Duration.zero,
+            trimEnd: const Duration(seconds: 10),
+          ),
+        ]),
+      );
+      // A fresh clip already holds the default fix: setting the
+      // default again must not push an undo entry (the panel's
+      // switches and sliders re-report values on rebuilds).
+      state.setAudioFix('clip-1', const AudioFix());
+      expect(state.canUndo, isFalse);
+      // And a missing clip is ignored quietly, like the other
+      // per-clip setters.
+      state.setAudioFix('nope', AudioFix.voice);
+      expect(state.canUndo, isFalse);
     });
   });
 }
