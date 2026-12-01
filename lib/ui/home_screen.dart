@@ -83,12 +83,15 @@ import 'package:video_player/video_player.dart';
 
 import '../account/account_store.dart';
 import '../account/key_value_store.dart';
+import '../engine/caption_recognizer.dart';
 import '../engine/ffmpeg_command_builder.dart';
 import '../engine/ffmpeg_runner.dart';
 import '../engine/project_files_check.dart';
 import '../engine/filter_preview_service.dart';
 import '../engine/frame_save_service.dart';
+import '../engine/layout_service.dart';
 import '../engine/media_probe.dart';
+import '../engine/moment_finder.dart';
 import '../engine/noise_floor.dart';
 import '../engine/noise_residual.dart';
 import '../engine/scope_service.dart';
@@ -102,10 +105,12 @@ import '../models/background_settings.dart';
 import '../models/captions.dart';
 import '../models/clip.dart';
 import '../models/clip_effect.dart';
+import '../models/facecam_box.dart';
 import '../models/export_preset.dart';
 import '../models/export_queue.dart';
 import '../models/fix_settings.dart';
 import '../models/logo_settings.dart';
+import '../models/loud_moment.dart';
 import '../models/motion_track.dart';
 import '../models/overlay_settings.dart';
 import '../models/polish_recipe.dart';
@@ -122,6 +127,7 @@ import '../settings/editor_defaults.dart';
 import '../settings/tool_line.dart';
 import '../state/editor_state.dart';
 import '../storage/brand_store.dart';
+import '../storage/export_name.dart';
 import '../storage/export_preset_store.dart';
 import '../storage/look_file.dart';
 import '../storage/looks_store.dart';
@@ -249,10 +255,13 @@ class HomeScreen extends StatefulWidget {
     this.thumbnailService,
     this.filterPreviewService,
     this.frameSaveService,
+    this.layoutService,
     this.scopeService,
     this.lutStore,
     this.runner,
     this.silenceFinder,
+    this.momentFinder,
+    this.captionRecognizer,
     this.noiseFloorMeasurer,
     this.noiseResidualService,
     this.soundAnalyser,
@@ -306,6 +315,16 @@ class HomeScreen extends StatefulWidget {
   // without a real render. Null = the real renderer is created.
   final FrameSaveService? frameSaveService;
 
+  // Optional Layout baker for the Trim panel's Layout section
+  // (wave 67): bakes the selected clip's whole source file
+  // into the tall facecam-over-gameplay layout. The app uses
+  // the real baker over the screen's own runner and probe;
+  // widget tests pass a fake that records the ask and writes
+  // dummy bytes, so the setup → bake → swap flow can be
+  // exercised without a real bake. Null = the real baker is
+  // created.
+  final ClipLayoutService? layoutService;
+
   // Optional scope renderer for the Filters panel's Scopes section
   // (wave 22). The app uses the platform default (built over the
   // thumbnail service above); widget tests pass a fake that hands
@@ -334,6 +353,23 @@ class HomeScreen extends StatefulWidget {
   // cut flow can be exercised without listening to a real file.
   // Null = the platform default is created.
   final SilenceFinder? silenceFinder;
+
+  // Optional loudness measurer for the Audio panel's Loud
+  // moments section (wave 64). The app uses the platform
+  // default; widget tests pass a fake that hands back a canned
+  // per-second loudness series, so the find → list → trim flow
+  // can be exercised without listening to a real file. Null =
+  // the platform default is created.
+  final MomentFinder? momentFinder;
+
+  // Optional speech listener for the Captions panel's Auto
+  // captions sheet (wave 68). The app uses the platform
+  // default (built over the screen's own runner); widget
+  // tests pass a fake that hands back canned segments, so the
+  // sheet → listen → store flow can be exercised without a
+  // phone's recogniser. Null = the platform default is
+  // created.
+  final CaptionRecognizer? captionRecognizer;
 
   // Optional noise measurer for the Audio panel's Noise Fix
   // section (step 1: measure the clip's noise floor). The app
@@ -621,6 +657,14 @@ class _HomeScreenState extends State<HomeScreen> {
   late final FrameSaveService _frameSaver =
       widget.frameSaveService ?? FfmpegFrameSaveService(runner: _runner);
 
+  // Layout baker for the Trim panel's Layout section (wave
+  // 67): the one handed in (tests) when there is one,
+  // otherwise the real baker over the screen's own runner
+  // and probe — the export's engine pieces, so one screen
+  // never runs two engines.
+  late final ClipLayoutService _layoutService = widget.layoutService ??
+      AppClipLayoutService(runner: _runner, probe: _probe);
+
   // Scope renderer for the Filters panel's Scopes section: the one
   // handed in (tests) when there is one, otherwise the platform
   // default built over the thumbnail service above (the scopes
@@ -684,6 +728,21 @@ class _HomeScreenState extends State<HomeScreen> {
   // platform default.
   late final SilenceFinder _silenceFinder =
       widget.silenceFinder ?? createDefaultSilenceFinder();
+
+  // Loudness measurer for the Audio panel's Loud moments
+  // section: the one handed in (tests) when there is one,
+  // otherwise the platform default.
+  late final MomentFinder _momentFinder =
+      widget.momentFinder ?? createDefaultMomentFinder();
+
+  // Speech listener for the Captions panel's Auto captions
+  // sheet (wave 68): the one handed in (tests) when there is
+  // one, otherwise the platform default over this screen's
+  // own runner (the chunk extractions are engine work like
+  // any other).
+  late final CaptionRecognizer _captionRecognizer =
+      widget.captionRecognizer ??
+          createDefaultCaptionRecognizer(runner: _runner);
 
   // Noise measurer for the Audio panel's Noise Fix section: the
   // one handed in (tests) when there is one, otherwise the
@@ -785,6 +844,36 @@ class _HomeScreenState extends State<HomeScreen> {
   // when the button hides.
   // It is never displayed either: users get plain words.
   String? _lastExportSrtPath;
+
+  // The Export panel's File name field (wave 69): the name the
+  // next main export will be saved under, WITHOUT the ".mp4"
+  // the field shows as its suffix. The controller is seeded
+  // when this editor opens (see _seedExportNameField): with
+  // the project's remembered name when it has one, else with
+  // the name the app would use right now (the selected
+  // preset's pattern name, or the dated default).
+  final TextEditingController _exportNameController =
+      TextEditingController();
+
+  // True when the field holds a name the USER chose — typed in
+  // this session, or remembered on the project from an earlier
+  // one. While false, the field merely DISPLAYS the app's
+  // default (refreshed when a preset is picked and when an
+  // export starts), and exports are named exactly as they
+  // always were; the moment the user types, the field's words
+  // become the name (cleaned and uniquified at export time —
+  // see _mainExportDisplayName).
+  bool _exportNameTouched = false;
+
+  // The stored export name the field was last seeded or
+  // synced with. _syncWithState compares the project's stored
+  // name against this: a difference means the name changed
+  // somewhere other than this field (a Takes restore, an
+  // undo, a project swap), and the field follows it. The
+  // field's own typing updates this in step (through
+  // EditorState.setExportName, which stores the same words),
+  // so typing never fights the sync.
+  String _exportNameSeed = '';
 
   // Which tool panel is open above the tool line (null = none open).
   _ToolPanel? _openPanel;
@@ -965,6 +1054,19 @@ class _HomeScreenState extends State<HomeScreen> {
   Set<int> _tickedSilences = {};
   String _silenceMessage = '';
 
+  // The Loud moments scan's working state (Audio panel, wave
+  // 64): whether a scan is running, the moments the last scan
+  // found, the clip + trim window those moments belong to (the
+  // silence scan's staleness habit — re-trimming the clip or
+  // switching clips retires the list, so a stale moment can
+  // never be trimmed into a changed clip), and the section's
+  // last outcome line ("No loud moments found in this clip.",
+  // "Trim set to the loud moment.").
+  bool _findingMoments = false;
+  List<LoudMoment>? _foundMoments;
+  String _foundMomentsKey = '';
+  String _momentMessage = '';
+
   // The Replace flow's outcome line (Trim panel, wave 57):
   // what the last swap did, in plain words — "Clip replaced.",
   // or the pulled-in line when the new video was shorter than
@@ -981,6 +1083,16 @@ class _HomeScreenState extends State<HomeScreen> {
   // nothing here ever touches the editor state.
   bool _savingFrame = false;
   String _frameSaveMessage = '';
+
+  // The Layout flow's state (Trim panel, wave 67):
+  // [_layoutBusy] disables the section's button while a bake
+  // runs; [_layoutMessage] is its outcome line under the
+  // button — the made line, or the refusal/failure's plain
+  // words — '' until a bake lands; a fresh open of the setup
+  // sheet clears it, so a stale outcome never stands under a
+  // new attempt (the Replace habit above).
+  bool _layoutBusy = false;
+  String _layoutMessage = '';
 
   // Local Voice Fix slider positions (Audio panel), with the same
   // drag habit as the filter sliders: they move freely while
@@ -1086,6 +1198,9 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     // Keep the player, trim sliders and panels in step with the state.
     _state.addListener(_syncWithState);
+    // Seed the Export panel's File name field from the project
+    // (its remembered name, or the current default — wave 69).
+    _seedExportNameField();
     // A state handed in by a test may already hold clips: point the
     // trim sliders and the preview at the selection right away.
     _syncWithState();
@@ -1117,6 +1232,8 @@ class _HomeScreenState extends State<HomeScreen> {
   void dispose() {
     // Release the Text panel's text field controller.
     _titleController.dispose();
+    // Release the Export panel's File name field controller.
+    _exportNameController.dispose();
     // Stop listening to the editor state.
     _state.removeListener(_syncWithState);
     // Release the preview player and its listener.
@@ -1162,6 +1279,20 @@ class _HomeScreenState extends State<HomeScreen> {
   // Runs whenever the editor state changes: keeps the preview player and
   // the trim sliders pointed at the currently selected clip.
   void _syncWithState() {
+    // The File name field follows the project's stored name
+    // when it changed somewhere other than the field itself
+    // (a Takes restore, an undo, a project swap): reseed from
+    // the stored words, or back to the displayed default when
+    // the stored name was cleared away. The field's own
+    // typing never trips this — it moves the seed in step
+    // (see _onExportNameChanged).
+    final storedName = _state.project.exportName;
+    if (storedName != _exportNameSeed) {
+      _exportNameSeed = storedName;
+      _exportNameTouched = storedName.isNotEmpty;
+      _exportNameController.text =
+          storedName.isNotEmpty ? storedName : _defaultExportNameBase();
+    }
     // The clip currently selected in the editor state.
     final clip = _state.selectedClip;
     // While the Filters panel is open and no slider is being dragged,
@@ -1655,6 +1786,56 @@ class _HomeScreenState extends State<HomeScreen> {
     for (var k = 0; k < lines.length; k++) {
       // This line's words, drawn in the shared caption style.
       final line = lines[k];
+      // The CLIPPER look (wave 68) draws through the caption
+      // renderer, not the title path: one PNG per highlight
+      // window when the line carries word timings — each
+      // window's PNG lights its own word in the accent
+      // yellow, so the yellow walks the line as the speech
+      // does — and one whole-line PNG when it does not. The
+      // standard look's path below is untouched, byte for
+      // byte.
+      if (captions.style.look == CaptionLook.clipper) {
+        // This line's highlight windows (empty when the line
+        // has no word timings).
+        final windows = captionHighlightWindows(line);
+        if (windows.isEmpty) {
+          // The whole line, unlit, for its whole window.
+          final pngPath = await _titleRenderer.renderCaption(
+            text: line.text,
+            size: captions.style.size.titleSize,
+            exportWidth: exportWidth,
+            outputPath: '${Directory.systemTemp.path}'
+                '/editor_caption_$k.png',
+          );
+          overlays.add(
+            CaptionOverlay(
+              pngPath: pngPath,
+              startSeconds: line.startSeconds,
+              endSeconds: line.endSeconds,
+            ),
+          );
+        } else {
+          // One PNG per word window, its own word lit.
+          for (var w = 0; w < windows.length; w++) {
+            final pngPath = await _titleRenderer.renderCaption(
+              text: line.text,
+              size: captions.style.size.titleSize,
+              exportWidth: exportWidth,
+              highlightWord: w,
+              outputPath: '${Directory.systemTemp.path}'
+                  '/editor_caption_${k}_$w.png',
+            );
+            overlays.add(
+              CaptionOverlay(
+                pngPath: pngPath,
+                startSeconds: windows[w].$1,
+                endSeconds: windows[w].$2,
+              ),
+            );
+          }
+        }
+        continue;
+      }
       final pngPath = await _titleRenderer.render(
         settings: TitleSettings(
           text: line.text,
@@ -1779,6 +1960,128 @@ class _HomeScreenState extends State<HomeScreen> {
     return rendered.name;
   }
 
+  // The base (no ".mp4") of the name the app would give the
+  // main export RIGHT NOW: the selected preset's pattern name,
+  // or the dated default with none selected — exactly the
+  // computation _export itself makes, read for the File name
+  // field's pre-fill (wave 69).
+  String _defaultExportNameBase() {
+    // The full default display name for this moment.
+    final full = _presetFileName(
+      ExportPresetKind.video,
+      'mp4',
+      exportDisplayName,
+    );
+    // Strip the ".mp4" the field shows as its suffix instead.
+    return full.toLowerCase().endsWith('.mp4')
+        ? full.substring(0, full.length - 4)
+        : full;
+  }
+
+  // Seeds the File name field from the project this editor
+  // opened with (initState): the remembered name when the
+  // project carries one — the field then holds a USER's name
+  // (_exportNameTouched) — or the current default, displayed
+  // but not chosen.
+  void _seedExportNameField() {
+    // The name stored on the project ('' = none chosen yet).
+    final stored = _state.project.exportName;
+    // Remember what the field was seeded with (the sync rule).
+    _exportNameSeed = stored;
+    if (stored.isNotEmpty) {
+      _exportNameTouched = true;
+      _exportNameController.text = stored;
+    } else {
+      _exportNameTouched = false;
+      _exportNameController.text = _defaultExportNameBase();
+    }
+  }
+
+  // The File name field was typed in: the words are the
+  // user's now — remembered on the project at once (see
+  // EditorState.setExportName: saved, but not an undo step),
+  // and this export-name seed moves with them so the state
+  // sync never mistakes the echo for an outside change.
+  void _onExportNameChanged(String text) {
+    _exportNameTouched = true;
+    _exportNameSeed = text;
+    _state.setExportName(text);
+  }
+
+  // The display name the main export is saved under (wave
+  // 69): with a user-chosen name in the field, that name —
+  // cleaned by the shared rules, the ".mp4" put back on —
+  // wins over every default; without one, the name the app
+  // would have used anyway ([defaultName], computed by the
+  // caller exactly as before this wave). Either way the
+  // result is uniquified against the Gallery, so an export
+  // never silently overwrites a file already in the album.
+  Future<String> _mainExportDisplayName(String defaultName) async {
+    // The name before the Gallery check: the default, unless
+    // the field holds a chosen name.
+    var name = defaultName;
+    if (_exportNameTouched) {
+      // The field's words, trimmed of the ends.
+      var typed = _exportNameController.text.trim();
+      // A typed ".mp4" ending is the suffix's business, not
+      // the name's — the extension is put back on below, once.
+      if (typed.toLowerCase().endsWith('.mp4')) {
+        typed = typed.substring(0, typed.length - 4);
+      }
+      // A field cleared back to empty is "no name chosen"
+      // again: the default speaks (and stays what the next
+      // open pre-fills, the stored name being empty too).
+      if (typed.isNotEmpty) {
+        name = cleanExportName('$typed.mp4', defaultName);
+      }
+    } else {
+      // Untouched: the field DISPLAYS the name this export is
+      // about to use, so what the user reads is what happens.
+      _exportNameController.text = defaultName.toLowerCase().endsWith('.mp4')
+          ? defaultName.substring(0, defaultName.length - 4)
+          : defaultName;
+    }
+    // Cleaned (a no-op for app-made names) and uniquified
+    // against the album, like every save in this wave.
+    return _galleryNameFor(name, 'video');
+  }
+
+  // The final Gallery name for one save of [displayName] into
+  // the album of [kind] ('video', 'image' or 'audio' — the
+  // MediaSaver probe's kinds): the name cleaned by the shared
+  // rules, then made unique against the names the album
+  // already holds, probed one candidate at a time through the
+  // platform side. The probe answering "cannot tell" counts
+  // as "free" (see MediaSaver.galleryNameExists), so on a
+  // build without the probe the save proceeds under the
+  // cleaned name exactly as it always has.
+  Future<String> _galleryNameFor(String displayName, String kind) async {
+    // Cleaned first: app-made names pass through unchanged,
+    // and a name can only be probed in its final shape.
+    final cleaned = cleanExportName(displayName, displayName);
+    // The candidates the album is already known to hold
+    // (probed and taken) — the pure uniquifier reads this set.
+    final taken = <String>{};
+    // Probe until a free candidate stands. Bounded: a name
+    // with a hundred siblings is a library problem, not this
+    // save's — the last candidate then goes out unprobed.
+    for (var attempt = 0; attempt < 100; attempt++) {
+      // The first candidate not already known to be taken.
+      final candidate = uniqueExportName(cleaned, taken.contains);
+      // Ask the album about this exact candidate.
+      final exists = await _mediaSaver.galleryNameExists(
+        kind: kind,
+        displayName: candidate,
+      );
+      // Free: this is the name the file is saved under.
+      if (!exists) return candidate;
+      // Taken: remember it and let the uniquifier move on.
+      taken.add(candidate);
+    }
+    // The bound ran out (see the note above).
+    return uniqueExportName(cleaned, taken.contains);
+  }
+
   // Tapping a preset chip: selects the preset, or deselects it
   // when it was already the selected one (the row's way back to
   // "no preset"). A selection change retires the sound check's
@@ -1792,6 +2095,12 @@ class _HomeScreenState extends State<HomeScreen> {
       _measuredLevels = null;
       _measureMessage = '';
       _measuredPresetId = null;
+      // The File name field, while it holds no name of the
+      // user's, displays the default — which this selection
+      // just changed (a preset names the file by its pattern).
+      if (!_exportNameTouched) {
+        _exportNameController.text = _defaultExportNameBase();
+      }
     });
   }
 
@@ -2005,15 +2314,23 @@ class _HomeScreenState extends State<HomeScreen> {
       // it — rather than failing the run).
       final preset = _presetById(job.presetId);
       // The name this job's file gets: its preset's pattern
-      // (or the dated name), claimed within this run.
-      final displayName = nameClaims.claim(
-        _presetFileNameFor(
-          preset,
-          ExportPresetKind.video,
-          'mp4',
-          exportDisplayName,
+      // (or the dated name), claimed within this run — then
+      // uniquified against the Gallery itself (wave 69), so a
+      // queued name that already sits in the album from an
+      // earlier session gains a suffix instead of overwriting
+      // that file on the plain-copy save route.
+      final displayName = await _galleryNameFor(
+        nameClaims.claim(
+          _presetFileNameFor(
+            preset,
+            ExportPresetKind.video,
+            'mp4',
+            exportDisplayName,
+          ),
         ),
+        'video',
       );
+      if (!mounted) return;
       // The render + save, through the single export's own
       // core — byte-identical commands to a hand-tapped export
       // of the same preset.
@@ -2091,16 +2408,22 @@ class _HomeScreenState extends State<HomeScreen> {
     // shares).
     _beginExportState();
 
-    // The Gallery name this export is saved under: the selected
-    // preset's pattern, or the dated name with none selected.
+    // The Gallery name this export is saved under: the File
+    // name field's chosen name when the user typed one, else
+    // the selected preset's pattern, or the dated name with
+    // none selected — cleaned and uniquified against the
+    // album either way (wave 69, see _mainExportDisplayName).
     // Computed ONCE, here, and handed to the core — the save and
     // the captions sidecar both wear it, so the pair always
     // matches (the core used to ask twice, once per step).
-    final displayName = _presetFileName(
-      ExportPresetKind.video,
-      'mp4',
-      exportDisplayName,
+    final displayName = await _mainExportDisplayName(
+      _presetFileName(
+        ExportPresetKind.video,
+        'mp4',
+        exportDisplayName,
+      ),
     );
+    if (!mounted) return;
     // The render + save, through the selected preset.
     final outcome = await _renderMainExport(
       project: project,
@@ -2139,12 +2462,14 @@ class _HomeScreenState extends State<HomeScreen> {
       });
       return;
     }
-    // Plain-words success: where the video went, nothing more.
+    // Plain-words success: the actual file's name (wave 69 —
+    // the cleaned, uniquified name the save really used) and
+    // where it went, nothing more.
     setState(() {
       _exporting = false;
       _exportFailed = false;
       _exportMessage =
-          'Saved to your Gallery — look in the album Movies/Editor'
+          'Saved as $displayName — look in the album Movies/Editor'
           '$stickerNote';
     });
     // A first video now exists: the guided first run is done
@@ -2487,6 +2812,20 @@ class _HomeScreenState extends State<HomeScreen> {
         // project's own would be.
         canvasSizeOverride: canvasOverride,
       );
+      // The Gallery name, resolved before the render (wave
+      // 69): the selected preset's pattern names the file —
+      // with no preset, the dated Draft name as always — and
+      // the shared rules clean it and uniquify it against the
+      // album, so a pattern name already sitting there gains
+      // a suffix instead of being overwritten.
+      final displayName = await _galleryNameFor(
+        _presetFileName(
+          ExportPresetKind.draft,
+          'mp4',
+          draftDisplayName,
+        ),
+        'video',
+      );
       // Run it and deliver it (see _runShelfRender).
       await _runShelfRender(
         args: args,
@@ -2496,16 +2835,7 @@ class _HomeScreenState extends State<HomeScreen> {
         keepForSharing: true,
         successMessage:
             'Draft saved to your Gallery — look in the album Movies/Editor',
-        save: (path) => _mediaSaver.saveToGallery(
-          path,
-          // The selected preset's pattern names the file; with
-          // no preset, the dated Draft name as always.
-          _presetFileName(
-            ExportPresetKind.draft,
-            'mp4',
-            draftDisplayName,
-          ),
-        ),
+        save: (path) => _mediaSaver.saveToGallery(path, displayName),
       );
     } catch (e) {
       // Building the command failed: real error, plainly.
@@ -2578,6 +2908,18 @@ class _HomeScreenState extends State<HomeScreen> {
       final progressTotal = total > FfmpegCommandBuilder.gifMaxDuration
           ? FfmpegCommandBuilder.gifMaxDuration
           : total;
+      // The Gallery name, resolved before the render (wave
+      // 69): the selected preset's pattern — with no preset,
+      // the dated GIF name as always — cleaned and uniquified
+      // against the Pictures album by the shared rules.
+      final displayName = await _galleryNameFor(
+        _presetFileName(
+          ExportPresetKind.gif,
+          'gif',
+          gifDisplayName,
+        ),
+        'image',
+      );
       // Run it and deliver it (see _runShelfRender).
       await _runShelfRender(
         args: args,
@@ -2587,16 +2929,7 @@ class _HomeScreenState extends State<HomeScreen> {
         keepForSharing: false,
         successMessage:
             'GIF saved to your Gallery — look in the album Pictures/Editor',
-        save: (path) => _mediaSaver.saveGifToGallery(
-          path,
-          // The selected preset's pattern names the file; with
-          // no preset, the dated GIF name as always.
-          _presetFileName(
-            ExportPresetKind.gif,
-            'gif',
-            gifDisplayName,
-          ),
-        ),
+        save: (path) => _mediaSaver.saveGifToGallery(path, displayName),
       );
     } catch (e) {
       // Building the command failed: real error, plainly.
@@ -2638,6 +2971,18 @@ class _HomeScreenState extends State<HomeScreen> {
         outputPath: outputPath,
         canvasSizeOverride: canvasOverride,
       );
+      // The Music name, resolved before the render (wave
+      // 69): the selected preset's pattern — with no preset,
+      // the dated Audio name as always — cleaned and
+      // uniquified against the Music album by the shared rules.
+      final displayName = await _galleryNameFor(
+        _presetFileName(
+          ExportPresetKind.audioOnly,
+          'm4a',
+          audioDisplayName,
+        ),
+        'audio',
+      );
       // Run it and deliver it (see _runShelfRender).
       await _runShelfRender(
         args: args,
@@ -2646,16 +2991,7 @@ class _HomeScreenState extends State<HomeScreen> {
         madeWhat: 'audio file',
         keepForSharing: false,
         successMessage: 'Audio saved — look in the album Music/Editor',
-        save: (path) => _mediaSaver.saveAudioToGallery(
-          path,
-          // The selected preset's pattern names the file; with
-          // no preset, the dated Audio name as always.
-          _presetFileName(
-            ExportPresetKind.audioOnly,
-            'm4a',
-            audioDisplayName,
-          ),
-        ),
+        save: (path) => _mediaSaver.saveAudioToGallery(path, displayName),
       );
     } catch (e) {
       // Building the command failed: real error, plainly.
@@ -2698,6 +3034,15 @@ class _HomeScreenState extends State<HomeScreen> {
         clip: clip,
         outputPath: outputPath,
       );
+      // The Gallery name, resolved before the render (wave
+      // 69): the dated Clip name as always, passed through
+      // the shared rules — cleaned, and uniquified against
+      // the album (two clip exports inside one second would
+      // otherwise share one dated name).
+      final displayName = await _galleryNameFor(
+        clipDisplayName(DateTime.now()),
+        'video',
+      );
       // Run it and deliver it (see _runShelfRender).
       await _runShelfRender(
         args: args,
@@ -2707,10 +3052,7 @@ class _HomeScreenState extends State<HomeScreen> {
         keepForSharing: true,
         successMessage:
             'Clip saved to your Gallery — look in the album Movies/Editor',
-        save: (path) => _mediaSaver.saveToGallery(
-          path,
-          clipDisplayName(DateTime.now()),
-        ),
+        save: (path) => _mediaSaver.saveToGallery(path, displayName),
       );
     } catch (e) {
       // Building the command failed: real error, plainly.
@@ -2984,6 +3326,134 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  // The Trim panel's Layout flow (wave 67): open the setup
+  // sheet — the clip's frame with its facecam box standing
+  // on it — and, on the sheet's Apply, bake the tall layout
+  // and swap the clip onto the baked file. The swap is
+  // EditorState.replaceClipSource (the Replace flow's own
+  // step), so the bake is ONE undo step and the kept window
+  // and every edit ride through; the bake itself runs
+  // through the screen's layout service seam.
+  Future<void> _openLayoutSheet() async {
+    // The clip being laid out (the panel only shows the
+    // button when one is selected, but stay safe).
+    final selected = _state.selectedClip;
+    if (selected == null) return;
+    // A fresh attempt retires the last bake's outcome line.
+    setState(() => _layoutMessage = '');
+    // The frame the sheet draws the box over: the clip's
+    // first filmstrip frame. A clip whose frames cannot be
+    // extracted still gets its sheet — the box then stands
+    // over a plain placeholder at the frame's shape (the
+    // timeline's own fallback for a frameless clip).
+    File? frame;
+    try {
+      // The extracted frames, oldest first.
+      final frames = await _thumbnails.thumbnailsFor(selected);
+      if (frames.isNotEmpty) frame = frames.first;
+    } catch (_) {
+      // No frame: the placeholder stands (see above).
+      frame = null;
+    }
+    // The screen may be gone by now.
+    if (!mounted) return;
+    // The setup sheet itself: it owns the box's dragging and
+    // calls back with the placed box when the user applies.
+    // Drag-to-dismiss is OFF: the sheet's own drag would
+    // claim every drag over its content — the box's drag
+    // included — before the box ever saw it (proven in the
+    // flow tests: with drag on, the box never moves). The
+    // sheet rests through Cancel or the back button instead.
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      enableDrag: false,
+      builder: (sheetContext) => _LayoutSetupSheet(
+        clip: selected,
+        frameFile: frame,
+        onApply: (box) => _applyLayout(selected.id, box),
+      ),
+    );
+  }
+
+  // One Layout bake for the clip [clipId] with the placed
+  // [box]: remember the box (its own undo step), bake through
+  // the service, and swap the clip onto the baked file (one
+  // more undo step — the Replace habit: the settings change
+  // and the file swap are two honest steps). Answers null
+  // when the bake landed (the sheet then closes), or the
+  // failure's plain words (the sheet stays open and shows
+  // them, and the panel's outcome line carries them too).
+  Future<String?> _applyLayout(String clipId, FacecamBox box) async {
+    // The clip as it now stands (it cannot have left the
+    // timeline while its own sheet is open, but stay safe).
+    final clip = _state.project.clips.where((c) => c.id == clipId);
+    if (clip.isEmpty) return 'That clip is no longer on the timeline.';
+    // The clip being baked.
+    final target = clip.first;
+    // Remember the box first: even a refused bake leaves the
+    // box where the user placed it, ready for the next try.
+    _state.setClipFacecamBox(clipId, box);
+    // The busy flag disables the panel's button meanwhile.
+    setState(() => _layoutBusy = true);
+    try {
+      // The bake itself, through the screen's seam.
+      final result = await _layoutService.bake(
+        sourcePath: target.sourcePath,
+        sourceWidth: target.sourceWidth,
+        sourceHeight: target.sourceHeight,
+        sourceDuration: target.sourceDuration,
+        box: box,
+      );
+      // The screen may be gone by now.
+      if (!mounted) return null;
+      // The swap — the Replace step: the baked file becomes
+      // the clip's source, the kept window pulled in only if
+      // the baked file came back shorter than it.
+      final clamped = _state.replaceClipSource(
+        clipId,
+        sourcePath: result.filePath,
+        fileName: result.filePath.split('/').last,
+        sourceDuration: result.duration,
+        sourceWidth: result.width,
+        sourceHeight: result.height,
+        hasAudio: result.hasAudio,
+      );
+      // The panel mirrors follow the clip as it now stands
+      // (the Replace flow's own mirror step).
+      final now = _state.selectedClip;
+      setState(() {
+        _layoutMessage = clamped
+            ? 'Layout made \u2014 the baked video is a touch '
+                'shorter, so this clip\u2019s used part was '
+                'pulled in to fit.'
+            : 'Layout made \u2014 this clip now fills a tall '
+                'frame.';
+        if (now != null) {
+          _trimStartSec = now.trimStart.inMilliseconds / 1000;
+          _trimEndSec = now.trimEnd.inMilliseconds / 1000;
+          _splitPointSec =
+              _state.splitOffsetFor(now).inMilliseconds / 1000;
+        }
+      });
+      // Landed: the sheet closes.
+      return null;
+    } on LayoutException catch (e) {
+      // A named refusal or failure: the panel's line and the
+      // sheet both carry its plain words; nothing was swapped.
+      if (mounted) setState(() => _layoutMessage = e.message);
+      return e.message;
+    } catch (e) {
+      // Anything else the service throws is still reported in
+      // words, never swallowed (LESSONS rule 3).
+      if (mounted) setState(() => _layoutMessage = '$e');
+      return '$e';
+    } finally {
+      // The bake is over either way: the button wakes.
+      if (mounted) setState(() => _layoutBusy = false);
+    }
+  }
+
   // The Filters panel's "Save this frame as a photo" flow
   // (wave 58): render the selected clip's current frame —
   // canvas-fitted, graded with the project's look at the
@@ -3027,11 +3497,15 @@ class _HomeScreenState extends State<HomeScreen> {
         outputPath: outputPath,
       );
       // Deliver it into the Pictures/Editor album under the
-      // dated image name every finished photo gets.
-      await _mediaSaver.saveImageToGallery(
-        file.path,
+      // dated image name every finished photo gets — passed
+      // through the shared naming rules (wave 69): cleaned,
+      // and uniquified against the album, so two frames saved
+      // inside one second never share one name.
+      final displayName = await _galleryNameFor(
         imageDisplayName(DateTime.now()),
+        'image',
       );
+      await _mediaSaver.saveImageToGallery(file.path, displayName);
       if (!mounted) return;
       setState(() {
         _savingFrame = false;
@@ -3212,6 +3686,93 @@ class _HomeScreenState extends State<HomeScreen> {
           : '$cutPart · ${result.tooSmall} piece'
               '${result.tooSmall == 1 ? '' : 's'} too small to cut, '
               'left as is';
+    });
+  }
+
+  // The identity of one loud-moments scan: the same clip +
+  // trim-window identity the silence scan uses (see
+  // _silenceKeyFor) — a moment list belongs to ONE exact trim
+  // window, and the key stops matching the moment that window
+  // moves, so the panel retires the list instead of offering
+  // to trim to moments that no longer line up.
+  String _momentKeyFor(Clip clip) => _silenceKeyFor(clip);
+
+  // The Loud moments "Find loud moments" flow: measure the
+  // selected clip's used window second by second, then pick
+  // the peaks over the clip's own usual loudness (the pure
+  // picker in engine/moment_finder.dart). Nothing is trimmed
+  // here — the list waits in the panel for the user's tap
+  // (the feature's design law: the detector proposes, the
+  // user disposes).
+  Future<void> _findLoudMoments() async {
+    // The clip to listen to (the panel only shows the button
+    // when one is selected and eligible, but stay safe).
+    final selected = _state.selectedClip;
+    if (selected == null) return;
+    // Busy on; any earlier outcome line is stale now.
+    setState(() {
+      _findingMoments = true;
+      _momentMessage = '';
+    });
+    try {
+      // Measure exactly the used window of the clip's file.
+      final series = await _momentFinder.measure(
+        selected.sourcePath,
+        start: selected.trimStart,
+        duration: selected.trimLength,
+      );
+      // The screen may be gone by now.
+      if (!mounted) return;
+      // The peaks over the clip's own usual loudness.
+      final moments = findLoudMoments(
+        series,
+        window: selected.trimLength,
+      );
+      setState(() {
+        _findingMoments = false;
+        // The list, and the window it belongs to.
+        _foundMoments = moments;
+        _foundMomentsKey = _momentKeyFor(selected);
+        // An empty list is an outcome too, said in plain words.
+        _momentMessage =
+            moments.isEmpty ? 'No loud moments found in this clip.' : '';
+      });
+    } catch (e) {
+      // Listening failed: the real reason, briefly (a snackbar,
+      // like the Cut Silences flow's failures) — the section
+      // itself keeps no stale list.
+      if (!mounted) return;
+      setState(() => _findingMoments = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not listen to this clip: $e')),
+      );
+    }
+  }
+
+  // The Loud moments row tap: set the clip's trim to the
+  // tapped moment. The moment is window-relative and the trim
+  // is source time, so the clip's current trim start shifts
+  // both ends. ONE EditorState.setTrim call — one undo step
+  // for the whole trim, and one Undo brings the old trim
+  // back. The list is retired either way: the window it
+  // described has just been replaced by the moment itself.
+  void _applyLoudMoment(LoudMoment moment) {
+    // The clip the list belongs to (the panel only shows the
+    // rows when it is live, but stay safe).
+    final selected = _state.selectedClip;
+    if (selected == null) return;
+    // The trim itself — one undo step.
+    _state.setTrim(
+      selected.id,
+      trimStart: selected.trimStart + moment.start,
+      trimEnd: selected.trimStart + moment.end,
+    );
+    setState(() {
+      // The list described the clip as it was; it is retired.
+      _foundMoments = null;
+      _foundMomentsKey = '';
+      // The outcome in plain words.
+      _momentMessage = 'Trim set to the loud moment.';
     });
   }
 
@@ -4390,7 +4951,7 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
         // The wordmark: nothing competes with it for the bar's
         // width (Wave R1).
-        title: const Text('Editor'),
+        title: const Text('Cutroom'),
         actions: [
           // Export, always visible at the top-right (checklist
           // item 70 — CapCut keeps it there too): the same action
@@ -4743,6 +5304,148 @@ class _HomeScreenState extends State<HomeScreen> {
                 style: const TextStyle(color: Colors.white, fontSize: 12),
               ),
             ],
+          ),
+        ),
+        // The caption standing at this moment of the preview
+        // (wave 68): the line the export will draw here,
+        // stood over the playing clip so captions can be
+        // checked where they will land — in the Clipper look
+        // with the spoken word lit, exactly as the render
+        // draws it. Nothing stands when no line covers the
+        // moment (see _buildPreviewCaption).
+        _buildPreviewCaption(clip, elapsed),
+      ],
+    );
+  }
+
+  // The preview's caption (wave 68): the caption line
+  // standing at the preview's current moment, drawn as live
+  // text over the player — the standard look in its bar and
+  // colour, the Clipper look in Montserrat capitals with the
+  // word being spoken lit in the accent yellow (the same
+  // windows the export renders by — captionHighlightWindows,
+  // read through captionLineAt / captionActiveWordIndex, so
+  // the preview and the render can never disagree about
+  // which word is lit). An empty box when the clip is
+  // ignored, captions are off, or no line covers the moment:
+  // the stack then looks exactly as it always has.
+  Widget _buildPreviewCaption(Clip? clip, Duration elapsed) {
+    // No clip, or an ignored one (it has no timeline
+    // position to stand a caption on): nothing stands.
+    if (clip == null || clip.ignored) return const SizedBox.shrink();
+    // The project's captions, and the switch.
+    final captions = _state.project.captions;
+    if (!captions.enabled) return const SizedBox.shrink();
+    // Where this clip's window starts on the timeline.
+    final timelineStart = clipTimelineStart(_state.project, clip);
+    if (timelineStart == null) return const SizedBox.shrink();
+    // The preview's moment on the timeline, in seconds:
+    // the clip's start plus the played position inside its
+    // window (the stack's own elapsed, export time).
+    final moment = (timelineStart + elapsed).inMicroseconds / 1e6;
+    // The line standing at that moment, if any.
+    final line = captionLineAt(captions, moment);
+    if (line == null) return const SizedBox.shrink();
+    // The caption's place: across the frame, centred, just
+    // above the transport bar.
+    return Positioned(
+      left: 24,
+      right: 24,
+      bottom: 52,
+      child: Center(
+        child: captions.style.look == CaptionLook.clipper
+            ? _previewClipperCaption(line, moment)
+            : _previewStandardCaption(line, captions.style),
+      ),
+    );
+  }
+
+  // The preview caption in the STANDARD look: the line's
+  // words in the style's colour, on its bar when the style
+  // asks for one — the export's drawing, in live text.
+  Widget _previewStandardCaption(CaptionLine line, CaptionStyle style) {
+    return Container(
+      // The bar's padding (nothing when the letters stand
+      // plain — the container then wraps the text exactly).
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: style.background == CaptionBackground.bar
+          ? BoxDecoration(
+              color: const Color(0xA6000000),
+              borderRadius: BorderRadius.circular(6),
+            )
+          : null,
+      child: Text(
+        line.text,
+        textAlign: TextAlign.center,
+        style: TextStyle(
+          color: Color(style.color.argb),
+          fontSize: 15,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+  }
+
+  // The preview caption in the CLIPPER look (wave 68):
+  // Montserrat Black capitals, white with a black outline —
+  // a stroked copy of the line under the filled one, the
+  // renderer's own technique — with the word being spoken
+  // at [moment] filled in the accent yellow.
+  Widget _previewClipperCaption(CaptionLine line, double moment) {
+    // The words as drawn: uppercased, split in order (the
+    // renderer's rule — the indices here are the indices
+    // captionActiveWordIndex speaks of).
+    final words = line.text
+        .toUpperCase()
+        .split(RegExp(r'\s+'))
+        .where((word) => word.isNotEmpty)
+        .toList();
+    // The word lit at this moment (-1: none — a line
+    // without timings stands all white).
+    final active = captionActiveWordIndex(line, moment);
+    // The letters' shared face.
+    const face = TextStyle(
+      fontFamily: 'Montserrat',
+      fontWeight: FontWeight.w900,
+      fontSize: 17,
+    );
+    // Builds the line as rich text, each word styled by
+    // [styleFor] — the outline copy and the fill copy share
+    // this layout, so they can never drift apart.
+    RichText buildLine(TextStyle Function(int) styleFor) {
+      return RichText(
+        textAlign: TextAlign.center,
+        text: TextSpan(
+          children: [
+            for (var i = 0; i < words.length; i++)
+              TextSpan(
+                text: i == words.length - 1 ? words[i] : '${words[i]} ',
+                style: styleFor(i),
+              ),
+          ],
+        ),
+      );
+    }
+
+    return Stack(
+      alignment: Alignment.center,
+      children: [
+        // The outline: the whole line stroked in black.
+        buildLine(
+          (_) => face.copyWith(
+            foreground: Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = 3.5
+              ..strokeJoin = StrokeJoin.round
+              ..color = const Color(0xFF000000),
+          ),
+        ),
+        // The fill: white words, the spoken one yellow.
+        buildLine(
+          (i) => face.copyWith(
+            color: Color(
+              i == active ? clipperAccentArgb : 0xFFFFFFFF,
+            ),
           ),
         ),
       ],
@@ -5610,6 +6313,46 @@ class _HomeScreenState extends State<HomeScreen> {
               'it on the timeline, with all its settings.',
               style: TextStyle(fontSize: 12),
             ),
+            const SizedBox(height: 12),
+            // Layout (wave 67): the Clipper layout bake — the
+            // clip's whole file re-made as a tall 1080x1920
+            // video, facecam on top, gameplay below, over a
+            // blurred copy of the frame. Like Replace above it
+            // is a BAKE: a new file takes the clip's place
+            // (one undo step), the kept window and every edit
+            // riding through. The button opens the setup
+            // sheet (the facecam box over the frame); the
+            // outcome line stands under the button, in the
+            // Replace habit. Offered on an ignored clip too,
+            // like the rows above: the bake is about the
+            // clip's file, not its place in the export.
+            OutlinedButton.icon(
+              // A key so tests can address this button
+              // directly.
+              key: const ValueKey<String>('trim-layout'),
+              onPressed: _layoutBusy ? null : _openLayoutSheet,
+              icon: const Icon(Icons.view_agenda_outlined),
+              label: const Text('Layout\u2026'),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Re-make this clip tall for streaming: the '
+              'camera picture on top, the game below.',
+              style: TextStyle(fontSize: 12),
+            ),
+            // While a bake runs, its progress line stands
+            // here (the button above is disabled meanwhile).
+            if (_layoutBusy) ...[
+              const SizedBox(height: 4),
+              const Text('Making the layout\u2026'),
+            ],
+            // The last bake's outcome, in plain words (the
+            // Replace message's habit): the made line, or the
+            // refusal/failure's own words.
+            if (_layoutMessage.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(_layoutMessage),
+            ],
             // Export this clip (wave 14): the one clip rendered on
             // its own — its trim, speed, effect and Voice Fix
             // under the project's colours and canvas — saved to
@@ -7694,6 +8437,22 @@ class _HomeScreenState extends State<HomeScreen> {
               style: TextStyle(fontSize: 12),
             ),
             const SizedBox(height: 8),
+            // Auto captions (wave 68): the phone listens to
+            // the selected clip itself and writes the lines.
+            // The button stands ABOVE the switch — it is the
+            // way in for a user who has no captions yet, and a
+            // successful listen turns the set on itself.
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                // A key so tests can address the button.
+                key: const ValueKey<String>('captions-auto'),
+                onPressed: _openAutoCaptions,
+                icon: const Icon(Icons.subtitles),
+                label: const Text('Auto captions'),
+              ),
+            ),
+            const SizedBox(height: 8),
             // The on/off switch: off, the lines and the style
             // sleep below and the export carries no captions.
             Row(
@@ -7732,6 +8491,46 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
               const SizedBox(height: 10),
+              // Style (wave 68): which LOOK draws the lines —
+              // the captions' own (Standard: the size,
+              // background and colour below) or the GTA6
+              // Clipper look, which owns its appearance.
+              const Text(
+                'Style',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 6),
+              SegmentedButton<CaptionLook>(
+                // A key so tests can address this control.
+                key: const ValueKey<String>('captions-look'),
+                segments: [
+                  for (final look in CaptionLook.values)
+                    ButtonSegment(
+                      value: look,
+                      label: Text(look.label),
+                    ),
+                ],
+                selected: {captions.style.look},
+                onSelectionChanged: (s) => _state.setCaptions(
+                  _state.project.captions.copyWith(
+                    style: _state.project.captions.style
+                        .copyWith(look: s.first),
+                  ),
+                ),
+              ),
+              // Under the Clipper look, what it is, in plain
+              // words — and the background and colour rows
+              // below sleep, because the look owns them (the
+              // title Clipper style's own habit).
+              if (captions.style.look == CaptionLook.clipper) ...[
+                const SizedBox(height: 6),
+                const Text(
+                  'Clipper style: white capitals with a black '
+                  'outline. The word being spoken turns yellow.',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ],
+              const SizedBox(height: 10),
               // Size: how big every line is drawn — the Text
               // panel's size choice, in its segmented style.
               const Text(
@@ -7757,6 +8556,12 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
               ),
+              // Background and Colour belong to the Standard
+              // look alone: under Clipper they sleep (the look
+              // owns its white and its outline — see the note
+              // above), so the two sections stand only while
+              // the standard look is chosen.
+              if (captions.style.look == CaptionLook.standard) ...[
               const SizedBox(height: 10),
               // Background: what sits behind the letters — the
               // dark bar, or nothing.
@@ -7812,6 +8617,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
               ),
+              ],
               // The length the windows are edited against, in
               // print, when there is a video to measure.
               if (totalSec > 0) ...[
@@ -7945,6 +8751,41 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     // Cancelled (or the screen went away): nothing changes.
     if (edited == null || !mounted) return;
+    // The line to store: the dialog's line, with the word
+    // timings (wave 68) dealt with honestly — they describe
+    // the words as HEARD, so an edit to the words retires
+    // them (the line then draws whole, like any typed line),
+    // while a moved window shifts them by the same amount,
+    // so the highlight still lands on the same speech.
+    var stored = edited;
+    if (edited.text != initial.text) {
+      // The words changed: the timings described other
+      // words, and are dropped (words: null by construction).
+      stored = CaptionLine(
+        startSeconds: edited.startSeconds,
+        endSeconds: edited.endSeconds,
+        text: edited.text,
+      );
+    } else if (initial.words != null &&
+        edited.startSeconds != initial.startSeconds) {
+      // The window moved, the words did not: shift every
+      // timing by the move, so they still describe the same
+      // speech in its new place.
+      final shift = edited.startSeconds - initial.startSeconds;
+      stored = CaptionLine(
+        startSeconds: edited.startSeconds,
+        endSeconds: edited.endSeconds,
+        text: edited.text,
+        words: [
+          for (final word in initial.words!)
+            CaptionWord(
+              text: word.text,
+              startSeconds: word.startSeconds + shift,
+              endSeconds: word.endSeconds + shift,
+            ),
+        ],
+      );
+    }
     // The stored lines with this one replaced. The state
     // re-sorts on the way in, so an edited window lands in its
     // new place in the order by itself.
@@ -7952,9 +8793,47 @@ class _HomeScreenState extends State<HomeScreen> {
     // The index may have shifted if lines were added while the
     // dialog was open — guard rather than guess.
     if (index >= updated.length) return;
-    updated[index] = edited;
+    updated[index] = stored;
     _state.setCaptions(
       _state.project.captions.copyWith(lines: updated),
+    );
+  }
+
+  // The Auto captions flow (wave 68): opens the listening
+  // sheet over the Captions panel. The sheet owns the whole
+  // flow — the language, the replace choice, the listening,
+  // the storing (one undo step) — and answers with how many
+  // cues it made, which this screen announces; a sheet
+  // dismissed without a finished listen answers nothing and
+  // nothing is announced (or changed).
+  Future<void> _openAutoCaptions() async {
+    // The sheet, answering the made cues' count on success.
+    final made = await showModalBottomSheet<int>(
+      context: context,
+      isScrollControlled: true,
+      // Drag-to-dismiss is off while a listen could be
+      // running (the Layout sheet's lesson): the sheet rests
+      // through its own buttons, and closing it mid-listen
+      // cancels the listen (see the sheet's dispose).
+      enableDrag: false,
+      builder: (sheetContext) => _AutoCaptionsSheet(
+        state: _state,
+        recognizer: _captionRecognizer,
+      ),
+    );
+    // Dismissed without a listen, or the screen is gone:
+    // nothing to announce.
+    if (made == null || !mounted) return;
+    // The outcome, in plain words: what was made, and that
+    // every line can be fixed by hand (a listener mishears
+    // names — the panel is the correction, by design).
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Auto captions made $made line${made == 1 ? '' : 's'}. '
+          'Tap any line to fix a word.',
+        ),
+      ),
     );
   }
 
@@ -9636,6 +10515,37 @@ class _HomeScreenState extends State<HomeScreen> {
             // The section's live part: the gate messages, the
             // Find button, the found list and the outcome line.
             _buildCutSilencesBody(),
+            // Loud moments (wave 64): Cut Silences' mirror
+            // image. Where that section hunts the QUIET
+            // stretches, this one hunts the LOUD ones — the
+            // Clipper skill's [LOUD +NdB] marks, as a scan:
+            // the clip is measured second by second, the peaks
+            // that stand well above the clip's own usual
+            // loudness are listed as ~30-second moments, and
+            // tapping one trims the clip to it. Like the scan
+            // above it, this one only proposes — nothing is
+            // trimmed until the user taps.
+            const SizedBox(height: 12),
+            const Text(
+              'Loud moments',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            // The scope and the vocabulary, as small print —
+            // the scan's honesty in one place: what it looks
+            // at, what counts as a loud moment, and what a
+            // tap does.
+            const Text(
+              'Looks at the clip as trimmed, at plain speed. '
+              'A loud moment is a peak at least 6 dB louder '
+              'than the clip\u2019s usual loudness, shown as '
+              'about 30 seconds around the peak. Tap a moment '
+              'to trim the clip to it.',
+            ),
+            const SizedBox(height: 8),
+            // The section's live part: the gate messages, the
+            // Find button, the found list and the outcome line.
+            _buildLoudMomentsBody(),
             // Sound Fades (wave 60): the selected clip's own
             // sound rising from silence at its start and
             // settling back at its end, so the clip joins its
@@ -10217,6 +11127,135 @@ class _HomeScreenState extends State<HomeScreen> {
     ];
   }
 
+  // The Loud moments section's live part (see the section
+  // header in the Audio panel): which clip it works on, why it
+  // cannot run when it cannot (no selection / an ignored clip
+  // / no sound / a sped-up clip / a frozen ending — each in
+  // plain words, worded for THIS section so its lines never
+  // collide with Cut Silences' own), the Find button, the
+  // found list and the last outcome line.
+  Widget _buildLoudMomentsBody() {
+    // The clip the section would work on.
+    final selected = _state.selectedClip;
+    // No selection (possible when the last clip was just
+    // deleted): say so instead of showing a dead button.
+    if (selected == null) {
+      return const Text('Select a clip on the timeline first.');
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // Which clip the scan and the trim belong to.
+        Text(
+          'Selected clip: ${selected.fileName}',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        const SizedBox(height: 4),
+        // The gates, in the order a user would meet them — the
+        // Cut Silences gates, for the same reasons: an ignored
+        // clip is out of the export already, a silent clip has
+        // nothing to hear, and the scan's moments are
+        // source-time positions the panel maps only at plain
+        // 1x speed with no frozen ending standing after the
+        // window (EditorState.setTrim stays the only road in).
+        if (selected.ignored)
+          const Text(
+            'This clip is ignored — restore it in the Trim panel '
+            'before checking its loud moments.',
+          )
+        else if (!selected.hasAudio)
+          const Text('This clip has no sound to check for loud moments.')
+        else if (selected.speed != 1.0 ||
+            selected.speedCurve != SpeedCurve.none)
+          const Text('Set the clip to plain 1x speed to find its '
+              'loud moments.')
+        else if (selected.freezeDuration > Duration.zero)
+          const Text(
+            'This clip\u2019s ending is frozen — take the '
+            'freeze off in the Trim panel before checking '
+            'its loud moments.',
+          )
+        else ...[
+          // Find: run the scan (disabled while one is running).
+          OutlinedButton.icon(
+            onPressed: _findingMoments ? null : _findLoudMoments,
+            icon: const Icon(Icons.volume_up),
+            label: const Text('Find loud moments'),
+          ),
+          // While the scan runs: a small spinner and its word.
+          if (_findingMoments) ...[
+            const SizedBox(height: 8),
+            const Row(
+              children: [
+                // The busy wheel, sized to sit beside text.
+                SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                SizedBox(width: 8),
+                Text('Listening for loud moments…'),
+              ],
+            ),
+          ],
+          // The found list, when a scan answered for THIS clip
+          // in THIS trim window (a re-trim or a clip switch
+          // retires the list — see _momentKeyFor).
+          if (_foundMoments != null &&
+              _foundMomentsKey == _momentKeyFor(selected))
+            ..._buildLoudMomentList(_foundMoments!),
+        ],
+        // The last outcome line, when there is one (an empty
+        // scan, a finished trim).
+        if (_momentMessage.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(_momentMessage),
+        ],
+      ],
+    );
+  }
+
+  // The found-moments list: the count line and one tappable
+  // row per moment — its start as a clock position inside the
+  // clip, its length, and how far its peak stands above the
+  // clip's usual loudness. Tapping a row trims the clip to
+  // that moment (one undo step, in the state). The rows sit in
+  // transparent Material for the same reason the silence rows
+  // do: a ListTile over the panel's DecoratedBox loses its ink
+  // without one.
+  List<Widget> _buildLoudMomentList(List<LoudMoment> moments) {
+    return [
+      const SizedBox(height: 8),
+      // The count line: how many moments the scan found.
+      Text(
+        'Found ${moments.length} loud moment'
+        '${moments.length == 1 ? '' : 's'}',
+      ),
+      // One row per moment, strongest first (the picker's
+      // order): start, length and the peak's height.
+      for (final moment in moments)
+        Material(
+          type: MaterialType.transparency,
+          child: ListTile(
+            // The tap IS the feature: trim the clip to this
+            // moment (see _applyLoudMoment).
+            onTap: () => _applyLoudMoment(moment),
+            title: Text(
+              '${formatClock(moment.start)} · '
+              '${(moment.length.inMilliseconds / 1000).toStringAsFixed(1)}s'
+              ' · +${moment.louderDb.round()} dB louder than usual',
+            ),
+            // The scissors cue: this row cuts the clip down
+            // to the moment it names.
+            trailing: const Icon(Icons.content_cut),
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+          ),
+        ),
+    ];
+  }
+
   // The Sound Fades section's live part (see the section
   // header in the Audio panel): why it cannot run when it
   // cannot (no selection / a clip with no sound — each in
@@ -10490,6 +11529,59 @@ class _HomeScreenState extends State<HomeScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _panelHeader('Export'),
+            // The File name field (wave 69): the name the main
+            // export will be saved under, chosen by the user
+            // instead of only ever the app's dated default. It
+            // opens pre-filled — with the project's remembered
+            // name when it has one, else with the name the app
+            // would use now (the selected preset's pattern, or
+            // the dated name) — and typing replaces it: the
+            // words are remembered on the project at once, and
+            // at export time they are cleaned (illegal
+            // characters stripped) and uniquified against the
+            // album. The ".mp4" is NOT part of the field: it
+            // stands as the suffix, the format's own ending.
+            const Text(
+              'File name',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              // A key so tests can address this field directly.
+              key: const ValueKey<String>('export-file-name'),
+              controller: _exportNameController,
+              // The name is settled before a render starts:
+              // the field sleeps while one runs.
+              enabled: !_exporting,
+              decoration: const InputDecoration(
+                hintText: 'Name this export',
+                suffixText: '.mp4',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+              onChanged: _onExportNameChanged,
+            ),
+            const SizedBox(height: 12),
+            // The panel's own Export button, under the field:
+            // the same action as the header pill and the tool
+            // line's Export tool — it renders the project and
+            // saves it under the name above.
+            SizedBox(
+              width: double.infinity,
+              height: 56,
+              child: ElevatedButton.icon(
+                // A key so tests can address this button.
+                key: const ValueKey<String>('export-panel-export'),
+                onPressed: _exporting || _state.project.isEmpty
+                    ? null
+                    : _export,
+                icon: const Icon(Icons.movie_creation_outlined, size: 28),
+                label: const Text(
+                  'Export',
+                  style: TextStyle(fontSize: 20),
+                ),
+              ),
+            ),
             // While the render runs: bar + percentage.
             if (_exporting) ...[
               LinearProgressIndicator(value: _exportProgress),
@@ -14126,6 +15218,672 @@ class _MotionKeyDialogState extends State<_MotionKeyDialog> {
           child: const Text('Save'),
         ),
       ],
+    );
+  }
+}
+
+// The Layout setup sheet (wave 67): the selected clip's
+// frame with ONE facecam box standing on it — drag the box
+// to move it, drag its corner handle to resize it — and the
+// Make button that bakes the tall layout with the box where
+// it stands. The sheet owns only the PLACING: the box starts
+// from the clip's remembered box, and Apply hands the placed
+// box to the screen's flow (which remembers it and bakes).
+// A refused or failed bake keeps the sheet open with the
+// reason standing in it, so the user can adjust and retry.
+class _LayoutSetupSheet extends StatefulWidget {
+  // Creates the sheet for [clip], drawing the box over
+  // [frameFile] (the clip's first filmstrip frame; null =
+  // a plain placeholder at the frame's shape) and calling
+  // [onApply] with the placed box — which answers null when
+  // the bake landed, or the failure's plain words.
+  const _LayoutSetupSheet({
+    required this.clip,
+    required this.frameFile,
+    required this.onApply,
+  });
+
+  // The clip being laid out (its remembered box starts the
+  // placing; its frame shape sizes the stage).
+  final Clip clip;
+
+  // The frame picture the box stands over (see above).
+  final File? frameFile;
+
+  // The Apply hand-off (see above).
+  final Future<String?> Function(FacecamBox box) onApply;
+
+  @override
+  State<_LayoutSetupSheet> createState() => _LayoutSetupSheetState();
+}
+
+// The sheet's state: the box as placed, the busy flag while
+// a bake runs, and the last failure's words.
+class _LayoutSetupSheetState extends State<_LayoutSetupSheet> {
+  // The box as placed: starts at the clip's remembered box,
+  // moves with the user's drags (pinned by FacecamBox
+  // .clamped on every move, so it can never leave the frame).
+  late FacecamBox _box = widget.clip.facecamBox;
+
+  // True while a bake runs: the buttons rest and the Make
+  // button says so.
+  bool _busy = false;
+
+  // The last bake's refusal/failure words, '' while none.
+  String _error = '';
+
+  // The stage's aspect: the clip's own frame shape, or a
+  // 16:9 stage when the size was never probed (the bake
+  // itself refuses an unknown size in its own words).
+  double get _aspect =>
+      widget.clip.sourceWidth > 0 && widget.clip.sourceHeight > 0
+          ? widget.clip.sourceWidth / widget.clip.sourceHeight
+          : 16 / 9;
+
+  // Apply: hand the placed box to the screen's flow; close
+  // when the bake landed, stand the reason when it did not.
+  Future<void> _apply() async {
+    setState(() {
+      _busy = true;
+      _error = '';
+    });
+    // The bake (the flow remembers the box, bakes, swaps).
+    final error = await widget.onApply(_box);
+    // The sheet may be gone by now.
+    if (!mounted) return;
+    if (error == null) {
+      // Landed: the sheet's work is done.
+      Navigator.of(context).pop();
+      return;
+    }
+    // Refused or failed: stay open, reason standing.
+    setState(() {
+      _busy = false;
+      _error = error;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // The ambient scheme: the error tone for the reason line.
+    final scheme = Theme.of(context).colorScheme;
+    // The box's colour: the PlayCut yellow — the layout is
+    // the Clipper section's craft, and the box must read over
+    // any frame.
+    const boxColor = Color(0xFFFFD21F);
+    return SafeArea(
+      // A key so tests can find the very sheet.
+      child: Padding(
+        key: const ValueKey<String>('trim-layout-sheet'),
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // The sheet's name.
+            Text(
+              'Layout',
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            const SizedBox(height: 4),
+            // What happens, in one tight line.
+            const Text(
+              'Drag the yellow box over the camera picture. '
+              'The clip is re-made tall: camera on top, '
+              'game below.',
+            ),
+            const SizedBox(height: 12),
+            // The stage: the clip's frame at its own shape,
+            // capped in height so the sheet stays a sheet on
+            // a tall frame, with the box standing over it.
+            Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 300),
+                child: AspectRatio(
+                  aspectRatio: _aspect,
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      // The stage's pixel size: the fractions'
+                      // base for every position below.
+                      final stageW = constraints.maxWidth;
+                      final stageH = constraints.maxHeight;
+                      return Stack(
+                        children: [
+                          // The frame itself, or the plain
+                          // placeholder when no frame could
+                          // be extracted.
+                          Positioned.fill(
+                            child: widget.frameFile != null
+                                ? Image.file(
+                                    widget.frameFile!,
+                                    fit: BoxFit.fill,
+                                  )
+                                : Container(
+                                    color:
+                                        scheme.surfaceContainerHighest,
+                                    child: Icon(
+                                      Icons.movie_outlined,
+                                      color: scheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                          ),
+                          // The facecam box: a yellow outline
+                          // over a faint yellow wash, draggable
+                          // by its body.
+                          Positioned(
+                            left: _box.x * stageW,
+                            top: _box.y * stageH,
+                            width: _box.w * stageW,
+                            height: _box.h * stageH,
+                            child: GestureDetector(
+                              // A key so tests can drag the
+                              // very box.
+                              key: const ValueKey<String>(
+                                  'trim-layout-box'),
+                              onPanUpdate: _busy
+                                  ? null
+                                  : (details) {
+                                      // Move: the drag's delta
+                                      // as frame fractions,
+                                      // pinned inside.
+                                      setState(() {
+                                        _box = _box
+                                            .copyWith(
+                                              x: _box.x +
+                                                  details.delta.dx /
+                                                      stageW,
+                                              y: _box.y +
+                                                  details.delta.dy /
+                                                      stageH,
+                                            )
+                                            .clamped();
+                                      });
+                                    },
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color:
+                                      boxColor.withValues(alpha: 0.15),
+                                  border: Border.all(
+                                    color: boxColor,
+                                    width: 2,
+                                  ),
+                                  borderRadius:
+                                      BorderRadius.circular(6),
+                                ),
+                                child: const Center(
+                                  child: Icon(
+                                    Icons.videocam,
+                                    color: boxColor,
+                                    size: 20,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                          // The resize handle: a yellow disc at
+                          // the box's bottom-right corner,
+                          // draggable to grow/shrink the box.
+                          Positioned(
+                            left: (_box.x + _box.w) * stageW - 14,
+                            top: (_box.y + _box.h) * stageH - 14,
+                            width: 28,
+                            height: 28,
+                            child: GestureDetector(
+                              // A key so tests can drag the
+                              // very handle.
+                              key: const ValueKey<String>(
+                                  'trim-layout-box-handle'),
+                              onPanUpdate: _busy
+                                  ? null
+                                  : (details) {
+                                      // Resize: the drag's
+                                      // delta grows the box's
+                                      // far corner, pinned.
+                                      setState(() {
+                                        _box = _box
+                                            .copyWith(
+                                              w: _box.w +
+                                                  details.delta.dx /
+                                                      stageW,
+                                              h: _box.h +
+                                                  details.delta.dy /
+                                                      stageH,
+                                            )
+                                            .clamped();
+                                      });
+                                    },
+                              child: Container(
+                                decoration: const BoxDecoration(
+                                  color: boxColor,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(
+                                  Icons.open_in_full,
+                                  size: 14,
+                                  color: Colors.black,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            // The box's size, in plain percentages.
+            Text(
+              'Camera box: ${(_box.w * 100).round()}% wide, '
+              '${(_box.h * 100).round()}% tall',
+              style: TextStyle(color: scheme.onSurfaceVariant),
+            ),
+            // The last failure's words, when a bake was refused.
+            if (_error.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                _error,
+                style: TextStyle(color: scheme.error),
+              ),
+            ],
+            const SizedBox(height: 16),
+            // The sheet's actions: rest, or bake.
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                // Rest: close, changing nothing.
+                TextButton(
+                  onPressed: _busy
+                      ? null
+                      : () => Navigator.of(context).pop(),
+                  child: const Text('Cancel'),
+                ),
+                const SizedBox(width: 8),
+                // Bake: the tall layout with the box as placed.
+                FilledButton.icon(
+                  // A key so tests can press the very button.
+                  key: const ValueKey<String>('trim-layout-apply'),
+                  onPressed: _busy ? null : _apply,
+                  icon: _busy
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                          ),
+                        )
+                      : const Icon(Icons.view_agenda_outlined),
+                  label: Text(_busy ? 'Making\u2026' : 'Make the layout'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// The Auto captions sheet (wave 68): the Captions panel's
+// "Auto captions" button opens it over the editor. The user
+// picks the clip's language, chooses whether the new cues
+// replace the captions already there, and taps Start — the
+// phone's own speech listener (the CaptionRecognizer seam)
+// hears the selected clip's used window, and the heard cues
+// are stored on the project as ordinary caption lines in
+// the Clipper look (one undo step), ready to edit like any
+// typed line. While listening, the sheet shows the progress
+// and a Cancel that stops cleanly — existing captions are
+// never touched by a listen that did not finish. The sheet
+// answers the made cues' count on success (the screen
+// announces it); every other way out answers nothing.
+class _AutoCaptionsSheet extends StatefulWidget {
+  // The editor's state: the sheet reads the selected clip
+  // and the current captions from it, and stores the result
+  // through it.
+  final EditorState state;
+
+  // The speech listener (the screen's seam — a fake in
+  // tests, the phone's on-device recogniser in the app).
+  final CaptionRecognizer recognizer;
+
+  const _AutoCaptionsSheet({
+    required this.state,
+    required this.recognizer,
+  });
+
+  @override
+  State<_AutoCaptionsSheet> createState() => _AutoCaptionsSheetState();
+}
+
+class _AutoCaptionsSheetState extends State<_AutoCaptionsSheet> {
+  // The language to listen for (the sheet's picker —
+  // English until the user picks another).
+  CaptionLanguage _language = CaptionLanguage.english;
+
+  // Whether the new cues replace the captions already
+  // there (the sheet's switch — off until the user turns
+  // it on: replacing is never the silent default).
+  bool _replace = false;
+
+  // True while a listen is running.
+  bool _working = false;
+
+  // The listen's progress, 0–1 (per finished chunk).
+  double _progress = 0;
+
+  // The last listen's failure, in plain words ('' = none).
+  String _error = '';
+
+  // True when the last listen ended by the user's Cancel —
+  // shown as its own line, not as an error.
+  bool _cancelled = false;
+
+  @override
+  void dispose() {
+    // A sheet closed mid-listen (the back button) cancels
+    // the listen: a result nobody is waiting for must not
+    // land on the project behind the user's back.
+    if (_working) widget.recognizer.cancel();
+    super.dispose();
+  }
+
+  // Why the listening cannot run on the selected clip, in
+  // plain words — or null when it can. The gates are the
+  // Loud moments gates' family, for the same reasons: an
+  // ignored clip has no timeline place for cues, a silent
+  // clip has nothing to hear, a backwards clip's speech
+  // runs the wrong way, and the window maps onto the
+  // timeline only at plain 1x speed with no curve.
+  String? get _gate {
+    // The clip the sheet would listen to.
+    final clip = widget.state.selectedClip;
+    if (clip == null) return 'Select a clip on the timeline first.';
+    if (clip.ignored) {
+      return 'This clip is ignored — restore it in the Trim '
+          'panel before making captions from it.';
+    }
+    if (!clip.hasAudio) return 'This clip has no sound to listen to.';
+    if (clip.reversed) {
+      return 'This clip plays backwards — turn Play backwards '
+          'off in the Trim panel first.';
+    }
+    if (clip.speed != 1.0 || clip.speedCurve != SpeedCurve.none) {
+      return 'Set the clip to plain 1x speed to make captions '
+          'from it.';
+    }
+    return null;
+  }
+
+  // The Start flow: listen to the selected clip's used
+  // window, group the heard segments into cues on the
+  // timeline, and store them (one undo step) — replacing
+  // the current lines only when the user turned Replace
+  // on, adding alongside them otherwise. The captions set
+  // is switched on and dressed in the Clipper look, the
+  // style auto captions are made in.
+  Future<void> _start() async {
+    // The clip and its timeline place (the gates in build
+    // keep Start unreachable without both, but stay safe).
+    final clip = widget.state.selectedClip;
+    if (clip == null) return;
+    final timelineStart =
+        clipTimelineStart(widget.state.project, clip);
+    if (timelineStart == null) return;
+    // Working on; earlier outcomes are stale now.
+    setState(() {
+      _working = true;
+      _progress = 0;
+      _error = '';
+      _cancelled = false;
+    });
+    try {
+      // Listen to exactly the used window of the clip's
+      // file, in the picked language.
+      final segments = await widget.recognizer.recognize(
+        sourcePath: clip.sourcePath,
+        windowStart: clip.trimStart,
+        windowLength: clip.trimLength,
+        language: _language,
+        onProgress: (fraction) {
+          if (mounted) setState(() => _progress = fraction);
+        },
+      );
+      // The sheet may be gone by now (its dispose cancelled
+      // the listen, so this is a guard, not an expectation).
+      if (!mounted) return;
+      // The heard segments as caption cues on the timeline.
+      final cues = groupCaptionCues(
+        segments,
+        timelineStart: timelineStart,
+      );
+      // Heard segments always group into at least one cue;
+      // an empty haul is the no-words outcome all the same,
+      // said in the same words the recogniser uses.
+      if (cues.isEmpty) {
+        setState(() {
+          _working = false;
+          _error = 'No words could be heard in this clip. '
+              'Auto captions work best on clear speech.';
+        });
+        return;
+      }
+      // The captions as they now stand (re-read: the store
+      // below is the only write, one undo step).
+      final current = widget.state.project.captions;
+      // Replace only on the user's word; otherwise the new
+      // cues join the lines already there (setCaptions
+      // stores them sorted, as always).
+      final lines = _replace ? cues : [...current.lines, ...cues];
+      widget.state.setCaptions(
+        current.copyWith(
+          enabled: true,
+          lines: lines,
+          style: current.style.copyWith(look: CaptionLook.clipper),
+        ),
+      );
+      // Done: answer the count (the screen announces it).
+      Navigator.of(context).pop(cues.length);
+    } on CaptionRecognitionException catch (e) {
+      // A named failure: a cancel reads as its own line,
+      // everything else as the error it is — the stored
+      // captions were never touched either way.
+      if (!mounted) return;
+      setState(() {
+        _working = false;
+        if (e.code == 'cancelled') {
+          _cancelled = true;
+        } else {
+          _error = e.message;
+        }
+      });
+    } catch (e) {
+      // An unexpected failure still shows its real reason
+      // (LESSONS.md rule 3), never a generic "failed".
+      if (!mounted) return;
+      setState(() {
+        _working = false;
+        _error = '$e';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // The ambient scheme: the error tone for the failure line.
+    final scheme = Theme.of(context).colorScheme;
+    // The clip the sheet would listen to (for its name line).
+    final clip = widget.state.selectedClip;
+    // Why the listening cannot run, when it cannot.
+    final gate = _gate;
+    // How many worded caption lines already stand — the
+    // replace choice only exists when there is something
+    // to replace.
+    final existing = widget.state.project.captions.lines
+        .where((line) => line.hasText)
+        .length;
+    return SafeArea(
+      child: Padding(
+        // A key so tests can find the very sheet.
+        key: const ValueKey<String>('auto-captions-sheet'),
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // The sheet's name.
+            Text(
+              'Auto captions',
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
+            const SizedBox(height: 4),
+            // What happens, and the privacy promise, in plain
+            // words: the listening is on the phone itself.
+            const Text(
+              'Cutroom listens to the selected clip on this '
+              'phone and writes the captions for you. Nothing '
+              'is uploaded.',
+            ),
+            // Which clip will be listened to.
+            if (clip != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Selected clip: ${clip.fileName}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
+            const SizedBox(height: 12),
+            // The language picker: one chip per offered
+            // language — the recogniser is asked for exactly
+            // the picked one, never quietly another.
+            const Text(
+              'Language',
+              style: TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final language in CaptionLanguage.values)
+                  ChoiceChip(
+                    // A key so tests can pick a language.
+                    key: ValueKey<String>(
+                      'auto-captions-language-${language.name}',
+                    ),
+                    label: Text(language.label),
+                    selected: _language == language,
+                    onSelected: _working
+                        ? null
+                        : (picked) {
+                            if (picked) {
+                              setState(() => _language = language);
+                            }
+                          },
+                  ),
+              ],
+            ),
+            // The replace choice, only when captions already
+            // stand: replacing is asked, never assumed.
+            if (existing > 0) ...[
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'Replace the current captions '
+                      '($existing line${existing == 1 ? '' : 's'})',
+                    ),
+                  ),
+                  Switch(
+                    // A key so tests can address the switch.
+                    key: const ValueKey<String>('auto-captions-replace'),
+                    value: _replace,
+                    onChanged: _working
+                        ? null
+                        : (on) => setState(() => _replace = on),
+                  ),
+                ],
+              ),
+              // What the switch's position means, in plain
+              // words, either way it stands.
+              Text(
+                _replace
+                    ? 'Your current captions will be replaced '
+                        'by the new ones.'
+                    : 'Off: your current captions stay, and the '
+                        'new ones are added with them.',
+                style: const TextStyle(fontSize: 12),
+              ),
+            ],
+            // The gate, when the listening cannot run.
+            if (gate != null) ...[
+              const SizedBox(height: 12),
+              Text(gate),
+            ],
+            // A cancelled listen's line (not an error — the
+            // user asked for it).
+            if (_cancelled) ...[
+              const SizedBox(height: 12),
+              const Text(
+                'Listening was cancelled — your captions were '
+                'not changed.',
+              ),
+            ],
+            // The last failure, in its own plain words.
+            if (_error.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text(
+                _error,
+                style: TextStyle(color: scheme.error),
+              ),
+            ],
+            // While listening: the progress bar, its percent,
+            // and the way out.
+            if (_working) ...[
+              const SizedBox(height: 16),
+              LinearProgressIndicator(
+                // A key so tests can find the progress bar.
+                key: const ValueKey<String>('auto-captions-progress'),
+                value: _progress,
+              ),
+              const SizedBox(height: 8),
+              Text('Listening… ${(_progress * 100).round()}%'),
+            ],
+            const SizedBox(height: 16),
+            // The sheet's actions: while listening, Cancel
+            // (which stops the listen and keeps every stored
+            // caption); at rest, Close and Start.
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                if (_working)
+                  TextButton(
+                    // A key so tests can cancel the listen.
+                    key: const ValueKey<String>('auto-captions-cancel'),
+                    onPressed: () => widget.recognizer.cancel(),
+                    child: const Text('Cancel'),
+                  )
+                else
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: const Text('Close'),
+                  ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  // A key so tests can start the listen.
+                  key: const ValueKey<String>('auto-captions-start'),
+                  onPressed: (_working || gate != null) ? null : _start,
+                  icon: const Icon(Icons.subtitles),
+                  label: const Text('Start listening'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
