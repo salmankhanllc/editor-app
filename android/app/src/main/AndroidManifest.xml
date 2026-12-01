@@ -69,5 +69,14 @@
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>
         </intent>
+        <!-- Package visibility for the "Post to TikTok" flow: on
+             Android 11+ the app can only SEE another app it names
+             here — without these two lines the installed check in
+             MainActivity.kt (isPackageInstalled) would answer "not
+             installed" even on phones where TikTok is installed.
+             Both builds are named: the global app and the regional
+             one some markets get instead. -->
+        <package android:name="com.zhiliaoapp.musically"/>
+        <package android:name="com.ss.android.ugc.trill"/>
     </queries>
 </manifest>
