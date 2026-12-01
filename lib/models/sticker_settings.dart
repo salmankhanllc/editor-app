@@ -1,5 +1,6 @@
-// sticker_settings.dart — the project's one sticker: a single emoji
-// shown over the exported video, CapCut style.
+// sticker_settings.dart — the project's one sticker: a single emoji,
+// a graphic badge, or one of the user's OWN photos (My Stickers,
+// wave 39), shown over the exported video, CapCut style.
 //
 // Like the title, the sticker is PROJECT-wide (one sticker per
 // project) and lives on the Project value, so editing it is an
@@ -9,9 +10,28 @@
 // two overlays are placed by the very same PNG-overlay step of the
 // export: at export time the chosen emoji is drawn into a PNG and
 // the command builder overlays that PNG on the finished video,
-// exactly like the title PNG. This file only DESCRIBES the choice.
+// exactly like the title PNG. A photo sticker rides the same step:
+// the export resizes the photo itself into the sticker PNG (its
+// aspect kept), so the builder never knows which kind it placed.
+// This file only DESCRIBES the choice.
 
+import 'motion_track.dart';
 import 'title_settings.dart';
+
+// The result line spoken when an export's sticker is one of the
+// user's own photos whose file is no longer on the phone: the
+// video is still made — WITHOUT the sticker — and the gap is
+// named in these exact words (the missing-part rule: never a
+// silent swap, never a failed export over a missing sticker).
+const String stickerImageMissingVideoMessage =
+    'The sticker photo could not be found, so the video was '
+    'made without it.';
+
+// The photo editor's twin of the line above, for a photo save
+// whose sticker photo has left the phone.
+const String stickerImageMissingPhotoMessage =
+    'The sticker photo could not be found, so the photo was '
+    'made without it.';
 
 // The emoji the Sticker panel offers, in display order: the faces,
 // reactions and celebration marks people reach for most in a video.
@@ -82,11 +102,13 @@ enum StickerBadge {
   final int argb;
 }
 
-// The whole sticker of a project: which emoji OR which badge, plus
-// its position, size and timing. Immutable, like every other model
-// value here. An empty [emoji] with no [badge] means "no sticker"
-// — the export then adds nothing. Choosing one kind clears the
-// other (the state enforces that): a project has ONE sticker.
+// The whole sticker of a project: which emoji OR which badge OR
+// which of the user's own photos, plus its position, size, timing
+// and keyframe motion. Immutable, like every other model value
+// here. An empty [emoji] with no [badge] and no [imagePath] means
+// "no sticker" — the export then adds nothing. Choosing one kind
+// clears the others (the panels enforce that in their copyWith
+// calls): a project has ONE sticker.
 class StickerSettings {
   // The chosen emoji ('' = no emoji). One of
   // [stickerEmojiChoices] when it comes from the panel, but the
@@ -98,6 +120,17 @@ class StickerSettings {
   // emoji — is the sticker that gets drawn.
   final StickerBadge? badge;
 
+  // The chosen OWN photo ('' = no photo sticker): the path of
+  // the app's-own-storage copy the My Stickers shelf keeps
+  // (storage/my_stickers_store.dart) — never the picker's path,
+  // which the system may clear. When set, it — not the emoji or
+  // the badge — is the sticker that gets drawn: the export
+  // resizes the photo into the sticker PNG, keeping its aspect.
+  // A photo whose file has left the phone is not silently
+  // swapped: the export proceeds WITHOUT a sticker and names
+  // the gap in its result line (the missing-part rule).
+  final String imagePath;
+
   // Where the sticker sits on the frame (the title's positions).
   final TitlePosition position;
 
@@ -107,27 +140,48 @@ class StickerSettings {
   // How long the sticker stays on screen (the title's timings).
   final TitleTiming timing;
 
+  // The sticker's keyframe track (models/motion_track.dart),
+  // when a named Move from the Sticker panel's Movement section
+  // is on: the sticker's centre and size travel along the track
+  // across its timing window, baked by the export as one PNG per
+  // sampled moment — the title's motion machinery, shared. Null
+  // — the default, and what every save from before Moves existed
+  // loads — is no movement: the sticker sits at [position] for
+  // its whole timing, exactly as it always has.
+  final MotionTrack? motion;
+
   const StickerSettings({
     this.emoji = '',
     this.badge,
+    this.imagePath = '',
     this.position = TitlePosition.bottom,
     this.size = TitleSize.medium,
     this.timing = TitleTiming.wholeVideo,
+    this.motion,
   });
 
-  // True when there is a sticker to draw (an emoji or a badge).
-  bool get hasSticker => emoji.isNotEmpty || badge != null;
+  // True when there is a sticker to draw (an emoji, a badge, or
+  // one of the user's own photos).
+  bool get hasSticker =>
+      emoji.isNotEmpty || badge != null || imagePath.isNotEmpty;
 
   // This sticker as a plain JSON map for the project auto-save: the
-  // emoji itself, the badge by enum name (null when none), plus
-  // every choice by enum name.
+  // emoji itself, the badge by enum name (null when none), the
+  // photo sticker's stored path, plus every choice by enum name.
   Map<String, dynamic> toJson() {
     return {
       'emoji': emoji,
       'badge': badge?.name,
+      // The photo sticker's path ('' when none) — the key stays
+      // either way, so the save's shape never changes.
+      'imagePath': imagePath,
       'position': position.name,
       'size': size.name,
       'timing': timing.name,
+      // The motion track's own map, or null when no Move is on —
+      // the key stays either way, so the save's shape never
+      // changes (the title map's habit).
+      'motion': motion?.toJson(),
     };
   }
 
@@ -156,11 +210,23 @@ class StickerSettings {
     return StickerSettings(
       emoji: json['emoji'] as String,
       badge: badge,
+      // The photo sticker's path, read leniently like the badge:
+      // saves written before photo stickers existed carry no
+      // imagePath key and load with no photo sticker.
+      imagePath: json['imagePath'] is String ? json['imagePath'] as String : '',
       position:
           pick(TitlePosition.values, json['position'], TitlePosition.bottom),
       size: pick(TitleSize.values, json['size'], TitleSize.medium),
       timing:
           pick(TitleTiming.values, json['timing'], TitleTiming.wholeVideo),
+      // The motion key is read leniently the same way: a save
+      // from before Moves existed carries no track (or a null
+      // one) and loads still, exactly as it was saved.
+      motion: json['motion'] is Map
+          ? MotionTrack.fromJson(
+              (json['motion'] as Map).cast<String, dynamic>(),
+            )
+          : null,
     );
   }
 
@@ -168,20 +234,28 @@ class StickerSettings {
   // the one way to REMOVE the badge: a plain copyWith cannot
   // express "set badge back to null", so clearing is an explicit
   // flag, the same habit as the audio model's clearMusic.
+  // [clearImage] does the same job for the photo sticker, and
+  // [clearMotion] for the motion track.
   StickerSettings copyWith({
     String? emoji,
     StickerBadge? badge,
+    String? imagePath,
     TitlePosition? position,
     TitleSize? size,
     TitleTiming? timing,
+    MotionTrack? motion,
     bool clearBadge = false,
+    bool clearImage = false,
+    bool clearMotion = false,
   }) {
     return StickerSettings(
       emoji: emoji ?? this.emoji,
       badge: clearBadge ? null : (badge ?? this.badge),
+      imagePath: clearImage ? '' : (imagePath ?? this.imagePath),
       position: position ?? this.position,
       size: size ?? this.size,
       timing: timing ?? this.timing,
+      motion: clearMotion ? null : (motion ?? this.motion),
     );
   }
 }
