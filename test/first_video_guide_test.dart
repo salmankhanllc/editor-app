@@ -321,7 +321,7 @@ void main() {
       for (var i = 0; i < 100; i++) {
         await tester.pump(const Duration(milliseconds: 50));
         if (find
-            .textContaining('Saved to your Gallery')
+            .textContaining('Saved as')
             .evaluate()
             .isNotEmpty) {
           break;
@@ -333,7 +333,7 @@ void main() {
     await tester.pump();
 
     // The export landed, in plain words...
-    expect(find.textContaining('Saved to your Gallery'), findsWidgets);
+    expect(find.textContaining('Saved as'), findsWidgets);
     // ...and the flag is persisted: the run is done.
     expect(await kv.getString('guided.done'), '1');
 
