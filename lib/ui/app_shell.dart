@@ -18,6 +18,9 @@
 //     one-job doors: "Make a Collage" (2–4 photos in one picture
 //     — ui/collage_screen.dart) and "Photo to Video" (one photo
 //     rendered into a silent clip that starts a new project),
+//     and a third row's wide "Clipper" door (a YouTube stream
+//     link downloaded into a new project — ui/clipper_screen.dart,
+//     wave 63),
 //     a "Start from a template" strip (the six structural
 //     templates as sideways cards — the Templates tab's own
 //     start, without leaving Home; a project started here is
@@ -67,6 +70,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../account/account_store.dart';
 import '../account/key_value_store.dart';
+import '../clipper/clipper_source.dart';
+import '../clipper/youtube_clipper_source.dart';
 import '../engine/filter_preview_service.dart';
 import '../engine/photo_preview_service.dart';
 import '../engine/photo_video_builder.dart';
@@ -90,6 +95,7 @@ import '../storage/project_library.dart';
 import '../updates/update_service.dart';
 import 'brand_screen.dart';
 import 'help_center_screen.dart';
+import 'clipper_screen.dart';
 import 'collage_screen.dart';
 import 'home_screen.dart';
 import 'photo_editor_screen.dart';
@@ -264,6 +270,7 @@ class AppShell extends StatefulWidget {
     this.packagePicker,
     this.photoVideoService,
     this.photoVideoPicker,
+    this.clipperSource,
     this.onAccentChanged,
   });
 
@@ -309,6 +316,13 @@ class AppShell extends StatefulWidget {
   // Null = the real file picker, images only.
   final Future<String?> Function()? photoVideoPicker;
 
+  // Optional YouTube source for the Clipper door (Home's
+  // Clipper card): fetches a linked video's facts and
+  // downloads it into a new project. Null = the real
+  // YouTube source; tests pass a fake, so the door's flow
+  // runs without the network.
+  final ClipperSource? clipperSource;
+
   // Optional accent-change callback, handed on to Settings (via
   // the editor and the Me tab) so a pick recolours the app at once.
   final void Function(int argb)? onAccentChanged;
@@ -347,6 +361,11 @@ class _AppShellState extends State<AppShell> {
   // the one handed in, or the real platform one.
   late final PhotoToVideoService _photoVideos =
       widget.photoVideoService ?? createDefaultPhotoToVideoService();
+
+  // The YouTube source behind the Clipper door (Home's
+  // Clipper card): the one handed in, or the real one.
+  late final ClipperSource _clipper =
+      widget.clipperSource ?? createDefaultClipperSource();
 
   // The media bridge the built package is handed to for sharing
   // (its shareFile route — the data export's own route).
@@ -934,6 +953,78 @@ class _AppShellState extends State<AppShell> {
     await _openEditor(summary.id, seeded, summary.name);
   }
 
+  // ---- clipper ------------------------------------------------------
+
+  // Home's Clipper card (and its shortcut): the Clipper
+  // screen's door (wave 63). The screen takes the link,
+  // fetches the video and downloads it; a finished download
+  // comes back as a ClipperResult, and the project is then
+  // started here, the way Photo to Video starts its project
+  // in this file. Backing out of the screen answers null —
+  // nothing is created, nothing is said.
+  Future<void> _openClipper() async {
+    // The screen's answer: the downloaded file and its
+    // facts, or null when the user left without one.
+    final result = await Navigator.of(context).push<ClipperResult>(
+      MaterialPageRoute<ClipperResult>(
+        builder: (_) => ClipperScreen(source: _clipper),
+      ),
+    );
+    if (result == null || !mounted) return;
+    await _startClipperProject(result);
+  }
+
+  // A finished Clipper download becomes a project: the
+  // user's defaults, on the canvas the downloaded frame's
+  // shape asks for, holding the one downloaded clip — named
+  // after the video — and opened in the editor, where the
+  // stream is trimmed and cut like any other project's.
+  Future<void> _startClipperProject(ClipperResult result) async {
+    // The canvas that fits the downloaded frame: a tall
+    // frame asks for the portrait canvas, a wide one for
+    // landscape, a square one for square — the photo-to-
+    // video door's bucketing, in the clip's own shape.
+    final canvas = result.height > result.width
+        ? CanvasPreset.portrait916
+        : result.width > result.height
+            ? CanvasPreset.landscape169
+            : CanvasPreset.square11;
+    // The new project: the defaults, on that canvas,
+    // holding the one downloaded clip. The clip's facts are
+    // the fetched video's own (it IS that exact stream);
+    // a muxed stream always carries sound, so hasAudio is
+    // honestly true.
+    final seeded = (await _projectFromDefaults()).copyWith(
+      canvas: canvas,
+      clips: [
+        // Prefixed like the photo-to-video clip: this file
+        // also uses dart:ui's Clip.
+        clip_model.Clip(
+          id: 'clip-1',
+          sourcePath: result.filePath,
+          fileName: result.filePath.split('/').last,
+          sourceDuration: result.duration,
+          trimStart: Duration.zero,
+          trimEnd: result.duration,
+          sourceWidth: result.width,
+          sourceHeight: result.height,
+          hasAudio: true,
+        ),
+      ],
+    );
+    // The project is named after the video (a title-less
+    // answer — never expected from YouTube — falls back to
+    // a plain name), and exists in the lists from the
+    // start, like every new project.
+    final title = result.title.trim();
+    final summary = await _library.create(
+      name: title.isEmpty ? 'YouTube clip' : title,
+      project: seeded,
+    );
+    if (!mounted) return;
+    await _openEditor(summary.id, seeded, summary.name);
+  }
+
   // ---- Templates ----------------------------------------------------
 
   // A tapped look: the confirm sheet first ("Start a new video
@@ -1401,7 +1492,7 @@ class _AppShellState extends State<AppShell> {
   @override
   Widget build(BuildContext context) {
     // The bar's title follows the tab.
-    const titles = ['Editor', 'Templates', 'My Projects', 'Me'];
+    const titles = ['Cutroom', 'Templates', 'My Projects', 'Me'];
     return Scaffold(
       appBar: AppBar(title: Text(titles[_tabIndex])),
       // All four tabs stay built (IndexedStack), so each keeps its
@@ -1416,6 +1507,7 @@ class _AppShellState extends State<AppShell> {
             onEditPhoto: () => unawaited(_startPhotoEdit()),
             onMakeCollage: () => unawaited(_openCollage()),
             onPhotoToVideo: () => unawaited(_startPhotoToVideo()),
+            onClipper: () => unawaited(_openClipper()),
             // A strip card tapped: the Templates tab's own start
             // (confirm sheet, then the planned project in the
             // editor), with the project named after its template.
@@ -1586,6 +1678,7 @@ class _ProjectThumb extends StatelessWidget {
 
 // The HOME tab: the New Video and Edit Photo cards, the second
 // row of one-job doors (Make a Collage, Photo to Video), the
+// third row's wide Clipper door, the
 // "Start from a template" strip, the recent projects, and the
 // shortcuts grid — nothing else, nothing fake.
 class _HomeTab extends StatelessWidget {
@@ -1606,6 +1699,9 @@ class _HomeTab extends StatelessWidget {
 
   // The Photo to Video card (and its shortcut) tapped.
   final VoidCallback onPhotoToVideo;
+
+  // The Clipper card (and its shortcut) tapped.
+  final VoidCallback onClipper;
 
   // A "Start from a template" strip card tapped (the shell
   // confirms, then starts the planned project in the editor).
@@ -1630,6 +1726,7 @@ class _HomeTab extends StatelessWidget {
     required this.onEditPhoto,
     required this.onMakeCollage,
     required this.onPhotoToVideo,
+    required this.onClipper,
     required this.onPickStructural,
     required this.onOpenProject,
     required this.onOpenLibrary,
@@ -1647,7 +1744,7 @@ class _HomeTab extends StatelessWidget {
           // The greeting block: the wordmark and one quiet line
           // set the professional tone before the actions begin.
           Text(
-            'Editor',
+            'Cutroom',
             style: Theme.of(context).textTheme.titleLarge,
           ),
           const SizedBox(height: 4),
@@ -1731,6 +1828,33 @@ class _HomeTab extends StatelessWidget {
                   onTap: onPhotoToVideo,
                   // A key so tests can press the very card.
                   actionKey: const ValueKey<String>('home-photo-to-video'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          // The third row: the PlayCut door, wide — one card
+          // across the full row, in the same uniform door
+          // style (wave 63; named and marked PlayCut in
+          // wave 67 — the Clipper section's own brand). It
+          // stands alone in its row because the door it
+          // opens is a bigger job than the photo doors
+          // beside it: a whole stream video fetched from
+          // a link.
+          Row(
+            children: [
+              // PlayCut: a uniform door card, full width,
+              // wearing its black/yellow mark in the tile.
+              Expanded(
+                child: DoorCard(
+                  icon: Icons.content_cut,
+                  title: 'PlayCut',
+                  subtitle: 'Clips from a stream link',
+                  onTap: onClipper,
+                  // A key so tests can press the very card.
+                  actionKey: const ValueKey<String>('home-clipper'),
+                  // The PlayCut brand mark (wave 67).
+                  markAsset: 'assets/images/playcut-mark.png',
                 ),
               ),
             ],
@@ -1937,10 +2061,11 @@ class _HomeTab extends StatelessWidget {
           const SizedBox(height: 24),
           // The shortcuts heading.
           const SectionLabel('Shortcuts', bottomPadding: 12),
-          // Seven shortcuts, every one a real destination: New
+          // Eight shortcuts, every one a real destination: New
           // Video (the same action as the big card), Edit Photo
           // (the photo editor), Collage (the collage screen),
-          // Photo to Video (the photo-to-video door), My
+          // Photo to Video (the photo-to-video door), Clipper
+          // (the stream-link door), My
           // Projects (the Library tab), Templates (the Templates
           // tab) and Help (the Help Center).
           GridView.count(
@@ -1970,6 +2095,12 @@ class _HomeTab extends StatelessWidget {
                 icon: Icons.slideshow,
                 label: 'Photo to Video',
                 onTap: onPhotoToVideo,
+              ),
+              _ShortcutCard(
+                icon: Icons.content_cut,
+                // The Clipper section's brand name (wave 67).
+                label: 'PlayCut',
+                onTap: onClipper,
               ),
               _ShortcutCard(
                 icon: Icons.video_library,
