@@ -71,9 +71,10 @@ AppDirectClipService serviceFor(
   required FakeCaptionRecognizer recognizer,
   FakeFaceFinder? faceFinder,
   FakeClipLayoutService? layoutService,
+  FakeFfmpegRunner? runner,
 }) {
   return AppDirectClipService(
-    runner: FakeFfmpegRunner(),
+    runner: runner ?? FakeFfmpegRunner(),
     probe: FakeMediaProbe(),
     momentFinder: finder,
     recognizer: recognizer,
@@ -446,6 +447,271 @@ void main() {
       expect(layout.asks, isEmpty);
       expect(made!.faceLayout, isFalse);
       expect(File(made.filePath).existsSync(), isTrue);
+    });
+
+    testWidgets('a broken face reader is not asked again in the batch',
+        (tester) async {
+      // Wave 82: the reader fails with a GENERIC error
+      // (the shape the phone crash took — not one of the
+      // named kinds). The first clip still lands
+      // full-frame, flagged; the second render of the
+      // same batch never asks the reader again, and
+      // lands flagged too.
+      final faceFinder = FakeFaceFinder(
+        error: StateError('the detector died natively'),
+      );
+      final layout = FakeClipLayoutService(dir);
+      final service = serviceFor(
+        dir,
+        finder: FakeMomentFinder(series: shoutSeries()),
+        recognizer: FakeCaptionRecognizer(),
+        faceFinder: faceFinder,
+        layoutService: layout,
+      );
+      final first = await tester.runAsync(
+        () => service.render(
+          sourcePath: '/video.mp4',
+          sourceWidth: 1920,
+          sourceHeight: 1080,
+          sourceDuration: const Duration(seconds: 120),
+          moment: moment,
+          title: 'One',
+          token: DirectClipToken(),
+          onProgress: (_, _) {},
+        ),
+      );
+      final second = await tester.runAsync(
+        () => service.render(
+          sourcePath: '/video.mp4',
+          sourceWidth: 1920,
+          sourceHeight: 1080,
+          sourceDuration: const Duration(seconds: 120),
+          moment: moment,
+          title: 'Two',
+          token: DirectClipToken(),
+          onProgress: (_, _) {},
+        ),
+      );
+      // Asked ONCE, across both renders.
+      expect(faceFinder.asks, hasLength(1));
+      expect(layout.asks, isEmpty);
+      expect(first!.faceLayout, isFalse);
+      expect(first.faceCheckFailed, isTrue);
+      expect(second!.faceLayout, isFalse);
+      expect(second.faceCheckFailed, isTrue);
+      expect(File(first.filePath).existsSync(), isTrue);
+      expect(File(second.filePath).existsSync(), isTrue);
+    });
+  });
+
+  group('render captions strip (wave 83)', () {
+    // The framing group's moment, now WITH the heard
+    // words standing inside it (47–58 of the source,
+    // inside the 40–70 window): five timed words, so
+    // five caption states — the per-line spelling would
+    // have made five looped inputs of them.
+    const spokenMoment = ClipMoment(
+      start: Duration(seconds: 40),
+      end: Duration(seconds: 70),
+      peakAt: Duration(seconds: 50),
+      peakDb: -10,
+      louderDb: 20,
+      score: 65,
+      segments: [],
+      title: '',
+    );
+
+    // The export call among a render's runner calls:
+    // the one carrying the filter graph.
+    List<String> exportCallOf(FakeFfmpegRunner runner) {
+      return runner.calls.firstWhere(
+        (args) => args.contains('-filter_complex'),
+      );
+    }
+
+    // The inputs of an argument list, in order.
+    List<String> inputsOf(List<String> args) {
+      return [
+        for (var i = 0; i + 1 < args.length; i++)
+          if (args[i] == '-i') args[i + 1],
+      ];
+    }
+
+    testWidgets('the words ride ONE strip: an encode '
+        'before the export, one APNG input, no caption '
+        'PNG inputs', (tester) async {
+      final runner = FakeFfmpegRunner();
+      final moment = ClipMoment(
+        start: spokenMoment.start,
+        end: spokenMoment.end,
+        peakAt: spokenMoment.peakAt,
+        peakDb: spokenMoment.peakDb,
+        louderDb: spokenMoment.louderDb,
+        score: spokenMoment.score,
+        segments: [heard()],
+        title: '',
+      );
+      final service = serviceFor(
+        dir,
+        finder: FakeMomentFinder(series: shoutSeries()),
+        recognizer: FakeCaptionRecognizer(),
+        runner: runner,
+      );
+      final made = await tester.runAsync(
+        () => service.render(
+          sourcePath: '/video.mp4',
+          sourceWidth: 1920,
+          sourceHeight: 1080,
+          sourceDuration: const Duration(seconds: 120),
+          moment: moment,
+          title: 'The goal',
+          token: DirectClipToken(),
+          onProgress: (_, _) {},
+        ),
+      );
+      expect(File(made!.filePath).existsSync(), isTrue);
+
+      // The strip encode ran, before the export: a
+      // concat read written to the strip file.
+      final stripAt = runner.calls.indexWhere(
+        (args) => args.contains('concat'),
+      );
+      expect(stripAt, greaterThanOrEqualTo(0));
+      final stripArgs = runner.calls[stripAt];
+      expect(stripArgs, containsAll(['-c:v', 'apng', '-r', '10']));
+      expect(stripArgs.last, endsWith('captions.apng'));
+      final exportAt = runner.calls.indexWhere(
+        (args) => args.contains('-filter_complex'),
+      );
+      expect(exportAt, greaterThan(stripAt));
+
+      // The export's inputs: the source, the title PNG,
+      // and the ONE strip — no caption PNG anywhere,
+      // however many words the moment carries.
+      final exportArgs = exportCallOf(runner);
+      final inputs = inputsOf(exportArgs);
+      expect(inputs, hasLength(3));
+      expect(inputs[0], '/video.mp4');
+      expect(inputs[1], endsWith('title.png'));
+      expect(inputs[2], endsWith('captions.apng'));
+      expect(
+        inputs.where((path) => path.contains('caption_')),
+        isEmpty,
+      );
+      // The strip input is capped at the clip's 30
+      // seconds, not looped.
+      final stripInputAt = exportArgs.indexOf(inputs[2]);
+      expect(
+        exportArgs.sublist(stripInputAt - 3, stripInputAt + 1),
+        ['-t', '30.000', '-i', inputs[2]],
+      );
+      // The graph: the title's step and the strip's ONE
+      // step (input 2, at the full-frame band top), and
+      // no per-word enable windows at all. (The blur
+      // fill's own overlay in the segment chain spells
+      // differently — no x= — so the PNG-statement shape
+      // counts exactly the title and the strip.)
+      final graph =
+          exportArgs[exportArgs.indexOf('-filter_complex') + 1];
+      expect(
+        graph,
+        contains("[2:v]overlay=x=(W-w)/2:y='0.17*H':shortest=1"),
+      );
+      expect(graph, isNot(contains('between(t')));
+      expect('overlay=x=(W-w)/2'.allMatches(graph).length, 2);
+
+      // The scratch (states, list, strip) went with the
+      // render, like always.
+      final leftovers = dir
+          .listSync(recursive: true)
+          .where((e) => e.path.contains('work_'));
+      expect(leftovers, isEmpty);
+    });
+
+    testWidgets('the face path: the strip stands under '
+        'the seam, still one input', (tester) async {
+      final runner = FakeFfmpegRunner();
+      final moment = ClipMoment(
+        start: spokenMoment.start,
+        end: spokenMoment.end,
+        peakAt: spokenMoment.peakAt,
+        peakDb: spokenMoment.peakDb,
+        louderDb: spokenMoment.louderDb,
+        score: spokenMoment.score,
+        segments: [heard()],
+        title: '',
+      );
+      final service = serviceFor(
+        dir,
+        finder: FakeMomentFinder(series: shoutSeries()),
+        recognizer: FakeCaptionRecognizer(),
+        faceFinder: FakeFaceFinder(
+          face: const FaceBox(x: 0.4, y: 0.1, w: 0.2, h: 0.3),
+        ),
+        layoutService: FakeClipLayoutService(dir),
+        runner: runner,
+      );
+      final made = await tester.runAsync(
+        () => service.render(
+          sourcePath: '/video.mp4',
+          sourceWidth: 1920,
+          sourceHeight: 1080,
+          sourceDuration: const Duration(seconds: 120),
+          moment: moment,
+          title: 'The goal',
+          token: DirectClipToken(),
+          onProgress: (_, _) {},
+        ),
+      );
+      expect(made!.faceLayout, isTrue);
+      // One strip input, and its step's top is the seam
+      // fraction — not the full-frame path's 0.17.
+      final exportArgs = exportCallOf(runner);
+      final inputs = inputsOf(exportArgs);
+      expect(
+        inputs.where((path) => path.endsWith('.apng')),
+        hasLength(1),
+      );
+      expect(
+        inputs.where((path) => path.contains('caption_')),
+        isEmpty,
+      );
+      final graph =
+          exportArgs[exportArgs.indexOf('-filter_complex') + 1];
+      expect(graph, contains("[2:v]overlay=x=(W-w)/2:y='0."));
+      expect(graph, isNot(contains("y='0.17*H'")));
+    });
+
+    testWidgets('a moment with no words names no '
+        'captions at all', (tester) async {
+      final runner = FakeFfmpegRunner();
+      final service = serviceFor(
+        dir,
+        finder: FakeMomentFinder(series: shoutSeries()),
+        recognizer: FakeCaptionRecognizer(),
+        runner: runner,
+      );
+      final made = await tester.runAsync(
+        () => service.render(
+          sourcePath: '/video.mp4',
+          sourceWidth: 1920,
+          sourceHeight: 1080,
+          sourceDuration: const Duration(seconds: 120),
+          moment: spokenMoment,
+          title: 'The goal',
+          token: DirectClipToken(),
+          onProgress: (_, _) {},
+        ),
+      );
+      expect(File(made!.filePath).existsSync(), isTrue);
+      // No strip encode ran, and the export holds only
+      // the source and the title.
+      expect(
+        runner.calls.where((args) => args.contains('concat')),
+        isEmpty,
+      );
+      final inputs = inputsOf(exportCallOf(runner));
+      expect(inputs, hasLength(2));
     });
   });
 }
