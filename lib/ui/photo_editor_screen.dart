@@ -61,6 +61,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../account/key_value_store.dart';
+import '../engine/cutout_service.dart';
 import '../engine/ffmpeg_command_builder.dart';
 import '../engine/ffmpeg_runner.dart';
 import '../engine/photo_batch.dart';
@@ -68,6 +69,7 @@ import '../engine/photo_command_builder.dart';
 import '../engine/photo_preview_service.dart';
 import '../engine/title_png.dart';
 import '../models/background_settings.dart';
+import '../models/cutout_settings.dart';
 import '../models/double_exposure.dart';
 import '../models/fix_settings.dart';
 import '../models/photo_colour.dart';
@@ -89,6 +91,7 @@ import '../storage/photo_edit_file.dart';
 import '../storage/photo_store.dart';
 import 'background_row.dart';
 import 'brand_widgets.dart';
+import 'cutout_sheet.dart';
 import 'my_sticker_tile.dart';
 import 'design_widgets.dart';
 
@@ -145,6 +148,8 @@ class PhotoEditorScreen extends StatefulWidget {
     this.manyPhotosPicker,
     this.myStickersStore,
     this.stickerImagePicker,
+    this.cutoutService,
+    this.cutoutImagePicker,
   });
 
   // The photo edit this screen opens with (a resumed save, or a
@@ -260,6 +265,24 @@ class PhotoEditorScreen extends StatefulWidget {
   // a canned pick — the HomeScreen.overlayPicker seam, mirrored.
   final Future<StickerImagePick?> Function()? stickerImagePicker;
 
+  // Optional Person Cutout baker for the Edit file row's
+  // Person Cutout flow (wave 73): cuts the person out of
+  // this photo over a new background, and the edit then
+  // stands on the cutout file (the original photo file is
+  // never changed). The app uses the real baker over the
+  // screen's own runner with the platform person
+  // segmenter; widget tests pass a fake that records the
+  // ask and writes dummy bytes. Null = the real baker is
+  // created — the HomeScreen.cutoutService seam, mirrored.
+  final PersonCutoutService? cutoutService;
+
+  // Optional background-photo picker for the Cutout sheet's
+  // image background (wave 73): answers the picked photo's
+  // path, or null when the user cancelled. The app leaves
+  // this null and the flow uses the platform file picker;
+  // widget tests pass a fake that answers a canned path.
+  final Future<String?> Function()? cutoutImagePicker;
+
   @override
   State<PhotoEditorScreen> createState() => _PhotoEditorScreenState();
 }
@@ -287,6 +310,13 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
   // one handed in, otherwise the real app-storage importer (the
   // video editor's pattern, unchanged).
   late final LutStore _lutStore = widget.lutStore ?? AppLutStore();
+  // The Person Cutout baker for the Edit file row's flow
+  // (wave 73): the one handed in (tests) when there is one,
+  // otherwise the platform default over the screen's own
+  // runner — the Save render's executor, so one screen
+  // never runs two engines.
+  late final PersonCutoutService _cutoutService =
+      widget.cutoutService ?? createDefaultCutoutService(runner: _runner);
 
   // The My Looks shelf (the user's own saved grades) over the
   // same string store as the photo save — the video editor reads
@@ -318,6 +348,15 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
   // a named gap (LUT, double exposure), or the one refusal.
   // Empty until one of the row's actions runs.
   String _editFileMessage = '';
+
+  // The Person Cutout flow's state (Edit file row, wave 73):
+  // [_cutoutBusy] rests the row's button while a bake runs
+  // (the sheet carries the live progress and the Cancel);
+  // [_cutoutMessage] is the flow's own outcome line under
+  // the row — the made line, the cancelled line, or the
+  // refusal/failure's plain words — '' until a bake lands.
+  bool _cutoutBusy = false;
+  String _cutoutMessage = '';
 
   // Batch state (wave 42): a batch of photos being rendered
   // with the current edit, one by one. _batching while it runs;
@@ -852,6 +891,168 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
       _batchMessage = '';
     });
     _commit(fresh);
+  }
+
+  // ---- person cutout --------------------------------------
+
+  // The Edit file row's Person Cutout flow (wave 73): open
+  // the shared setup sheet — the photo, the three
+  // backgrounds, the still's limits in plain words — and,
+  // on the sheet's Make, bake the cutout through the
+  // screen's cutout service seam. The finished photo
+  // becomes THIS edit's photo (the Change photo swap's
+  // shape, minus the fresh defaults: the edit's look rides
+  // onto the cutout, because the cutout is this photo with
+  // a new background, not a new photo). The original photo
+  // file is never changed — the bake writes a new file and
+  // the edit stands on it; Change photo remains the way
+  // back. This editor has no Undo (the Edits panel says
+  // so), and the outcome line says exactly what happened.
+  Future<void> _openPhotoCutoutSheet() async {
+    // The photo's size: the edit's stored facts, or a fresh
+    // measure when they were never probed.
+    var width = _edit.sourceWidth;
+    var height = _edit.sourceHeight;
+    if (width <= 0 || height <= 0) {
+      // The decoded size, or the edit's zeros when the
+      // photo cannot be read (the bake then refuses in its
+      // own "size is not known" words).
+      final size = await decodePhotoSize(_edit.sourcePath);
+      if (!mounted) return;
+      if (size != null) {
+        width = size.width.round();
+        height = size.height.round();
+      }
+    }
+    // The screen may be gone by now.
+    if (!mounted) return;
+    // A fresh attempt retires the last bake's outcome line.
+    setState(() => _cutoutMessage = '');
+    // The setup sheet itself: it owns the choice, the
+    // progress and the Cancel, and calls back to bake.
+    // Drag-to-dismiss is OFF, like the video editor's
+    // sheet: a bake in flight must not be dismissible by
+    // accident.
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      enableDrag: false,
+      builder: (sheetContext) => CutoutSheet(
+        frameFile: File(_edit.sourcePath),
+        aspect: width > 0 && height > 0 ? width / height : 4 / 3,
+        introText: 'Keeps the person in this photo and replaces '
+            'the background behind them. It runs on this '
+            'phone \u2014 nothing is uploaded. This edit will '
+            'stand on the cutout photo; your original photo '
+            'file is not changed.',
+        limitsText: 'The outline is read once, at up to 720 '
+            'wide, then stretched back to the photo\u2019s '
+            'full size \u2014 edges can be soft where hair '
+            'meets the background.',
+        blockedReason: null,
+        pickBackgroundImage:
+            widget.cutoutImagePicker ?? _pickCutoutImageFromFiles,
+        onApply: (settings, onProgress, token) => _applyPhotoCutout(
+          settings,
+          onProgress,
+          token,
+          photoWidth: width,
+          photoHeight: height,
+        ),
+        onCancelRun: _cutoutService.cancelCurrentRun,
+      ),
+    );
+  }
+
+  // The platform route behind the Cutout sheet's
+  // background-photo pick: the system file picker in image
+  // mode (the Change photo flow's twin). Answers the
+  // picked photo's path, or null when the user cancelled
+  // (or the platform handed back no usable file).
+  Future<String?> _pickCutoutImageFromFiles() async {
+    // file_picker with the image type.
+    final files = await FilePicker.pickFiles(type: FileType.image);
+    // The user cancelled the picker: nothing to do.
+    if (files.isEmpty) return null;
+    // The one chosen file's path (see the video twin).
+    return files.first.path;
+  }
+
+  // One still cutout bake for the current photo with the
+  // sheet's [settings]: bake through the service (its
+  // progress and the token ride through), then swap the
+  // edit onto the finished file. Answers null when the
+  // bake landed (the sheet then closes), or the failure's
+  // plain words (the sheet stays open and shows them, and
+  // the row's outcome line carries them too). A cancelled
+  // bake answers the word 'cancelled', which the sheet
+  // reads off its token and closes on.
+  Future<String?> _applyPhotoCutout(
+    CutoutSettings settings,
+    CutoutProgress onProgress,
+    CutoutCancelToken token, {
+    required int photoWidth,
+    required int photoHeight,
+  }) async {
+    // The busy flag rests the row's button meanwhile.
+    setState(() => _cutoutBusy = true);
+    try {
+      // The bake itself, through the screen's seam.
+      final result = await _cutoutService.cutoutStill(
+        photoPath: _edit.sourcePath,
+        photoWidth: photoWidth,
+        photoHeight: photoHeight,
+        settings: settings,
+        token: token,
+        onProgress: onProgress,
+      );
+      // The screen may be gone by now.
+      if (!mounted) return null;
+      // The swap: the preview's base follows the new file,
+      // and the last save's word belonged to the old photo
+      // (the Change photo habit) — then the edit itself is
+      // committed onto the cutout, its look untouched.
+      setState(() {
+        _baseFile = File(result.filePath);
+        _baseSize =
+            Size(result.width.toDouble(), result.height.toDouble());
+        _saveMessage = '';
+        _saveFailed = false;
+        _lastSavedPath = null;
+        _cutoutMessage = 'Person cutout made \u2014 this edit now '
+            'stands on the cutout photo. Your original photo '
+            'was not changed.';
+      });
+      _commit(_edit.copyWith(
+        sourcePath: result.filePath,
+        sourceWidth: result.width,
+        sourceHeight: result.height,
+      ));
+      // Landed: the sheet closes.
+      return null;
+    } on CutoutCancelled {
+      // The user's own stop: the row's line says so, and
+      // the sheet closes on its token (see the header).
+      if (mounted) {
+        setState(() => _cutoutMessage =
+            'Person cutout cancelled \u2014 nothing was changed.');
+      }
+      return 'cancelled';
+    } on CutoutException catch (e) {
+      // A named refusal or failure: the row's line and the
+      // sheet both carry its plain words; the edit stands
+      // on the photo it stood on.
+      if (mounted) setState(() => _cutoutMessage = e.message);
+      return e.message;
+    } catch (e) {
+      // Anything else the service throws is still reported
+      // in words, never swallowed (LESSONS rule 3).
+      if (mounted) setState(() => _cutoutMessage = '$e');
+      return '$e';
+    } finally {
+      // The bake is over either way: the button wakes.
+      if (mounted) setState(() => _cutoutBusy = false);
+    }
   }
 
   // Starts the local filter slider values from a stored look
@@ -2164,6 +2365,23 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                 onPressed: _saving ? null : _useEditOnManyPhotos,
                 child: const Text('Use this edit on many photos'),
               ),
+              // Person Cutout (wave 73): keep the person in
+              // this photo, replace the background — read on
+              // the phone itself, nothing uploaded. It is a
+              // whole-edit act like this row's others: the
+              // edit ends up standing on the cutout file (the
+              // original photo is never changed). Its sheet
+              // carries the choice, progress and Cancel; its
+              // outcome line stands under the row.
+              TextButton(
+                key: const ValueKey<String>('photo-person-cutout'),
+                style: style,
+                onPressed:
+                    _saving || _batching || _cutoutBusy
+                        ? null
+                        : _openPhotoCutoutSheet,
+                child: const Text('Person Cutout'),
+              ),
             ],
           ),
           // The outcome line: what the last of the file / replay
@@ -2176,6 +2394,29 @@ class _PhotoEditorScreenState extends State<PhotoEditorScreen> {
                 _editFileMessage,
                 key: const ValueKey<String>('edit-file-message'),
                 style: const TextStyle(fontSize: 12),
+              ),
+            ),
+          // The Person Cutout flow's outcome line (wave 73):
+          // the made line, the cancelled line, or the
+          // refusal/failure's own words.
+          if (_cutoutMessage.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(left: 12, bottom: 2),
+              child: Text(
+                _cutoutMessage,
+                key: const ValueKey<String>('photo-cutout-message'),
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+          // While a still bake runs, its standing line (the
+          // sheet carries the live progress; this is the
+          // row's own guard made visible).
+          if (_cutoutBusy)
+            const Padding(
+              padding: EdgeInsets.only(left: 12, bottom: 2),
+              child: Text(
+                'Making the cutout\u2026',
+                style: TextStyle(fontSize: 12),
               ),
             ),
         ],
