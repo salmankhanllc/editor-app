@@ -24,6 +24,7 @@ import '../models/fix_settings.dart';
 import '../models/logo_settings.dart';
 import '../models/overlay_settings.dart';
 import '../models/placed_sound.dart';
+import '../models/placed_sticker.dart';
 import '../models/polish_recipe.dart';
 import '../models/project.dart';
 import '../models/saved_setup.dart';
@@ -737,82 +738,181 @@ class EditorState extends ChangeNotifier {
     if (clip.freezeDuration > Duration.zero) {
       return (cut: 0, tooSmall: 0);
     }
+    // The shared piece-building walk (see _piecesAfterCutting):
+    // split at the silences' boundaries, the silent pieces
+    // ignored.
+    final built = _piecesAfterCutting(clip, silences);
+    // Nothing could be cut: leave the project exactly as it is.
+    if (built.ordered == null) {
+      return (cut: 0, tooSmall: built.tooSmall);
+    }
+    // Swap the clip for its pieces — one commit, one undo step.
+    final clips = [..._project.clips];
+    clips.replaceRange(index, index + 1, built.ordered!);
+    _commit(_project.copyWith(clips: clips));
+    return (cut: built.cut, tooSmall: built.tooSmall);
+  }
+
+  // Applies the Perfect Cuts review's confirmed removals to
+  // one clip (wave 75): the ticked proposals' ranges, merged
+  // by the sheet (engine/perfect_cuts.dart), are cut out of
+  // the clip's used window exactly the way Cut Silences cuts
+  // — the clip is split at each range's boundaries and the
+  // removed pieces are marked IGNORED (not deleted — the
+  // user can restore any of them from the Trim panel), all
+  // in ONE undo step however many ranges were ticked.
+  // [removals] are measured from the start of the clip's
+  // trim window in source time (the review only runs at
+  // plain 1x speed, so no speed mapping applies).
+  //
+  // The refusals are Cut Silences' own, for the same
+  // reasons: a missing clip or an empty list changes
+  // nothing, and a clip carrying a freeze is refused
+  // outright — the review's ranges are positions inside
+  // the moving window, while the freeze stands after it,
+  // outside everything the review heard (see cutSilences).
+  // A range whose cutting would strand a piece shorter
+  // than [_minPiece] is skipped and counted in the
+  // result's tooSmall, left exactly as it is.
+  //
+  // Returns how many ranges were cut and how many were
+  // skipped as too small, for the panel's plain-words
+  // result line.
+  ({int cut, int tooSmall}) applyPerfectCuts(
+    String clipId,
+    List<SilenceRange> removals,
+  ) {
+    // Where the clip sits on the timeline (nothing to cut
+    // without it).
+    final index = _project.clips.indexWhere((c) => c.id == clipId);
+    if (index < 0 || removals.isEmpty) return (cut: 0, tooSmall: 0);
+    // The clip being cut.
+    final clip = _project.clips[index];
+    // The freeze refusal (see cutSilences' note).
+    if (clip.freezeDuration > Duration.zero) {
+      return (cut: 0, tooSmall: 0);
+    }
+    // The shared piece-building walk (see _piecesAfterCutting):
+    // split at the ranges' boundaries, the ranged pieces
+    // ignored.
+    final built = _piecesAfterCutting(clip, removals);
+    // Nothing could be cut: leave the project exactly as it is.
+    if (built.ordered == null) {
+      return (cut: 0, tooSmall: built.tooSmall);
+    }
+    // Swap the clip for its pieces — one commit, one undo step.
+    final clips = [..._project.clips];
+    clips.replaceRange(index, index + 1, built.ordered!);
+    _commit(_project.copyWith(clips: clips));
+    return (cut: built.cut, tooSmall: built.tooSmall);
+  }
+
+  // The piece-building walk Cut Silences and Perfect Cuts
+  // share: given [clip] and the window-relative [ranges] to
+  // cut out of its used window, build the clips the clip
+  // becomes — the sound between the ranges as ordinary
+  // pieces, each range itself as an IGNORED piece — in
+  // timeline order (reversed for a backwards clip, whose
+  // pieces must stand end-first to play the window
+  // backwards with the cut pieces left out). Answers the
+  // pieces (null when nothing could be cut) and the
+  // outcome counts.
+  //
+  // A range is SKIPPED — counted in tooSmall and left
+  // exactly as it is — when cutting it would strand a
+  // piece shorter than [_minPiece]: the range itself is
+  // shorter than that, or the sound between it and the
+  // previous cut (or the window's start) or between it
+  // and the next range (or the window's end) is shorter
+  // than that. A range touching an edge or a neighbour
+  // range leaves NO piece on that side, which is always
+  // fine. Overlapping ranges collapse into one another
+  // as the walk passes them.
+  ({List<Clip>? ordered, int cut, int tooSmall}) _piecesAfterCutting(
+    Clip clip,
+    List<SilenceRange> ranges,
+  ) {
     // The window's length: every range is measured inside it.
     final window = clip.trimLength;
-    // The silences in window order (the scan reports them so, but
-    // the boundary walk below depends on it — sort a copy).
-    final sorted = [...silences]
+    // The ranges in window order (the callers report them
+    // so, but the boundary walk below depends on it — sort
+    // a copy).
+    final sorted = [...ranges]
       ..sort((a, b) => a.start.compareTo(b.start));
-    // The pieces to build, as window-relative (start, end, silent)
-    // spans. Sound pieces keep the clip's own ignored flag (the
-    // panel never offers this operation on an ignored clip, but
-    // the pieces of one would stay ignored, honestly); silent
-    // pieces are always ignored.
-    final pieces = <({Duration start, Duration end, bool silent})>[];
-    // The window position the last cut ended at: the next sound
-    // piece starts here.
+    // The pieces to build, as window-relative (start, end,
+    // cutOut) spans. Sound pieces keep the clip's own
+    // ignored flag (the panels never offer these operations
+    // on an ignored clip, but the pieces of one would stay
+    // ignored, honestly); cut-out pieces are always ignored.
+    final pieces = <({Duration start, Duration end, bool cutOut})>[];
+    // The window position the last cut ended at: the next
+    // sound piece starts here.
     var cursor = Duration.zero;
-    // The outcome counts for the panel's result line.
+    // The outcome counts for the callers' result lines.
     var cut = 0;
     var tooSmall = 0;
     for (var i = 0; i < sorted.length; i++) {
-      // This silence, clamped into the window and past the cursor
-      // (an overlap with the previous cut collapses into it).
+      // This range, clamped into the window and past the
+      // cursor (an overlap with the previous cut collapses
+      // into it).
       var start = sorted[i].start;
       if (start < cursor) start = cursor;
       var end = sorted[i].end;
       if (end > window) end = window;
-      // Nothing of this silence is left inside the window (it sat
-      // wholly past the end, or a previous cut consumed it): it is
-      // neither cut nor counted — it was never really offered.
+      // Nothing of this range is left inside the window (it
+      // sat wholly past the end, or a previous cut consumed
+      // it): it is neither cut nor counted — it was never
+      // really offered.
       if (end <= start) continue;
       // The sound this cut would leave on its left: from the
-      // cursor to the silence's start.
+      // cursor to the range's start.
       final leftPiece = start - cursor;
-      // The sound it would leave on its right: from its end to the
-      // next silence's start (clamped into the window), or to the
-      // window's end when no silence follows.
+      // The sound it would leave on its right: from its end
+      // to the next range's start (clamped into the window),
+      // or to the window's end when no range follows.
       var nextStart = window;
       if (i + 1 < sorted.length && sorted[i + 1].start < nextStart) {
         nextStart = sorted[i + 1].start;
       }
       final rightPiece = nextStart > end ? nextStart - end : Duration.zero;
-      // Too small to cut: the silence itself under the floor, or a
-      // non-empty neighbouring sound piece under the floor. The
-      // silence stays in the video, untouched.
+      // Too small to cut: the range itself under the floor,
+      // or a non-empty neighbouring sound piece under the
+      // floor. The range stays in the video, untouched.
       if (end - start < _minPiece ||
           (leftPiece > Duration.zero && leftPiece < _minPiece) ||
           (rightPiece > Duration.zero && rightPiece < _minPiece)) {
         tooSmall++;
         continue;
       }
-      // The sound before the silence becomes a piece of its own
-      // (unless the silence touches the cursor — then there is
-      // none).
+      // The sound before the range becomes a piece of its
+      // own (unless the range touches the cursor — then
+      // there is none).
       if (start > cursor) {
-        pieces.add((start: cursor, end: start, silent: false));
+        pieces.add((start: cursor, end: start, cutOut: false));
       }
-      // The silence itself: a piece, marked to be ignored.
-      pieces.add((start: start, end: end, silent: true));
-      // The next sound starts where this silence ended.
+      // The range itself: a piece, marked to be ignored.
+      pieces.add((start: start, end: end, cutOut: true));
+      // The next sound starts where this range ended.
       cursor = end;
       cut++;
     }
-    // Nothing could be cut: leave the project exactly as it is.
-    if (cut == 0) return (cut: 0, tooSmall: tooSmall);
+    // Nothing could be cut: the caller leaves the project
+    // exactly as it is (no undo step is spent on a no-op).
+    if (cut == 0) return (ordered: null, cut: 0, tooSmall: tooSmall);
     // The sound after the last cut, out to the window's end.
     if (cursor < window) {
-      pieces.add((start: cursor, end: window, silent: false));
+      pieces.add((start: cursor, end: window, cutOut: false));
     }
-    // Build the piece clips: the first keeps the clip's id (so a
-    // selection on it survives), the rest get fresh ids. Every
-    // piece inherits the clip's settings through copyWith; only
-    // the window, the ignored flag and the sound fades differ —
-    // the pieces are born FADELESS (both fades zeroed): a piece
-    // is a fragment of the clip, not an ending or a beginning
-    // of one, and the original's fades riding onto the pieces
-    // would dip the sound at every cut the operation makes.
-    // The user can fade any piece afterwards like any clip.
+    // Build the piece clips: the first keeps the clip's id
+    // (so a selection on it survives), the rest get fresh
+    // ids. Every piece inherits the clip's settings through
+    // copyWith; only the window, the ignored flag and the
+    // sound fades differ — the pieces are born FADELESS
+    // (both fades zeroed): a piece is a fragment of the
+    // clip, not an ending or a beginning of one, and the
+    // original's fades riding onto the pieces would dip
+    // the sound at every cut the operation makes. The user
+    // can fade any piece afterwards like any clip.
     final newClips = <Clip>[];
     for (var k = 0; k < pieces.length; k++) {
       // This piece's span and nature.
@@ -821,7 +921,7 @@ class EditorState extends ChangeNotifier {
         id: k == 0 ? clip.id : 'clip-${_nextId++}',
         trimStart: clip.trimStart + piece.start,
         trimEnd: clip.trimStart + piece.end,
-        ignored: piece.silent || clip.ignored,
+        ignored: piece.cutOut || clip.ignored,
         fadeInDuration: Duration.zero,
         fadeOutDuration: Duration.zero,
       ));
@@ -829,18 +929,14 @@ class EditorState extends ChangeNotifier {
     // A backwards clip plays its window end-first, so its
     // pieces must stand in REVERSE window order (each piece
     // still backwards itself, through copyWith): joined that
-    // way they play the whole window backwards with the silent
+    // way they play the whole window backwards with the cut
     // pieces left out — the same cut, in the direction the
     // clip plays. (The id-keeping piece lands last in that
     // order; the selection follows the id, not the position,
     // so it survives just the same.)
     final ordered =
         clip.reversed ? newClips.reversed.toList() : newClips;
-    // Swap the clip for its pieces — one commit, one undo step.
-    final clips = [..._project.clips];
-    clips.replaceRange(index, index + 1, ordered);
-    _commit(_project.copyWith(clips: clips));
-    return (cut: cut, tooSmall: tooSmall);
+    return (ordered: ordered, cut: cut, tooSmall: tooSmall);
   }
 
   // Removes one clip from the timeline.
@@ -906,6 +1002,43 @@ class EditorState extends ChangeNotifier {
       _selectedClipId = copy.id;
       _splitOffset = null;
     }
+    notifyListeners();
+  }
+
+  // Inserts an already-built clip (wave 73) IMMEDIATELY
+  // AFTER the clip named by [afterClipId] — the Person
+  // Cutout bake's landing: the cutout is a NEW clip made
+  // from the original's used window, and it belongs next
+  // to the clip it came from, not at the timeline's end
+  // (addClips' home) where the user would have to hunt for
+  // it. The clip arrives fully built (the caller probed
+  // its file and made it with makeClip, so its id is fresh
+  // and its window is its whole file). One commit = one
+  // undo step: one Undo takes the cutout back off and
+  // restores the project byte-for-byte; the original clip
+  // is never touched. The selection moves onto the new
+  // clip — the user just made it and is now working on it
+  // (copyClip's habit) — and the split point falls back
+  // to the middle, as every selection move does. A miss
+  // (the original left the timeline while its bake ran)
+  // spends no undo step and lands nothing. The template
+  // plan's slot fitting (addClips' _fitToSlot) does NOT
+  // apply here: a bake is not a template fill.
+  void insertClipAfter(String afterClipId, Clip newClip) {
+    // Where the original sits on the timeline (nothing to
+    // land after without it — and no undo step is spent
+    // on the miss).
+    final index = _project.clips.indexWhere((c) => c.id == afterClipId);
+    if (index < 0) return;
+    // The new clip lands immediately after its original.
+    final clips = [..._project.clips];
+    clips.insert(index + 1, newClip);
+    // One commit = one undo step for the whole landing.
+    _commit(_project.copyWith(clips: clips));
+    // The selection moves onto the new clip (see the
+    // header), and its split point starts at the middle.
+    _selectedClipId = newClip.id;
+    _splitOffset = null;
     notifyListeners();
   }
 
@@ -1514,6 +1647,56 @@ class EditorState extends ChangeNotifier {
     return sound;
   }
 
+  // Places SEVERAL sounds on the project at once — the
+  // Auto SFX review's Apply (wave 76): each entry is one
+  // placement (its own file copy, made by the sound
+  // service before this call, its name, its timeline
+  // moment, its length), and the WHOLE batch lands as
+  // ONE undo step, so one Undo takes back exactly what
+  // one Apply placed — never a drip of single-sound
+  // steps the user must unwind one by one. Starts are
+  // pinned into the project like addSound's, the merged
+  // list stays sorted by start time, and an empty batch
+  // commits nothing (no phantom undo step). Answers the
+  // placements as stored, in start order.
+  List<PlacedSound> addSounds(
+    List<({String path, String name, Duration at, Duration duration})>
+        entries,
+  ) {
+    // Nothing to place: no commit, no phantom undo step.
+    if (entries.isEmpty) return const [];
+    // The batch's placements: each start pinned into
+    // the project as it stands (addSound's own pinning),
+    // each with a fresh id from the clips' counter.
+    final placed = <PlacedSound>[];
+    for (final entry in entries) {
+      // The start, pinned: never before the first frame,
+      // never past the end.
+      var start = entry.at;
+      if (start < Duration.zero) start = Duration.zero;
+      if (start > _project.totalDuration) start = _project.totalDuration;
+      placed.add(
+        PlacedSound(
+          id: 'sound-${_nextId++}',
+          path: entry.path,
+          name: entry.name,
+          at: start,
+          duration: entry.duration,
+        ),
+      );
+    }
+    // The project's sounds with the batch folded in,
+    // kept in start order (the panel lists them in the
+    // order they will be heard).
+    final sounds = [..._project.sounds, ...placed]
+      ..sort((a, b) => a.at.compareTo(b.at));
+    // ONE commit: the whole batch is one undo step.
+    _commit(_project.copyWith(sounds: sounds));
+    // The batch as stored, in the order it will be heard.
+    placed.sort((a, b) => a.at.compareTo(b.at));
+    return placed;
+  }
+
   // Removes the placed sound with [soundId] — one undo step,
   // like its adding. The sound's file copy is NOT deleted:
   // undo may bring the placement back, and an orphaned copy
@@ -1530,6 +1713,144 @@ class EditorState extends ChangeNotifier {
         ],
       ),
     );
+  }
+
+  // Places ONE animated sticker on the project (wave 78):
+  // the sticker the spec describes, drawn into the file at
+  // [renderPath] (the placement's own copy, made by the
+  // sticker service before this call), appearing at [at]
+  // (export time — the playhead moment the sheet hands in)
+  // for [duration], centred on [position]'s spot at
+  // [sizePercent] of the frame's width. The start is pinned
+  // into the project as it stands and the length is pinned
+  // to a half-second floor (a shorter sticker would be a
+  // blink, not a sticker), the list stays sorted by start
+  // time, and the whole placement is ONE undo step (the
+  // _commit habit). Answers the placement as stored, so
+  // the caller can speak about exactly what landed.
+  PlacedSticker addAnimatedSticker({
+    required AnimatedStickerSpec spec,
+    required String renderPath,
+    required Duration at,
+    Duration duration = PlacedSticker.defaultDuration,
+    StickerPositionPreset position = StickerPositionPreset.center,
+    double? freeX,
+    double? freeY,
+    int sizePercent = PlacedSticker.defaultSizePercent,
+  }) {
+    // The start, pinned into the project: a playhead read
+    // a hair past the end still lands the sticker at the
+    // end, not beyond it (addSound's own pinning).
+    var start = at;
+    if (start < Duration.zero) start = Duration.zero;
+    if (start > _project.totalDuration) start = _project.totalDuration;
+    // The length, floored at half a second (see the note
+    // above).
+    var length = duration;
+    if (length < const Duration(milliseconds: 500)) {
+      length = const Duration(milliseconds: 500);
+    }
+    // A dragged free centre, pinned into the frame's safe
+    // margin like an update's (see updateAnimatedSticker):
+    // the centre may roam, never off an edge.
+    double? pinCentre(double? value) =>
+        value?.clamp(0.05, 0.95).toDouble();
+    // The placement itself, with a fresh id from the same
+    // counter the clips and sounds use.
+    final sticker = PlacedSticker(
+      id: 'animsticker-${_nextId++}',
+      spec: spec,
+      renderPath: renderPath,
+      at: start,
+      duration: length,
+      position: position,
+      freeX: pinCentre(freeX),
+      freeY: pinCentre(freeY),
+      sizePercent: sizePercent
+          .clamp(
+            PlacedSticker.minSizePercent,
+            PlacedSticker.maxSizePercent,
+          )
+          .toInt(),
+    );
+    // The list with the new sticker, kept in start order
+    // (the sheet lists them in the order they will appear).
+    final stickers = [..._project.animatedStickers, sticker]
+      ..sort((a, b) => a.at.compareTo(b.at));
+    _commit(_project.copyWith(animatedStickers: stickers));
+    return sticker;
+  }
+
+  // Removes the placed animated sticker with [stickerId] —
+  // one undo step, like its adding. The sticker's file copy
+  // is NOT deleted: undo may bring the placement back, and
+  // an orphaned copy in the placed folder is harmless (the
+  // placed sounds' rule). An unknown id changes nothing.
+  void removeAnimatedSticker(String stickerId) {
+    // Nothing to remove: no commit, no phantom undo step.
+    if (!_project.animatedStickers
+        .any((sticker) => sticker.id == stickerId)) {
+      return;
+    }
+    _commit(
+      _project.copyWith(
+        animatedStickers: [
+          for (final sticker in _project.animatedStickers)
+            if (sticker.id != stickerId) sticker,
+        ],
+      ),
+    );
+  }
+
+  // Replaces the placed animated sticker that shares
+  // [updated]'s id with [updated] itself — the sheet's one
+  // call for every placement edit (a drag's landing, a
+  // preset tap, a size or length change), so each edit is
+  // exactly ONE undo step. The stored facts are re-pinned
+  // on the way in (the start into the project, the length
+  // to its floor, the size into its range, a free centre
+  // into the frame's safe margin), the list stays sorted
+  // by start time, and an unknown id changes nothing.
+  void updateAnimatedSticker(PlacedSticker updated) {
+    // Nothing to update: no commit, no phantom undo step.
+    if (!_project.animatedStickers
+        .any((sticker) => sticker.id == updated.id)) {
+      return;
+    }
+    // The start, pinned into the project as it stands.
+    var start = updated.at;
+    if (start < Duration.zero) start = Duration.zero;
+    if (start > _project.totalDuration) start = _project.totalDuration;
+    // The length, floored like a fresh placement's.
+    var length = updated.duration;
+    if (length < const Duration(milliseconds: 500)) {
+      length = const Duration(milliseconds: 500);
+    }
+    // A free centre, pinned into the frame's safe margin:
+    // the sticker's centre may roam, but never so far that
+    // the sticker could be lost off an edge.
+    double? pinCentre(double? value) =>
+        value?.clamp(0.05, 0.95).toDouble();
+    // The placement as stored.
+    final stored = updated.copyWith(
+      at: start,
+      duration: length,
+      sizePercent: updated.sizePercent
+          .clamp(
+            PlacedSticker.minSizePercent,
+            PlacedSticker.maxSizePercent,
+          )
+          .toInt(),
+      freeX: pinCentre(updated.freeX),
+      freeY: pinCentre(updated.freeY),
+    );
+    // The list with the edit folded in, kept in start
+    // order (a moved start re-sorts its row).
+    final stickers = [
+      for (final sticker in _project.animatedStickers)
+        if (sticker.id == stored.id) stored else sticker,
+    ]..sort((a, b) => a.at.compareTo(b.at));
+    _commit(_project.copyWith(animatedStickers: stickers));
   }
 
   // Removes the background music. The volume and mute choices stay —
