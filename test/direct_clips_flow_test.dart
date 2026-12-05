@@ -18,6 +18,7 @@ import 'dart:io';
 
 import 'package:editor/engine/caption_recognizer.dart';
 import 'package:editor/engine/direct_clip_service.dart';
+import 'package:editor/engine/direct_clip_session.dart';
 import 'package:editor/models/direct_clip.dart';
 import 'package:editor/ui/direct_clips_sheet.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -69,6 +70,8 @@ Future<void> openSheet(
   required FakeDirectClipService service,
   required bool closeOnUse,
   required void Function(MadeClip) onUse,
+  DirectClipSessionStore? sessionStore,
+  void Function(MadeClip)? onClipMade,
 }) async {
   // A tall phone surface, so the whole sheet — list,
   // Make button and results — stands on screen at once
@@ -94,6 +97,8 @@ Future<void> openSheet(
                   sourceHeight: 1080,
                   introText: 'Intro words.',
                   service: service,
+                  sessionStore: sessionStore,
+                  onClipMade: onClipMade,
                   useLabel: closeOnUse ? 'Open in editor' : 'Add to project',
                   closeOnUse: closeOnUse,
                   onUseClip: (made) async => onUse(made),
@@ -559,5 +564,243 @@ void main() {
     );
     expect(find.text('This video has no length to look through.'),
         findsOneWidget);
+  });
+
+  testWidgets('the step log is written at each step of a made clip',
+      (tester) async {
+    // Wave 82: the log is the crash evidence — it must
+    // hear the analysis land, the batch start, every
+    // render stage of the clip, its saving, and the
+    // batch's own end line, in order.
+    final store = FakeDirectClipSessionStore();
+    final service = FakeDirectClipService(
+      dir,
+      analysis: DirectClipAnalysis(
+        moments: [momentAt(100, title: 'the only big moment')],
+        speechFound: true,
+        speechNote: null,
+      ),
+    );
+    await openSheet(
+      tester,
+      service: service,
+      closeOnUse: false,
+      onUse: (_) {},
+      sessionStore: store,
+    );
+    await findMoments(tester);
+    await tester.ensureVisible(
+        find.byKey(const ValueKey('direct-clips-make')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('direct-clips-make')));
+    await pumpUntil(
+      tester,
+      () => store.logLines.contains('batch finished'),
+    );
+    expect(
+      store.logLines,
+      containsAllInOrder([
+        'analysis started',
+        'analysis done',
+        'batch started: 1',
+        'clip 1 of 1: working',
+        'clip 1 of 1: face',
+        'clip 1 of 1: draw',
+        'clip 1 of 1: make',
+        'clip 1 of 1: finishing',
+        'clip 1 of 1: saved',
+        'batch finished',
+      ]),
+    );
+    // The session holds the finished clip too.
+    expect(store.session, isNotNull);
+    expect(store.session!.made, hasLength(1));
+    expect(store.session!.made.single.clip.title, 'the only big moment');
+  });
+
+  testWidgets('clip 1 stands in the session while clip 2 is still making',
+      (tester) async {
+    // Wave 82's phone shape, in the PlayCut home: the
+    // batch dies (here: hangs) on the SECOND render —
+    // the first clip must already be written down, in
+    // the session and on screen, not held in memory
+    // until the batch ends.
+    final store = FakeDirectClipSessionStore();
+    final service = FakeDirectClipService(
+      dir,
+      analysis: threeMoments(),
+      hangRenderCalls: {2},
+    );
+    await openSheet(
+      tester,
+      service: service,
+      closeOnUse: true,
+      onUse: (_) {},
+      sessionStore: store,
+    );
+    await findMoments(tester);
+    await tester.ensureVisible(
+        find.byKey(const ValueKey('direct-clips-make')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('direct-clips-make')));
+    await pumpUntil(
+      tester,
+      () => store.session != null &&
+          store.session!.made.length == 1 &&
+          store.logLines.contains('clip 1 of 3: saved'),
+    );
+    // The first clip stands: in the session, in the
+    // results, and its file is real.
+    expect(store.session!.made.single.momentStartMs, 100000);
+    expect(store.session!.made.single.clip.title, 'the first big moment');
+    expect(File(store.session!.made.single.clip.filePath).existsSync(),
+        isTrue);
+    expect(
+        find.byKey(const ValueKey('direct-clips-result-0')), findsOneWidget);
+    // The log's last word so far is the second clip's
+    // start — exactly where an interruption would stop.
+    expect(store.logLines.last, 'clip 2 of 3: working');
+    // Stop the batch cleanly for the test's end.
+    await tester.tap(find.byKey(const ValueKey('direct-clips-cancel-make')));
+    await tester.pumpAndSettle();
+    expect(store.logLines.last, 'batch stopped');
+    expect(store.session!.made, hasLength(1));
+  });
+
+  testWidgets('reopening after an interruption restores and carries on',
+      (tester) async {
+    // Wave 82: a previous visit made clip 1, then died
+    // while drawing clip 2. Its session and its
+    // dangling log are seeded; the reopened sheet must
+    // stand the made clip up, say where it stopped,
+    // keep the rest ticked — and Make must make ONLY
+    // the rest.
+    final madeFile = File('${dir.path}/dc_made_1.mp4');
+    // Written SYNCHRONOUSLY: inside a test body the
+    // fake-async zone never completes a real IO future,
+    // so an awaited write here would hang the test
+    // forever (the wave-82 lesson, learned the hard way).
+    madeFile.writeAsBytesSync(const [1, 2, 3]);
+    final store = FakeDirectClipSessionStore(
+      session: DirectClipSession(
+        sourcePath: '/video.mp4',
+        sourceDurationMs: 3600000,
+        sourceWidth: 1920,
+        sourceHeight: 1080,
+        languageTag: 'en',
+        analysis: threeMoments(),
+        count: 3,
+        tickedStartsMs: {100000, 1000000, 2000000},
+        titles: const {},
+        made: [
+          DirectClipMadeEntry(
+            momentStartMs: 100000,
+            clip: MadeClip(
+              filePath: madeFile.path,
+              title: 'the first big moment',
+              duration: const Duration(seconds: 30),
+              width: 1080,
+              height: 1920,
+              hasAudio: true,
+              faceLayout: false,
+            ),
+            used: false,
+          ),
+        ],
+      ),
+      logLines: [
+        'analysis started',
+        'analysis done',
+        'batch started: 3',
+        'clip 1 of 3: working',
+        'clip 1 of 3: face',
+        'clip 1 of 3: saved',
+        'clip 2 of 3: working',
+        'clip 2 of 3: draw',
+      ],
+    );
+    final service = FakeDirectClipService(dir, analysis: threeMoments());
+    await openSheet(
+      tester,
+      service: service,
+      closeOnUse: true,
+      onUse: (_) {},
+      sessionStore: store,
+    );
+    await pumpUntil(
+      tester,
+      () => found(find.byKey(const ValueKey('direct-clips-recovery'))),
+    );
+    // The recovery line names the step and the clip,
+    // and tells the truth about what stands.
+    expect(
+      find.text('Last time, making clips stopped while '
+          'drawing the title and captions for clip 2 of 3. '
+          'The finished clip is saved below — the rest are '
+          'still ticked, so tap Make to carry on.'),
+      findsOneWidget,
+    );
+    // The made clip stands in the results; the list
+    // stands without any new Find; only the rest wait.
+    expect(
+        find.byKey(const ValueKey('direct-clips-result-0')), findsOneWidget);
+    expect(find.byKey(const ValueKey('direct-clips-row-2')), findsOneWidget);
+    expect(find.text('Make 2 clips'), findsOneWidget);
+    expect(service.analyseAsks, isEmpty);
+    // Carrying on makes only the two remaining moments.
+    await tester.ensureVisible(
+        find.byKey(const ValueKey('direct-clips-make')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('direct-clips-make')));
+    await pumpUntil(
+      tester,
+      () => found(find.byKey(const ValueKey('direct-clips-result-2'))),
+    );
+    expect(service.renderAsks, hasLength(2));
+    expect(service.renderAsks[0].$1.start, const Duration(seconds: 1000));
+    expect(service.renderAsks[1].$1.start, const Duration(seconds: 2000));
+    expect(store.session!.made, hasLength(3));
+  });
+
+  testWidgets('a failed face reading prints its note once, clips still land',
+      (tester) async {
+    // Wave 82: every clip's face reading failed — the
+    // batch still lands all three full-frame clips,
+    // and the sheet says why, once.
+    final service = FakeDirectClipService(
+      dir,
+      analysis: threeMoments(),
+      faceCheckFailedStarts: {
+        const Duration(seconds: 100),
+        const Duration(seconds: 1000),
+        const Duration(seconds: 2000),
+      },
+    );
+    await openSheet(
+      tester,
+      service: service,
+      closeOnUse: false,
+      onUse: (_) {},
+      sessionStore: FakeDirectClipSessionStore(),
+    );
+    await findMoments(tester);
+    await tester.ensureVisible(
+        find.byKey(const ValueKey('direct-clips-make')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('direct-clips-make')));
+    await pumpUntil(
+      tester,
+      () => found(find.byKey(const ValueKey('direct-clips-result-2'))),
+    );
+    expect(service.renderAsks, hasLength(3));
+    expect(
+      find.byKey(const ValueKey('direct-clips-face-note')),
+      findsOneWidget,
+    );
+    expect(
+      find.text('The face reader could not run on this phone, so '
+          'these clips are framed on the full picture.'),
+      findsOneWidget,
+    );
   });
 }
