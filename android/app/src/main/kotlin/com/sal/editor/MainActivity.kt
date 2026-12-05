@@ -1,6 +1,6 @@
 // MainActivity.kt — the app's Android activity.
 //
-// Besides Flutter's own startup, this file hosts four platform channels:
+// Besides Flutter's own startup, this file hosts five platform channels:
 //
 //   - "editor/installer" (in-app Updates): Dart downloads a new APK
 //     (see lib/updates/), then asks here to open Android's system
@@ -22,6 +22,19 @@
 //     (never the microphone, never an upload), answering with the
 //     heard words and — when the recogniser reports them — each
 //     word's start time (see lib/engine/caption_recognizer.dart).
+//   - "editor/clipper" (PlayCut extraction, download fix #2):
+//     Dart hands over a YouTube video id and asks here to run
+//     NewPipeExtractor on it, answering with the video's facts
+//     and its offered streams as plain maps — the URLs Dart's
+//     own ranged downloader then pours (see ClipperExtractor.kt
+//     and lib/clipper/youtube_clipper_source.dart).
+//   - "editor/cutout" (Person Cutout, wave 73): Dart hands
+//     over one still frame's path and asks here to read the
+//     person in it with ML Kit's on-device selfie
+//     segmentation (never an upload), answering with a mask
+//     PNG written to the asked path plus the share of the
+//     frame the person covers (see PersonSegmenter.kt and
+//     lib/engine/person_segmenter.dart).
 
 package com.sal.editor
 
@@ -177,6 +190,42 @@ class MainActivity : FlutterActivity() {
                         cancelCaptions()
                         result.success(null)
                     }
+                    else -> result.notImplemented()
+                }
+            }
+        // The channel name must match youtube_clipper_source.dart
+        // exactly. The work itself lives in ClipperExtractor.kt:
+        // extraction is network work, so it runs on that
+        // object's background lane and answers when it lands.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "editor/clipper")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    // Extract one video's facts and offered
+                    // streams (see ClipperExtractor.kt for the
+                    // payload shape and the error codes).
+                    "extract" -> ClipperExtractor.extract(
+                        call.argument<String>("videoId"),
+                        result
+                    )
+                    else -> result.notImplemented()
+                }
+            }
+        // The channel name must match person_segmenter.dart
+        // exactly. The work itself lives in
+        // PersonSegmenter.kt: the model run is phone work,
+        // so it runs on that object's background lane and
+        // answers when it lands.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "editor/cutout")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    // Read one frame's person mask (see
+                    // PersonSegmenter.kt for the payload
+                    // shape and the error codes).
+                    "segment" -> PersonSegmenter.segment(
+                        call.argument<String>("imagePath"),
+                        call.argument<String>("maskPath"),
+                        result
+                    )
                     else -> result.notImplemented()
                 }
             }
