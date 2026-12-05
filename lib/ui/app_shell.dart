@@ -82,6 +82,7 @@ import '../engine/prompter_camera.dart';
 import '../engine/photo_video_builder.dart';
 import '../engine/photo_video_service.dart';
 import '../engine/scene_service.dart';
+import '../engine/direct_clip_service.dart';
 import 'scene_sheet.dart';
 import '../engine/project_package.dart';
 import '../engine/thumbnail_service.dart';
@@ -283,6 +284,7 @@ class AppShell extends StatefulWidget {
     this.photoVideoPicker,
     this.sceneService,
     this.clipperSource,
+    this.directClipService,
     this.prompterCamera,
     this.onAccentChanged,
   });
@@ -343,6 +345,13 @@ class AppShell extends StatefulWidget {
   // runs without the network.
   final ClipperSource? clipperSource;
 
+  // Optional Direct Clips service (wave 80): the Clipper
+  // door's "make clips" path and the editor's Trim panel
+  // Make Clips section both run over it. Null = the real
+  // platform service; tests pass a fake, so both flows
+  // run without a real render.
+  final DirectClipService? directClipService;
+
   // Optional camera for the Teleprompter door (Home's
   // Teleprompter card): the phone's camera behind its seam.
   // Null = the real plugin camera; tests pass a fake, so the
@@ -398,6 +407,15 @@ class _AppShellState extends State<AppShell> {
   // Clipper card): the one handed in, or the real one.
   late final ClipperSource _clipper =
       widget.clipperSource ?? createDefaultClipperSource();
+
+  // The Direct Clips service behind the Clipper door's
+  // "make clips" path (wave 80): the one handed in, or
+  // the real platform one. (The editor builds its own
+  // over its own engine pieces when none is handed in —
+  // the thumbnail-service pattern — so this instance
+  // serves the Clipper door.)
+  late final DirectClipService _directClips =
+      widget.directClipService ?? createDefaultDirectClipService();
 
   // The camera behind the Teleprompter door (Home's
   // Teleprompter card): the one handed in, or the real one.
@@ -784,6 +802,11 @@ class _AppShellState extends State<AppShell> {
             // 77), if one does: the editor runs it as it
             // opens.
             initialAskIntent: askIntent,
+            // The Direct Clips service for the Trim
+            // panel's Make Clips section (wave 80): the
+            // one handed in, or the editor's own over its
+            // engine pieces.
+            directClipService: widget.directClipService,
           ),
         ),
       ),
@@ -1252,7 +1275,8 @@ class _AppShellState extends State<AppShell> {
     // facts, or null when the user left without one.
     final result = await Navigator.of(context).push<ClipperResult>(
       MaterialPageRoute<ClipperResult>(
-        builder: (_) => ClipperScreen(source: _clipper),
+        builder: (_) => ClipperScreen(
+            source: _clipper, directClipService: _directClips),
       ),
     );
     if (result == null || !mounted) return;
