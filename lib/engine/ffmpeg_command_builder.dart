@@ -497,6 +497,44 @@ class CaptionOverlay {
   });
 }
 
+// Everything the builder needs to overlay a PRE-RENDERED
+// caption strip (wave 83): ONE animated PNG file holding a
+// whole export's caption band as timed frames — every
+// caption state already drawn into it (the words, the lit
+// word walking, the empty stretches transparent), at the
+// band's own height, standing in for the per-line
+// CaptionOverlay list. It exists because the per-line
+// spelling's cost grows with the words: each line's PNG
+// becomes a full-length looped input, and a word-dense
+// clip (a Direct Clip's 90 timed words) built a graph of
+// 90+ full-canvas looped streams that measured 4.8 GB of
+// memory and died on a phone mid-render (the wave 82
+// audit). The strip is ONE input and ONE overlay step,
+// however many words it carries. The Direct Clips render
+// builds the strip (engine/direct_clip_service.dart) and
+// names it here INSTEAD of the caption list — a build
+// names one or the other, never both (build() refuses
+// the pair). With no strip named, every build's arguments
+// stay byte-identical to the ones from before it existed.
+class CaptionStripOverlay {
+  // Path of the animated PNG file holding the drawn
+  // caption band (its frames span the export's whole
+  // length, its first frame at the timeline's start).
+  final String filePath;
+
+  // The fraction of the frame's height the band's TOP
+  // sits at, when the render names one — a Direct Clip's
+  // captions stand just under its title, the CaptionOverlay
+  // topFraction's place. Null — the default — keeps the
+  // captions' standing bottom placement.
+  final double? topFraction;
+
+  const CaptionStripOverlay({
+    required this.filePath,
+    this.topFraction,
+  });
+}
+
 // Everything the builder needs to overlay ONE placed
 // animated sticker (wave 78): the placement's rendered
 // animated PNG file (an APNG the sticker service drew —
@@ -1563,6 +1601,52 @@ class FfmpegCommandBuilder {
     ];
   }
 
+  // The overlay step for a pre-rendered caption strip
+  // (wave 83): ONE step, however many words the strip
+  // carries. It is the shared PNG statement with the
+  // strip's input in the PNG's place and NO enable
+  // window — the strip's own frames carry the timing
+  // (each caption state stands in the file for exactly
+  // its stretch, and the stretches between captions are
+  // transparent frames), so the statement enables the
+  // overlay for the whole video and the file does the
+  // showing and hiding. The placement is the captions'
+  // own: centred across the frame (the strip is drawn at
+  // the export's width, so the centre is its left edge),
+  // its top at the named fraction when one is named (a
+  // Direct Clip's under-the-title band), the standing
+  // bottom placement otherwise. :shortest=1 is the PNG
+  // statement's own, safe the same way: the strip input
+  // is capped at the project's length on the input side
+  // (see build()), and the strip file itself spans that
+  // length, so the picture stream is never the shorter
+  // one in a way that could cut the video.
+  List<String Function(String inLabel, String outLabel)>
+      _captionStripSteps({
+    required int firstIndex,
+    required CaptionStripOverlay strip,
+  }) {
+    return [
+      (inLabel, outLabel) => _pngOverlayStatement(
+            inLabel: inLabel,
+            pngIndex: firstIndex,
+            // The placement is the captions': bottom-centre
+            // — or, when the strip names a top (Direct
+            // Clips' under-the-title band), that top
+            // instead: the same statement, its y replaced.
+            // The timing is wholeVideo — no enable window;
+            // the strip's frames carry the timing (see the
+            // note above).
+            position: TitlePosition.bottom,
+            timing: TitleTiming.wholeVideo,
+            outLabel: outLabel,
+            yOverride: strip.topFraction == null
+                ? null
+                : "'${_fractionText(strip.topFraction!)}*H'",
+          ),
+    ];
+  }
+
   // The overlay steps for the placed animated stickers
   // (wave 78): ONE step per sticker, in the placements'
   // sorted order (a later placement draws over an earlier
@@ -1991,6 +2075,15 @@ class FfmpegCommandBuilder {
   // overlay; [captions] the drawn PNGs of the project's manual
   // caption lines, one per line. They are independent — any mix
   // may be present.
+  //
+  // [captionStrip] (wave 83) is the captions' alternative
+  // spelling: ONE pre-rendered animated PNG holding the whole
+  // caption band as timed frames, named INSTEAD of [captions]
+  // (the Direct Clips render builds it — a word-dense clip's
+  // per-line inputs measured gigabytes, see CaptionStripOverlay).
+  // A build names one or the other; naming both is refused.
+  // With no strip named, every argument stays byte-identical
+  // to the builds from before the strip existed.
   // Throws ArgumentError when the project has no clips — the UI disables
   // Export in that case, and this guard keeps the engine honest too.
   // Ignored clips (Clip.ignored) are simply absent from the
@@ -2013,12 +2106,26 @@ class FfmpegCommandBuilder {
     LogoOverlay? logo,
     MediaOverlay? overlay,
     List<CaptionOverlay>? captions,
+    CaptionStripOverlay? captionStrip,
     List<AnimatedStickerOverlay> animatedStickers = const [],
     ({int width, int height})? canvasSizeOverride,
     String? presetOverride,
   }) {
     if (project.clips.isEmpty) {
       throw ArgumentError('Cannot export a project with no clips.');
+    }
+
+    // The caption strip and the caption list are two
+    // spellings of the same words (wave 83): a build names
+    // one or the other. Both at once would lay the words
+    // down twice and leave the input counting below
+    // guessing which spelling the steps should read —
+    // refuse it, the no-clips guard's way.
+    if (captionStrip != null && captions != null && captions.isNotEmpty) {
+      throw ArgumentError(
+        'Cannot export with both a caption strip and caption lines: '
+        'name one or the other.',
+      );
     }
 
     // Drop the ignored clips, if any. When none are ignored the
@@ -2258,11 +2365,28 @@ class FfmpegCommandBuilder {
     // its line's stretch, and the loop keeps the picture stream
     // from ever being the shorter one (see _pngOverlayStatement
     // on :shortest=1).
-    for (final caption in effectiveCaptions) {
+    //
+    // A caption strip (wave 83) takes this same slot as ONE
+    // input instead of the per-line PNGs: the animated file
+    // already spans the project's length with its timing
+    // inside it, so it is read plainly — capped at the
+    // project's length like the looped PNGs are, but not
+    // looped (a loop would start the words over at the
+    // file's end; the file's own last frame is a caption
+    // state or a transparent stretch, and the cap plus the
+    // statement's :shortest=1 keep the picture stream from
+    // ever being the shorter one, the PNGs' own rule).
+    if (captionStrip != null) {
       args
-        ..addAll(['-loop', '1'])
         ..addAll(['-t', seconds(project.totalDuration)])
-        ..addAll(['-i', caption.pngPath]);
+        ..addAll(['-i', captionStrip.filePath]);
+    } else {
+      for (final caption in effectiveCaptions) {
+        args
+          ..addAll(['-loop', '1'])
+          ..addAll(['-t', seconds(project.totalDuration)])
+          ..addAll(['-i', caption.pngPath]);
+      }
     }
 
     // The first caption input's index in the command, used by
@@ -2295,8 +2419,11 @@ class FfmpegCommandBuilder {
 
     // The first sound input's index in the command, used by
     // the audio finishing below: the caption block's index,
-    // plus however many inputs the captions occupy.
-    final soundIndex = captionIndex + effectiveCaptions.length;
+    // plus however many inputs the captions occupy — one
+    // per line, or the strip's single input when a strip
+    // is named (wave 83).
+    final soundIndex =
+        captionIndex + (captionStrip != null ? 1 : effectiveCaptions.length);
 
     // The placed animated stickers that will actually draw
     // (wave 78), with their windows pinned to this project's
@@ -2371,6 +2498,7 @@ class FfmpegCommandBuilder {
         logo != null ||
         overlay != null ||
         effectiveCaptions.isNotEmpty ||
+        captionStrip != null ||
         effectiveAnimatedStickers.isNotEmpty;
 
     // The finished video's exact length: the clips' total, minus one
@@ -2805,7 +2933,18 @@ class FfmpegCommandBuilder {
         // it, one step per line in the settings' sorted order
         // (a later line draws over an earlier overlapping one).
         // Their inputs are the last ones (see step 1).
-        if (effectiveCaptions.isNotEmpty)
+        //
+        // A caption strip (wave 83) stands here instead as
+        // ONE step reading its single input: the words are
+        // already timed inside the file, so there is nothing
+        // per-line left to chain — the step is the chain's
+        // last either way, over everything beneath it.
+        if (captionStrip != null)
+          ..._captionStripSteps(
+            firstIndex: captionIndex,
+            strip: captionStrip,
+          )
+        else if (effectiveCaptions.isNotEmpty)
           ..._captionOverlaySteps(
             firstIndex: captionIndex,
             captions: effectiveCaptions,
