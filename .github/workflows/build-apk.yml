@@ -52,13 +52,13 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Cutroom-v2.4.2-apk
+          name: Cutroom-v2.4.3-apk
           path: build/app/outputs/flutter-apk/app-release.apk
 
-      # Also attach the APK to a v2.4.2 release so it has a direct link
+      # Also attach the APK to a v2.4.3 release so it has a direct link
       - name: Attach APK to release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.4.2
-          name: Cutroom v2.4.2
+          tag_name: v2.4.3
+          name: Cutroom v2.4.3
           files: build/app/outputs/flutter-apk/app-release.apk
