@@ -2,7 +2,7 @@
 // ranged byte path (the Dec 2026 hotfix), exercised end to
 // end against a FAKE HTTP seam: the production
 // YoutubeClipperSource is built with a MockClient-backed
-// factory, a fake manifest refetch and a shrunken stall
+// factory, a fake extraction refetch and a shrunken stall
 // watchdog, so no test touches the network and every
 // behaviour the phone froze on is reproduced exactly —
 // a pair assembling byte-exact parts and merging, a 403
@@ -21,11 +21,6 @@ import 'package:editor/engine/ffmpeg_runner.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-// MediaType names the fabricated streams' codecs below; the
-// package rides in with http / youtube_explode_dart.
-// ignore: depend_on_referenced_packages
-import 'package:http_parser/http_parser.dart';
-import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 // The chunk span the downloader asks for (its own ~10 MB
 // size): the 403 test's file is built larger than this, so
@@ -69,6 +64,11 @@ class _FakeHost {
   // When set, an ask is refused with HTTP 403 exactly when
   // this rule says so (URL, first byte asked for).
   bool Function(String url, int from)? refuseWhen;
+
+  // When set, an ask FAILS at the network level (the send
+  // itself throws, as a dead connection does) exactly when
+  // this rule says so — no answer, no bytes, ever.
+  bool Function(String url)? throwWhen;
 
   // Stall mode: an answer emits its first piece when the
   // ask starts at the file's head, nothing when it starts
@@ -114,6 +114,11 @@ class _FakeHost {
       }
     }
     requests.add(_SeenRequest(url, range, _header(request, 'user-agent')));
+    // A planted network failure throws out of the send
+    // itself, the way a dead connection does.
+    if (throwWhen != null && throwWhen!(url)) {
+      throw http.ClientException('no route to host', request.url);
+    }
     // A planted refusal answers at once, with no body.
     if (refuseWhen != null && refuseWhen!(url, from)) {
       return http.StreamedResponse(
@@ -233,59 +238,22 @@ class _GateRunner implements FfmpegRunner {
 }
 
 // A fabricated muxed (single-file) stream handle pointing
-// at [url] — the shape fetchInfo builds from a manifest.
-MuxedStreamInfo _muxedHandle(String url, int size, {int tag = 18}) {
-  return MuxedStreamInfo(
-    VideoId('dQw4w9WgXcQ'),
-    tag,
-    Uri.parse(url),
-    StreamContainer.mp4,
-    FileSize(size),
-    Bitrate(1000000),
-    'mp4a.40.2',
-    'avc1.64001F',
-    '360p',
-    VideoQuality.medium360,
-    const VideoResolution(640, 360),
-    const Framerate(30),
-    MediaType('video', 'mp4'),
-  );
+// at [url] — the shape fetchInfo builds from an extraction
+// payload since fix #2: the itag + URL pair (see
+// ClipperStreamHandle). The stream's size rides on the
+// candidate, never on the handle.
+ClipperStreamHandle _muxedHandle(String url, {int tag = 18}) {
+  return ClipperStreamHandle(itag: tag, url: Uri.parse(url));
 }
 
 // A fabricated picture-only stream handle (a pair's head).
-VideoOnlyStreamInfo _videoHandle(String url, int size, {int tag = 137}) {
-  return VideoOnlyStreamInfo(
-    VideoId('dQw4w9WgXcQ'),
-    tag,
-    Uri.parse(url),
-    StreamContainer.mp4,
-    FileSize(size),
-    Bitrate(2500000),
-    'avc1.640028',
-    '1080p',
-    VideoQuality.high1080,
-    const VideoResolution(1920, 1080),
-    const Framerate(30),
-    const [],
-    MediaType('video', 'mp4'),
-  );
+ClipperStreamHandle _videoHandle(String url, {int tag = 137}) {
+  return ClipperStreamHandle(itag: tag, url: Uri.parse(url));
 }
 
 // A fabricated sound-only stream handle (a pair's tail).
-AudioOnlyStreamInfo _audioHandle(String url, int size, {int tag = 140}) {
-  return AudioOnlyStreamInfo(
-    VideoId('dQw4w9WgXcQ'),
-    tag,
-    Uri.parse(url),
-    StreamContainer.mp4,
-    FileSize(size),
-    Bitrate(128000),
-    'mp4a.40.2',
-    'medium',
-    const [],
-    MediaType('audio', 'mp4'),
-    null,
-  );
+ClipperStreamHandle _audioHandle(String url, {int tag = 140}) {
+  return ClipperStreamHandle(itag: tag, url: Uri.parse(url));
 }
 
 // The single-file video facts: one muxed option whose
@@ -311,7 +279,7 @@ ClipperVideoInfo _singleInfo(String url, int size) {
           container: 'mp4',
           videoCodec: 'avc1.64001F',
           audioCodec: 'mp4a.40.2',
-          handle: _muxedHandle(url, size),
+          handle: _muxedHandle(url),
         ),
       ),
     ],
@@ -345,7 +313,7 @@ ClipperVideoInfo _pairInfo(
           sizeBytes: videoSize,
           container: 'mp4',
           videoCodec: 'avc1.640028',
-          handle: _videoHandle(videoUrl, videoSize),
+          handle: _videoHandle(videoUrl),
         ),
         audioPart: ClipperStreamCandidate(
           kind: ClipperStreamKind.audioOnly,
@@ -355,7 +323,7 @@ ClipperVideoInfo _pairInfo(
           container: 'mp4',
           audioCodec: 'mp4a.40.2',
           isDefaultAudio: true,
-          handle: _audioHandle(audioUrl, audioSize),
+          handle: _audioHandle(audioUrl),
         ),
       ),
     ],
@@ -678,6 +646,87 @@ void main() {
         expect(await leftovers(), isEmpty);
       },
       timeout: const Timeout(Duration(seconds: 30)),
+    );
+
+    test(
+      'a download YouTube refuses to the very end fails as '
+      'a REFUSAL — it never blames the user’s connection '
+      '(the v2.3.1 wording bug)',
+      () async {
+        const url = 'https://streams.test/always-refused18';
+        host.files[url] = _pattern(300000, 9);
+        // Every ask to every URL is refused, and every
+        // fresh extraction answers the same spent URL:
+        // YouTube simply will not give this download its
+        // bytes, however often it is asked.
+        host.refuseWhen = (anyUrl, from) => true;
+        var refetches = 0;
+        final source = sourceFor(
+          urlRefetch: (videoId, tag) async {
+            refetches++;
+            return Uri.parse(url);
+          },
+        );
+        final info = _singleInfo(url, 300000);
+
+        final download = source.startDownload(info, info.options.single);
+        Object? outcome;
+        try {
+          await download.result.timeout(const Duration(seconds: 30));
+          outcome = 'completed with a file';
+        } on ClipperException catch (error) {
+          outcome = error;
+        }
+        expect(outcome, isA<ClipperException>());
+        final failure = outcome as ClipperException;
+        expect(failure.kind, ClipperErrorKind.network);
+        // The refusal is named as YouTube's…
+        expect(failure.message, contains('YouTube kept refusing'));
+        expect(failure.message, contains('not from your connection'));
+        // …and the connection is never blamed: the words
+        // that sent sal checking a healthy Wi-Fi are gone.
+        expect(failure.message, isNot(contains('internet connection')));
+        // The whole road really was walked: every refetch
+        // spent before the download admitted defeat.
+        expect(refetches, 6);
+        // Nothing is left behind.
+        expect(await leftovers(), isEmpty);
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test(
+      'a connection that never answers at all keeps the '
+      'connectivity wording — the one place it belongs',
+      () async {
+        const url = 'https://streams.test/dead18';
+        host.files[url] = _pattern(300000, 10);
+        // The send itself throws for every ask: YouTube is
+        // never reached and not one byte ever flows.
+        host.throwWhen = (anyUrl) => true;
+        final source = sourceFor();
+        final info = _singleInfo(url, 300000);
+
+        final download = source.startDownload(info, info.options.single);
+        Object? outcome;
+        try {
+          await download.result.timeout(const Duration(seconds: 30));
+          outcome = 'completed with a file';
+        } on ClipperException catch (error) {
+          outcome = error;
+        }
+        expect(outcome, isA<ClipperException>());
+        final failure = outcome as ClipperException;
+        expect(failure.kind, ClipperErrorKind.network);
+        expect(failure.message, contains('Could not reach YouTube'));
+        expect(
+          failure.message,
+          contains('Check your internet connection'),
+        );
+        // Nothing is left behind.
+        expect(await leftovers(), isEmpty);
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
     );
 
     test(
