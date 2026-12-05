@@ -21,6 +21,25 @@
 // the middle of a sentence the recogniser heard, and its
 // length is held to the 15–60 seconds a short clip wants.
 //
+// THE TWO TIERS (wave 81). The search (searchClipMoments)
+// tries the standing loudness line first — TIER 1: the
+// seconds standing at least 6 dB over the video's median,
+// findLoudMoments' own rule. Wave 80's first real-phone
+// run proved that line too proud for ordinary videos: a
+// normal spoken video's peaks sit only ~2–4 dB over its
+// median, so Tier 1 answered "no loud moments" for a
+// video full of them. When Tier 1 finds nothing, TIER 2
+// looks for the video's simply-loudest parts instead:
+// local peaks standing at or over the series' 90th
+// percentile AND at least 2 dB over the median, grouped
+// and shaped by exactly Tier 1's machinery. The search
+// reports which tier answered, and the sheet says so in
+// the open ("This video is evenly loud, so these are
+// simply its loudest parts."). A truly flat video — no
+// local peak even 2 dB over its own middle — still
+// answers empty from both tiers: that answer stays
+// honest, and the sheet prints it as before.
+//
 // Everything here is pure Dart — no ffmpeg, no phone —
 // so the whole rule is unit-tested exactly, and the
 // service (engine/direct_clip_service.dart) only ever
@@ -93,44 +112,25 @@ const double _wordlessFactor = 0.4;
 // hook is a glance (the GTA6 title's own measure).
 const int _titleMaxWords = 6;
 
-// THE FINDER — pure: from the loudness series (value i
-// is second i of the video) and the heard segments to
-// the ranked candidate moments, strongest first, capped
-// at [maxClipMoments]. [duration] is the video's own
-// length (the windows' clamp). An empty series, or one
-// where nothing clears the loudness line, gives the
-// honest empty list — a quiet video has no loud
-// moments, and the sheet says so.
-List<ClipMoment> findClipMoments({
-  required List<double> seriesDb,
-  required List<RecognizedSegment> segments,
-  required Duration duration,
-  int maxCount = maxClipMoments,
-}) {
-  // No seconds measured, or no video to speak of: no
-  // moments.
-  if (seriesDb.isEmpty || duration <= Duration.zero) return const [];
-  // The video's usual loudness: the series' median (for
-  // an even count, the average of the two middle values)
-  // — findLoudMoments' own yardstick, kept identical so
-  // the two features never disagree about "usual".
+// A series' median: the video's usual loudness (for an
+// even count, the average of the two middle values) —
+// findLoudMoments' own yardstick, kept identical so the
+// features never disagree about "usual".
+double _medianOf(List<double> seriesDb) {
   final sorted = [...seriesDb]..sort();
   final middle = sorted.length ~/ 2;
-  final median = sorted.length.isOdd
+  return sorted.length.isOdd
       ? sorted[middle]
       : (sorted[middle - 1] + sorted[middle]) / 2;
-  // The candidate seconds: at or over the threshold
-  // line above the median, in time order.
-  final candidates = <int>[
-    for (var i = 0; i < seriesDb.length; i++)
-      if (seriesDb[i] - median >= MomentFinder.thresholdDb) i,
-  ];
-  // Nothing clears the line: the honest empty answer.
-  if (candidates.isEmpty) return const [];
-  // Group the candidates (findLoudMoments' rule): a
-  // candidate joins the group before it when it follows
-  // that group's last candidate by less than the merge
-  // gap — one shouting spell is one moment.
+}
+
+// Groups candidate seconds (findLoudMoments' rule): a
+// candidate joins the group before it when it follows
+// that group's last candidate by less than the merge
+// gap — one shouting spell is one moment. Both tiers
+// group through here, so their moments are carved by
+// one rule.
+List<List<int>> _groupCandidates(List<int> candidates) {
   final groups = <List<int>>[];
   for (final index in candidates) {
     final last = groups.isEmpty ? null : groups.last;
@@ -140,6 +140,22 @@ List<ClipMoment> findClipMoments({
       groups.add([index]);
     }
   }
+  return groups;
+}
+
+// Shapes one moment per group, ranks them strongest
+// first (an earlier peak wins a tie) and caps the list
+// — the shared tail of both tiers, so a Tier 2 moment
+// is shaped, scored and ranked by exactly Tier 1's
+// machinery.
+List<ClipMoment> _shapeGroups({
+  required List<double> seriesDb,
+  required double median,
+  required List<List<int>> groups,
+  required List<RecognizedSegment> segments,
+  required Duration duration,
+  required int maxCount,
+}) {
   // The video's length in seconds (the windows' clamp).
   final totalSeconds = duration.inMicroseconds / 1e6;
   // One shaped, scored moment per group.
@@ -153,14 +169,155 @@ List<ClipMoment> findClipMoments({
         totalSeconds: totalSeconds,
       ),
   ];
-  // Strongest first (an earlier peak wins a tie), then
-  // the cap.
   moments.sort((a, b) {
     final byScore = b.score.compareTo(a.score);
     if (byScore != 0) return byScore;
     return a.peakAt.compareTo(b.peakAt);
   });
   return moments.length <= maxCount ? moments : moments.sublist(0, maxCount);
+}
+
+// TIER 1 — the standing finder, pure: from the loudness
+// series (value i is second i of the video) and the
+// heard segments to the ranked candidate moments,
+// strongest first, capped at [maxClipMoments].
+// [duration] is the video's own length (the windows'
+// clamp). An empty series, or one where nothing clears
+// the loudness line, gives the honest empty list — a
+// quiet video has no loud moments, and the sheet says
+// so.
+List<ClipMoment> findClipMoments({
+  required List<double> seriesDb,
+  required List<RecognizedSegment> segments,
+  required Duration duration,
+  int maxCount = maxClipMoments,
+}) {
+  // No seconds measured, or no video to speak of: no
+  // moments.
+  if (seriesDb.isEmpty || duration <= Duration.zero) return const [];
+  // The video's usual loudness.
+  final median = _medianOf(seriesDb);
+  // The candidate seconds: at or over the threshold
+  // line above the median, in time order.
+  final candidates = <int>[
+    for (var i = 0; i < seriesDb.length; i++)
+      if (seriesDb[i] - median >= MomentFinder.thresholdDb) i,
+  ];
+  // Nothing clears the line: the honest empty answer.
+  if (candidates.isEmpty) return const [];
+  // Group, shape, rank, cap.
+  return _shapeGroups(
+    seriesDb: seriesDb,
+    median: median,
+    groups: _groupCandidates(candidates),
+    segments: segments,
+    duration: duration,
+    maxCount: maxCount,
+  );
+}
+
+// What the tiered search answers: the moments, and
+// whether the SECOND tier produced them (see
+// searchClipMoments) — the fact the sheet's evenly-loud
+// line stands on.
+class ClipMomentSearch {
+  // The proposed moments, strongest first (empty when
+  // neither tier found anything).
+  final List<ClipMoment> moments;
+
+  // True when Tier 2 (the loudest-parts fallback)
+  // produced [moments]; false for a Tier 1 list and for
+  // the honest empty answer.
+  final bool usedTier2;
+
+  const ClipMomentSearch(this.moments, this.usedTier2);
+}
+
+// Tier 2's percentile line: a candidate peak must stand
+// at or over the series' 90th percentile — the video's
+// own top tenth. (At-or-over, not strictly over: when
+// the loudest parts fill more than a tenth of the video
+// the percentile lands ON their level, and they are
+// still the loudest parts there are.)
+const double _tier2Percentile = 0.90;
+
+// Tier 2's floor over the median, in dB: the gentlest
+// height that still means "louder than usual" — half
+// the GTA6 loudness mark's own step, and the line that
+// keeps a truly flat video's answer empty (no peak of a
+// flat series stands even this far over its middle).
+const double _tier2FloorDb = 2;
+
+// Tier 2's candidate seconds: the series' LOCAL PEAKS
+// (a second at least as loud as each neighbour it has —
+// a plateau's seconds all qualify, and the grouping
+// then treats the plateau as one spell, exactly as
+// Tier 1 treats a loud run) standing at or over the
+// 90th percentile AND at least [_tier2FloorDb] over the
+// median. In time order.
+List<int> _tier2Candidates(List<double> seriesDb, double median) {
+  // The percentile line: the nearest-rank 90th
+  // percentile — the value at rank ceil(0.9 × n) of the
+  // sorted series.
+  final sorted = [...seriesDb]..sort();
+  final rank = (_tier2Percentile * sorted.length).ceil();
+  final line = sorted[(rank - 1).clamp(0, sorted.length - 1)];
+  // The peaks clearing both lines.
+  return <int>[
+    for (var i = 0; i < seriesDb.length; i++)
+      if (seriesDb[i] >= line &&
+          seriesDb[i] - median >= _tier2FloorDb &&
+          (i == 0 || seriesDb[i] >= seriesDb[i - 1]) &&
+          (i == seriesDb.length - 1 || seriesDb[i] >= seriesDb[i + 1]))
+        i,
+  ];
+}
+
+// THE SEARCH — what the service runs: Tier 1 first (the
+// standing 6 dB line); when it answers empty, Tier 2
+// (the loudest parts, see the file header); when Tier 2
+// also answers empty, the honest empty list. Speech
+// density, the wordless cap, the window shaping and
+// the ranking are shared — Tier 2 changes only WHICH
+// seconds become candidates, never how a moment is
+// made from them.
+ClipMomentSearch searchClipMoments({
+  required List<double> seriesDb,
+  required List<RecognizedSegment> segments,
+  required Duration duration,
+  int maxCount = maxClipMoments,
+}) {
+  // Tier 1: the standing line. Its answer, when it has
+  // one, is the answer.
+  final tier1 = findClipMoments(
+    seriesDb: seriesDb,
+    segments: segments,
+    duration: duration,
+    maxCount: maxCount,
+  );
+  if (tier1.isNotEmpty) return ClipMomentSearch(tier1, false);
+  // Nothing measured, or no video: no second tier to
+  // try (Tier 1's empty stands).
+  if (seriesDb.isEmpty || duration <= Duration.zero) {
+    return const ClipMomentSearch([], false);
+  }
+  // Tier 2: the loudest parts. No peak clears even its
+  // gentle lines: the honest empty answer, from neither
+  // tier.
+  final median = _medianOf(seriesDb);
+  final candidates = _tier2Candidates(seriesDb, median);
+  if (candidates.isEmpty) return const ClipMomentSearch([], false);
+  // Group, shape, rank, cap — Tier 1's machinery,
+  // unchanged.
+  final moments = _shapeGroups(
+    seriesDb: seriesDb,
+    median: median,
+    groups: _groupCandidates(candidates),
+    segments: segments,
+    duration: duration,
+    maxCount: maxCount,
+  );
+  return ClipMomentSearch(moments, true);
 }
 
 // Shapes ONE group's moment: its peak, its window
