@@ -259,6 +259,206 @@ void main() {
     });
   });
 
+  group('searchClipMoments (the tiered search, wave 81)', () {
+    test('Tier 1 wins when it has candidates', () {
+      // The standing shout: 20 dB over the median clears
+      // the 6 dB line, so the fallback never engages.
+      final values = series(120, -30, {
+        for (var s = 50; s <= 54; s++) s: -10,
+      });
+      final search = searchClipMoments(
+        seriesDb: values,
+        segments: const [],
+        duration: const Duration(seconds: 120),
+      );
+      expect(search.usedTier2, isFalse);
+      expect(search.moments, hasLength(1));
+      // The very list Tier 1 alone gives.
+      expect(
+        search.moments,
+        findClipMoments(
+          seriesDb: values,
+          segments: const [],
+          duration: const Duration(seconds: 120),
+        ),
+      );
+    });
+
+    test('Tier 2 engages on a modest video Tier 1 finds empty', () {
+      // The real-phone shape: bursts only +3 dB over the
+      // median — under the 6 dB line, over Tier 2's
+      // floor, and the series' loudest parts.
+      final values = series(120, -30, {
+        for (var s = 50; s <= 54; s++) s: -27,
+      });
+      // Tier 1 alone honestly finds nothing here.
+      expect(
+        findClipMoments(
+          seriesDb: values,
+          segments: const [],
+          duration: const Duration(seconds: 120),
+        ),
+        isEmpty,
+      );
+      final search = searchClipMoments(
+        seriesDb: values,
+        segments: const [],
+        duration: const Duration(seconds: 120),
+      );
+      expect(search.usedTier2, isTrue);
+      expect(search.moments, hasLength(1));
+      final moment = search.moments.single;
+      // Shaped exactly like a Tier 1 moment: the peak at
+      // the burst's first second, ten before, twenty
+      // after.
+      expect(moment.peakAt, const Duration(milliseconds: 50500));
+      expect(moment.start, const Duration(seconds: 40));
+      expect(moment.end, const Duration(seconds: 70));
+      expect(moment.louderDb, 3);
+      // The score keeps the shared rule: wordless, 40%
+      // of loudness marks for 3 of the full 15 dB.
+      expect(moment.score, 8);
+    });
+
+    test('Tier 2 speech scoring and titles work unchanged', () {
+      // The modest burst, with words over its window:
+      // the combined score and the spoken-words title
+      // are Tier 1's own machinery.
+      final values = series(120, -30, {
+        for (var s = 50; s <= 54; s++) s: -27,
+      });
+      final segments = [
+        seg(['we', 'scored', 'the', 'winning', 'goal'], 47, 58),
+      ];
+      final search = searchClipMoments(
+        seriesDb: values,
+        segments: segments,
+        duration: const Duration(seconds: 120),
+      );
+      expect(search.usedTier2, isTrue);
+      final moment = search.moments.single;
+      expect(moment.hasSpeech, isTrue);
+      expect(moment.title, 'we scored the winning goal');
+      // 100 × (0.55 × 3/15 + 0.45 × (5 words / 30 s) /
+      // 2.5) = 14 — over the wordless 8 for the same
+      // loudness.
+      expect(moment.score, 14);
+    });
+
+    test('Tier 2 percentile gate: a crowded middle band is skipped',
+        () {
+      // 100 seconds: 60 at -30, 25 at -27 (+3), 15 at
+      // -25 (+5). Nothing clears Tier 1's 6 dB. The 90th
+      // percentile lands ON -25 (the top band fills the
+      // top ranks), so only the -25 seconds are
+      // candidates — the +3 band, though over the floor,
+      // is not among the video's loudest parts.
+      final values = series(100, -30, {
+        for (var s = 10; s <= 34; s++) s: -27,
+        for (var s = 60; s <= 74; s++) s: -25,
+      });
+      final search = searchClipMoments(
+        seriesDb: values,
+        segments: const [],
+        duration: const Duration(seconds: 100),
+      );
+      expect(search.usedTier2, isTrue);
+      expect(search.moments, hasLength(1));
+      expect(
+        search.moments.single.peakAt.inSeconds,
+        inInclusiveRange(60, 74),
+      );
+    });
+
+    test('Tier 2 percentile line adapts when the top band is gone',
+        () {
+      // The same shape without the -25 band: 85 at -30,
+      // 15 at -27. Now the 90th percentile lands on -27
+      // itself, and the +3 bursts are the loudest parts.
+      final values = series(100, -30, {
+        for (var s = 40; s <= 54; s++) s: -27,
+      });
+      final search = searchClipMoments(
+        seriesDb: values,
+        segments: const [],
+        duration: const Duration(seconds: 100),
+      );
+      expect(search.usedTier2, isTrue);
+      expect(search.moments, hasLength(1));
+      expect(
+        search.moments.single.peakAt.inSeconds,
+        inInclusiveRange(40, 54),
+      );
+    });
+
+    test('Tier 2 floor gate: +1 dB peaks are not moments', () {
+      // Peaks a single dB over the median are the
+      // video's ordinary wobble, not its loudest parts
+      // in any honest sense: both tiers answer empty.
+      final values = series(200, -30, {
+        for (var s = 100; s <= 109; s++) s: -29,
+      });
+      final search = searchClipMoments(
+        seriesDb: values,
+        segments: const [],
+        duration: const Duration(seconds: 200),
+      );
+      expect(search.moments, isEmpty);
+      expect(search.usedTier2, isFalse);
+    });
+
+    test('Tier 2 takes local peaks only, not the ramp into them', () {
+      // A ramp -28, -26, -28 at seconds 50–52: the -28s
+      // clear the percentile and the floor, but each
+      // has a louder neighbour — only the peak second
+      // is a candidate.
+      final values = series(120, -30, {50: -28, 51: -26, 52: -28});
+      final search = searchClipMoments(
+        seriesDb: values,
+        segments: const [],
+        duration: const Duration(seconds: 120),
+      );
+      expect(search.usedTier2, isTrue);
+      expect(search.moments, hasLength(1));
+      expect(
+        search.moments.single.peakAt,
+        const Duration(milliseconds: 51500),
+      );
+    });
+
+    test('Tier 2 groups nearby peaks and splits far ones, like Tier 1',
+        () {
+      // Bursts ten seconds apart merge into one spell;
+      // a burst fifty seconds later is its own moment —
+      // the shared merge gap at work.
+      final values = series(180, -30, {
+        for (var s = 50; s <= 52; s++) s: -27,
+        for (var s = 62; s <= 64; s++) s: -27,
+        for (var s = 120; s <= 122; s++) s: -27,
+      });
+      final search = searchClipMoments(
+        seriesDb: values,
+        segments: const [],
+        duration: const Duration(seconds: 180),
+      );
+      expect(search.usedTier2, isTrue);
+      expect(search.moments, hasLength(2));
+    });
+
+    test('a truly flat video answers empty from both tiers', () {
+      // No second stands even 2 dB over the middle: the
+      // honest empty answer, flagged as neither tier's.
+      final values = series(120, -30, const {});
+      final search = searchClipMoments(
+        seriesDb: values,
+        segments: const [],
+        duration: const Duration(seconds: 120),
+      );
+      expect(search.moments, isEmpty);
+      expect(search.usedTier2, isFalse);
+    });
+  });
+
   group('segmentsInWindow', () {
     test('keeps words by the side their start stands on', () {
       // One segment, words at 10, 12, 14, 16, 18; the
