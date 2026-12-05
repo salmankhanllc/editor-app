@@ -131,6 +131,9 @@ import 'package:editor/engine/sfx_catalogue.dart';
 import 'package:editor/engine/sfx_preview.dart';
 import 'package:editor/engine/animated_sticker_service.dart';
 import 'package:editor/engine/scene_service.dart';
+import 'package:editor/engine/direct_clip_service.dart';
+import 'package:editor/engine/face_finder.dart';
+import 'package:editor/models/direct_clip.dart';
 import 'package:editor/models/scene_settings.dart';
 import 'package:editor/engine/sfx_service.dart';
 import 'package:editor/engine/silence_finder.dart';
@@ -1022,6 +1025,216 @@ class FakePersonCutoutService implements PersonCutoutService {
     // Counted, so a test can prove the sheet's Cancel
     // reached the service.
     cancelRunCalls++;
+  }
+}
+
+// A DirectClipService that never analyses or renders
+// anything real (wave 80): its analyse answers the
+// canned [analysis] (or throws [analysisFailure]), its
+// frame grab writes a small dummy file, and its render
+// writes a small dummy file into [dir] and answers the
+// canned facts — except moments whose start stands in
+// [failStarts], which throw a named DirectClipException
+// (so a batch's failure-doesn't-kill-the-batch flow can
+// be exercised). [hangAnalyse] / [hangRender] park the
+// call until the matching cancel lands, then throw
+// DirectClipCancelled — the shape the sheet's Cancel
+// paths are tested against. Every ask is recorded.
+class FakeDirectClipService implements DirectClipService {
+  FakeDirectClipService(
+    this.dir, {
+    this.analysis,
+    this.analysisFailure,
+    this.failStarts = const {},
+    this.hangAnalyse = false,
+    this.hangRender = false,
+  });
+
+  // The folder the dummy grabs and renders are written into.
+  final Directory dir;
+
+  // The analysis handed back for any video (null = an
+  // empty, speechless analysis).
+  final DirectClipAnalysis? analysis;
+
+  // When set, analyse() throws this instead of answering.
+  final Object? analysisFailure;
+
+  // The starts of the moments whose renders fail with a
+  // named reason (see the class note).
+  final Set<Duration> failStarts;
+
+  // When true, analyse() waits until cancelListening()
+  // is called and then throws DirectClipCancelled.
+  final bool hangAnalyse;
+
+  // When true, render() waits until cancelCurrentRun()
+  // is called and then throws DirectClipCancelled.
+  final bool hangRender;
+
+  // Every analyse ask, in order: the path, the length
+  // and the language.
+  final List<(String, Duration, CaptionLanguage)> analyseAsks = [];
+
+  // Every frame grab ask, in order: the source path and
+  // the moment asked for.
+  final List<(String, Duration)> grabAsks = [];
+
+  // Every render ask, in order: the moment and the
+  // title it was made with.
+  final List<(ClipMoment, String)> renderAsks = [];
+
+  // How many times each cancel brake was pulled.
+  int cancelListeningCalls = 0;
+  int cancelRunCalls = 0;
+
+  // The completers the hanging calls wait on; the
+  // matching cancel completes them with the cancelled
+  // exception.
+  Completer<DirectClipAnalysis>? _pendingAnalyse;
+  Completer<MadeClip>? _pendingRender;
+
+  @override
+  Future<DirectClipAnalysis> analyse({
+    required String sourcePath,
+    required Duration duration,
+    required CaptionLanguage language,
+    required DirectClipToken token,
+    required DirectClipProgress onProgress,
+  }) async {
+    // Remember the ask for the test's assertions.
+    analyseAsks.add((sourcePath, duration, language));
+    // The hanging ask: completes only through
+    // cancelListening().
+    if (hangAnalyse) {
+      final pending = Completer<DirectClipAnalysis>();
+      _pendingAnalyse = pending;
+      return pending.future;
+    }
+    // The planted failure, when one is set.
+    final failure = analysisFailure;
+    if (failure != null) throw failure;
+    // Progress completes, like a real analysis's does.
+    onProgress(1, 'Done');
+    // The canned analysis (or the empty default).
+    return analysis ??
+        const DirectClipAnalysis(
+          moments: [],
+          speechFound: false,
+          speechNote: null,
+        );
+  }
+
+  @override
+  Future<String> grabFrame({
+    required String videoPath,
+    required Duration at,
+  }) async {
+    // Remember the ask for the test's assertions.
+    grabAsks.add((videoPath, at));
+    // The dummy frame: a real file holding a real 1x1
+    // PNG's bytes — the sheet DECODES the grabbed frame
+    // for its rows, so junk bytes would surface as an
+    // image error in the flow tests.
+    final file = File('${dir.path}/dc_grab_${grabAsks.length}.jpg');
+    await file.writeAsBytes(_onePixelPng);
+    return file.path;
+  }
+
+  @override
+  Future<MadeClip> render({
+    required String sourcePath,
+    required int sourceWidth,
+    required int sourceHeight,
+    required Duration sourceDuration,
+    required ClipMoment moment,
+    required String title,
+    required DirectClipToken token,
+    required DirectClipProgress onProgress,
+  }) async {
+    // Remember the ask for the test's assertions.
+    renderAsks.add((moment, title));
+    // The hanging render: completes only through
+    // cancelCurrentRun().
+    if (hangRender) {
+      final pending = Completer<MadeClip>();
+      _pendingRender = pending;
+      return pending.future;
+    }
+    // The planted per-moment failure, when this moment
+    // is one of them.
+    if (failStarts.contains(moment.start)) {
+      throw const DirectClipException(
+        'This moment could not be made (fake).',
+      );
+    }
+    // Progress completes, like a real render's does.
+    onProgress(1, 'Done');
+    // The dummy render: a real file with a few bytes.
+    final file = File('${dir.path}/dc_fake_${renderAsks.length}.mp4');
+    await file.writeAsBytes(const [1, 2, 3]);
+    // The canned facts: the tall frame, the moment's
+    // own length, sound present, the full-frame framing.
+    return MadeClip(
+      filePath: file.path,
+      title: title,
+      duration: moment.length,
+      width: 1080,
+      height: 1920,
+      hasAudio: true,
+      faceLayout: false,
+    );
+  }
+
+  @override
+  void cancelListening() {
+    // Counted, so a test can prove the sheet's Cancel
+    // reached the service.
+    cancelListeningCalls++;
+    // A hanging analyse answers cancelled.
+    final pending = _pendingAnalyse;
+    if (pending != null && !pending.isCompleted) {
+      pending.completeError(const DirectClipCancelled());
+    }
+  }
+
+  @override
+  void cancelCurrentRun() {
+    // Counted, so a test can prove the sheet's Cancel
+    // reached the service.
+    cancelRunCalls++;
+    // A hanging render answers cancelled.
+    final pending = _pendingRender;
+    if (pending != null && !pending.isCompleted) {
+      pending.completeError(const DirectClipCancelled());
+    }
+  }
+}
+
+// A FaceFinder that never runs a model (wave 80): it
+// answers the canned [face] (or null — no face), or
+// throws [error] (a FaceFinderException), and records
+// every ask.
+class FakeFaceFinder implements FaceFinder {
+  FakeFaceFinder({this.face, this.error});
+
+  // The face handed back for any frame (null = none).
+  final FaceBox? face;
+
+  // When set, findFace() throws this instead of answering.
+  final Object? error;
+
+  // Every frame path this finder was asked about, in order.
+  final List<String> asks = [];
+
+  @override
+  Future<FaceBox?> findFace({required String imagePath}) async {
+    // Remember the ask for the test's assertions.
+    asks.add(imagePath);
+    // The planted failure, when one is set.
+    final failure = error;
+    if (failure != null) throw failure;
+    return face;
   }
 }
 
