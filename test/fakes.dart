@@ -1044,11 +1044,13 @@ class FakeDirectClipService implements DirectClipService {
   FakeDirectClipService(
     this.dir, {
     this.analysis,
+    List<DirectClipAnalysis>? analyses,
     this.analysisFailure,
     this.failStarts = const {},
     this.hangAnalyse = false,
+    this.hangAnalyseCalls = const {},
     this.hangRender = false,
-  });
+  }) : _analysisQueue = List.of(analyses ?? const []);
 
   // The folder the dummy grabs and renders are written into.
   final Directory dir;
@@ -1056,6 +1058,18 @@ class FakeDirectClipService implements DirectClipService {
   // The analysis handed back for any video (null = an
   // empty, speechless analysis).
   final DirectClipAnalysis? analysis;
+
+  // Analyses handed back IN ORDER, one per analyse()
+  // call, ahead of [analysis] (wave 81: a sheet test
+  // that re-runs Find needs the second answer to differ
+  // from the first).
+  final List<DirectClipAnalysis> _analysisQueue;
+
+  // The 1-based analyse() call numbers that hang until
+  // cancelListening(), like [hangAnalyse] but for one
+  // chosen call (wave 81: the re-run that must still be
+  // in flight while the test reads the sheet).
+  final Set<int> hangAnalyseCalls;
 
   // When set, analyse() throws this instead of answering.
   final Object? analysisFailure;
@@ -1105,8 +1119,9 @@ class FakeDirectClipService implements DirectClipService {
     // Remember the ask for the test's assertions.
     analyseAsks.add((sourcePath, duration, language));
     // The hanging ask: completes only through
-    // cancelListening().
-    if (hangAnalyse) {
+    // cancelListening() — every ask when [hangAnalyse]
+    // stands, or the numbered asks in [hangAnalyseCalls].
+    if (hangAnalyse || hangAnalyseCalls.contains(analyseAsks.length)) {
       final pending = Completer<DirectClipAnalysis>();
       _pendingAnalyse = pending;
       return pending.future;
@@ -1116,6 +1131,9 @@ class FakeDirectClipService implements DirectClipService {
     if (failure != null) throw failure;
     // Progress completes, like a real analysis's does.
     onProgress(1, 'Done');
+    // The queued answer for this call, when the queue
+    // still holds one.
+    if (_analysisQueue.isNotEmpty) return _analysisQueue.removeAt(0);
     // The canned analysis (or the empty default).
     return analysis ??
         const DirectClipAnalysis(
