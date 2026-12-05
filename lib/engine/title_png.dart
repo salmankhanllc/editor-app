@@ -660,6 +660,40 @@ class TitlePngRenderer {
     return path;
   }
 
+  // Draws NOTHING: a fully transparent PNG of exactly
+  // [width]x[height], written exactly as [renderCaption]
+  // writes (wave 83). The Direct Clips caption strip
+  // (engine/direct_clip_service.dart) is one timed file
+  // whose frames are the caption states; the stretches
+  // where no caption stands are frames of this blank, so
+  // the strip's silence is drawn by the same hand as its
+  // words. A blank drawn any other way (an ffmpeg colour
+  // source, say) could come back with an alpha the
+  // overlay reads as a faint veil instead of nothing.
+  Future<String> renderBlank({
+    required int width,
+    required int height,
+    String? outputPath,
+  }) async {
+    // The recording of an empty canvas: nothing painted,
+    // so every pixel keeps the canvas's own transparency.
+    final recorder = ui.PictureRecorder();
+    Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    );
+    final picture = recorder.endRecording();
+
+    // Rasterise and write the PNG, the shared way.
+    return _encodeAndWrite(
+      picture,
+      width,
+      height,
+      outputPath,
+      'editor_caption_blank.png',
+    );
+  }
+
   // Rasterises the title drawing [render] recorded and composites
   // one of the whole-image EFFECTS around it (Glow / Echo /
   // Splice — see TitleEffect), then writes the result exactly as
