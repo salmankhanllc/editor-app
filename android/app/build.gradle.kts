@@ -34,6 +34,14 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        // Core library desugaring (PlayCut download fix #2):
+        // NewPipeExtractor is a Java 17 library and calls Java
+        // APIs newer than this app's minSdk (24) guarantees, so
+        // the desugar library backports them into the APK —
+        // without it the extractor could crash on older phones
+        // with a missing-method error the first time PlayCut
+        // fetches a video.
+        isCoreLibraryDesugaringEnabled = true
     }
 
     defaultConfig {
@@ -86,4 +94,30 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    // PlayCut's extraction engine (download fix #2 — see
+    // ClipperExtractor.kt): NewPipeExtractor v0.27.0, the
+    // exact version proven on 2026-12-02 to pull a full
+    // 1080p stream of the video the old engine died on.
+    // JitPack serves it (and its nanojson) from the team's
+    // GitHub; its other needs (jsoup, protobuf-javalite,
+    // Rhino, jsr305) ride along as its own dependencies.
+    implementation("com.github.teamnewpipe:NewPipeExtractor:v0.27.0")
+    // The extractor's HTTP hands: the OkHttp client
+    // ClipperExtractor's Downloader runs on (its okio and
+    // kotlin-stdlib needs ride along as its dependencies).
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Person Cutout's eyes (wave 73 — see
+    // PersonSegmenter.kt): ML Kit's selfie segmentation,
+    // the standalone artifact, whose model is BUNDLED in
+    // the app — the reading happens entirely on the phone,
+    // with no download, account or key. 16.0.0-beta6 is
+    // the latest published version (verified against
+    // Google's Maven repo, 2026-12-02).
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    // The desugar backport the compileOptions block above
+    // switches on (see its note).
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
 }
