@@ -23,6 +23,7 @@ import 'fix_settings.dart';
 import 'logo_settings.dart';
 import 'overlay_settings.dart';
 import 'placed_sound.dart';
+import 'placed_sticker.dart';
 import 'sticker_settings.dart';
 import 'structural_template.dart';
 import 'title_settings.dart';
@@ -157,6 +158,23 @@ class Project {
   // before they existed (a builder test pins that).
   final List<PlacedSound> sounds;
 
+  // The placed ANIMATED STICKERS (wave 78): short looping
+  // animations the app draws itself (the user's own words in
+  // an animated style, or one of the built-in drawn
+  // graphics), composited into the export at one moment
+  // each, at one place on the frame, for a chosen stretch.
+  // Each placement owns a copy of its rendered animated
+  // file inside the app's storage (see
+  // models/placed_sticker.dart), so the list is just
+  // descriptions. Kept sorted by start time (EditorState
+  // keeps it so). Empty (the default) = no animated
+  // stickers: the export's arguments stay byte-identical to
+  // a project made before they existed (a builder test pins
+  // that). NOT the project's one static sticker above —
+  // that is a single still picture for the whole video;
+  // these are timeline citizens, like the placed sounds.
+  final List<PlacedSticker> animatedStickers;
+
   // The timeline MARKERS (wave 34): bookmarks the user drops at
   // moments they mean to cut at, each stored as seconds along the
   // PROJECT timeline in export time — the same clock
@@ -202,6 +220,7 @@ class Project {
     this.markers = const [],
     this.exportName = '',
     this.sounds = const [],
+    this.animatedStickers = const [],
   });
 
   // Brings raw marker values into the stored shape: non-finite
@@ -316,6 +335,11 @@ class Project {
       // The placed sounds ride as their own maps; the key is
       // always present, same habit.
       'sounds': [for (final sound in sounds) sound.toJson()],
+      // The placed animated stickers ride as their own maps
+      // the same way; the key is always present, same habit.
+      'animatedStickers': [
+        for (final sticker in animatedStickers) sticker.toJson(),
+      ],
       'clips': [for (final clip in clips) clip.toJson()],
     };
   }
@@ -482,7 +506,37 @@ class Project {
                   for (final sound in _tryPlacedSound(raw)) sound,
             ]
           : const [],
+      // The animated stickers key is read leniently the
+      // same way: saves written before animated stickers
+      // existed carry no key, and they must still load —
+      // with no stickers, as they were saved. An entry
+      // whose shape is not a placement's is skipped rather
+      // than losing the whole save over one sticker (the
+      // sounds read's rule, for the same reason).
+      animatedStickers: json['animatedStickers'] is List
+          ? [
+              for (final raw in json['animatedStickers'] as List<dynamic>)
+                if (raw is Map)
+                  for (final sticker in _tryPlacedSticker(raw)) sticker,
+            ]
+          : const [],
     );
+  }
+
+  // Reads ONE saved placed animated sticker, answering a
+  // one-element list on success and an empty one when the
+  // saved shape is not a placement's (see the animated
+  // stickers read in fromJson: a damaged entry is skipped,
+  // never fatal — the placed sounds' _tryPlacedSound,
+  // mirrored).
+  static List<PlacedSticker> _tryPlacedSticker(
+    Map<dynamic, dynamic> raw,
+  ) {
+    try {
+      return [PlacedSticker.fromJson(raw.cast<String, dynamic>())];
+    } catch (_) {
+      return const [];
+    }
   }
 
   // Reads ONE saved placed sound, answering a one-element
@@ -517,6 +571,7 @@ class Project {
     List<double>? markers,
     String? exportName,
     List<PlacedSound>? sounds,
+    List<PlacedSticker>? animatedStickers,
   }) {
     return Project(
       clips: clips ?? this.clips,
@@ -537,6 +592,7 @@ class Project {
       markers: markers ?? this.markers,
       exportName: exportName ?? this.exportName,
       sounds: sounds ?? this.sounds,
+      animatedStickers: animatedStickers ?? this.animatedStickers,
     );
   }
 }
