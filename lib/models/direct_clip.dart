@@ -76,6 +76,43 @@ class ClipMoment {
     required this.title,
   });
 
+  // This moment as plain JSON-able values (wave 82:
+  // the Direct Clips session store writes the analysis
+  // to disk the moment it lands, so an interrupted
+  // visit — the app closed mid-batch — restores the
+  // very list the user was looking at; see engine/
+  // direct_clip_session.dart).
+  Map<String, Object?> toJson() => {
+        'startMs': start.inMilliseconds,
+        'endMs': end.inMilliseconds,
+        'peakAtMs': peakAt.inMilliseconds,
+        'peakDb': peakDb,
+        'louderDb': louderDb,
+        'score': score,
+        'title': title,
+        'segments': [for (final segment in segments) segment.toJson()],
+      };
+
+  // A moment read back from [toJson]'s values.
+  factory ClipMoment.fromJson(Map<String, Object?> json) {
+    return ClipMoment(
+      start: Duration(milliseconds: (json['startMs'] as num?)?.toInt() ?? 0),
+      end: Duration(milliseconds: (json['endMs'] as num?)?.toInt() ?? 0),
+      peakAt:
+          Duration(milliseconds: (json['peakAtMs'] as num?)?.toInt() ?? 0),
+      peakDb: (json['peakDb'] as num?)?.toDouble() ?? 0,
+      louderDb: (json['louderDb'] as num?)?.toDouble() ?? 0,
+      score: (json['score'] as num?)?.toInt() ?? 0,
+      title: json['title'] as String? ?? '',
+      segments: [
+        for (final segment in (json['segments'] as List?) ?? const [])
+          RecognizedSegment.fromJson(
+            (segment as Map).cast<String, Object?>(),
+          ),
+      ],
+    );
+  }
+
   // How long the moment lasts.
   Duration get length => end - start;
 
@@ -165,6 +202,16 @@ class MadeClip {
   // frame stands over the blurred fill.
   final bool faceLayout;
 
+  // True when this render's face reading could not run
+  // (wave 82): the reader errored for this moment, or
+  // it had already errored earlier in the batch and was
+  // not asked again — either way the clip was framed on
+  // the full picture because the reader failed, NOT
+  // because no face stood in the frame. The sheet
+  // prints its one-line note off this flag; a plain
+  // no-face answer leaves it false.
+  final bool faceCheckFailed;
+
   const MadeClip({
     required this.filePath,
     required this.title,
@@ -173,7 +220,38 @@ class MadeClip {
     required this.height,
     required this.hasAudio,
     required this.faceLayout,
+    this.faceCheckFailed = false,
   });
+
+  // This clip as plain JSON-able values (wave 82: the
+  // session store — a finished clip is written down the
+  // moment it lands, so it can never vanish with the
+  // sheet's memory again).
+  Map<String, Object?> toJson() => {
+        'filePath': filePath,
+        'title': title,
+        'durationMs': duration.inMilliseconds,
+        'width': width,
+        'height': height,
+        'hasAudio': hasAudio,
+        'faceLayout': faceLayout,
+        'faceCheckFailed': faceCheckFailed,
+      };
+
+  // A clip read back from [toJson]'s values.
+  factory MadeClip.fromJson(Map<String, Object?> json) {
+    return MadeClip(
+      filePath: json['filePath'] as String? ?? '',
+      title: json['title'] as String? ?? '',
+      duration:
+          Duration(milliseconds: (json['durationMs'] as num?)?.toInt() ?? 0),
+      width: (json['width'] as num?)?.toInt() ?? 0,
+      height: (json['height'] as num?)?.toInt() ?? 0,
+      hasAudio: json['hasAudio'] as bool? ?? false,
+      faceLayout: json['faceLayout'] as bool? ?? false,
+      faceCheckFailed: json['faceCheckFailed'] as bool? ?? false,
+    );
+  }
 }
 
 // What one analysis of a video answers: the proposed
@@ -215,4 +293,26 @@ class DirectClipAnalysis {
     required this.speechNote,
     this.evenlyLoud = false,
   });
+
+  // This analysis as plain JSON-able values (wave 82:
+  // the session store — see ClipMoment.toJson).
+  Map<String, Object?> toJson() => {
+        'speechFound': speechFound,
+        'speechNote': speechNote,
+        'evenlyLoud': evenlyLoud,
+        'moments': [for (final moment in moments) moment.toJson()],
+      };
+
+  // An analysis read back from [toJson]'s values.
+  factory DirectClipAnalysis.fromJson(Map<String, Object?> json) {
+    return DirectClipAnalysis(
+      speechFound: json['speechFound'] as bool? ?? false,
+      speechNote: json['speechNote'] as String?,
+      evenlyLoud: json['evenlyLoud'] as bool? ?? false,
+      moments: [
+        for (final moment in (json['moments'] as List?) ?? const [])
+          ClipMoment.fromJson((moment as Map).cast<String, Object?>()),
+      ],
+    );
+  }
 }
