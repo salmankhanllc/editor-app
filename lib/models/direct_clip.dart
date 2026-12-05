@@ -197,9 +197,22 @@ class DirectClipAnalysis {
   // [speechFound] is false; null when speech was heard.
   final String? speechNote;
 
+  // True when the moments came from the finder's
+  // SECOND tier (wave 81): no second of the video stood
+  // the standing 6 dB over its usual loudness, so the
+  // finder fell back to the video's simply-loudest parts
+  // (see searchClipMoments in engine/
+  // direct_clip_moments.dart). The sheet prints the
+  // plain-words line saying so — a list picked the
+  // gentler way must never dress itself as the strong
+  // kind. Always false when the list is empty (an empty
+  // answer came from neither tier).
+  final bool evenlyLoud;
+
   const DirectClipAnalysis({
     required this.moments,
     required this.speechFound,
     required this.speechNote,
+    this.evenlyLoud = false,
   });
 }
