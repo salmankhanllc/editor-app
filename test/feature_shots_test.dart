@@ -168,6 +168,95 @@
 //                                percentage and the Cancel
 //                                download button under it
 //                                (Dec 2026 hotfix).
+//   wave-72-teleprompter.png   — the Teleprompter record
+//                                view mid-read: the fake
+//                                camera's stand-in preview,
+//                                the script band scrolled a
+//                                few lines in with the
+//                                reading line lit, the
+//                                recording light and clock
+//                                standing, and the speed /
+//                                size steppers with the
+//                                stop button below
+//                                (wave 72).
+//   wave-73-person-cutout.png  — the Person Cutout sheet
+//                                open over the clip's frame:
+//                                the Colour background
+//                                chosen with its swatches
+//                                standing, the honesty intro
+//                                and the printed limits
+//                                under it, and the Make
+//                                button below (wave 73).
+//   wave-74-post-generator.png — the Post Generator sheet
+//                                over the Export panel after
+//                                an export: the title field
+//                                holding the project's
+//                                title, the platform chips
+//                                with YouTube chosen, the
+//                                card style chips, and the
+//                                card preview standing at
+//                                the platform's shape
+//                                (wave 74).
+//   wave-75-perfect-cuts.png   — the Perfect Cuts sheet
+//                                over the Audio panel after
+//                                a review: the suggested
+//                                cuts standing ticked — a
+//                                repeated line, an
+//                                unfinished try and a
+//                                pause, each with the
+//                                words it rests on — and
+//                                the before/after line
+//                                above the Apply button
+//                                (wave 75).
+//   wave-76-auto-sfx.png       — the Auto SFX sheet over
+//                                the Audio panel after a
+//                                review: the suggested
+//                                sounds standing ticked —
+//                                a Pop on a caption word,
+//                                an Impact Boom on each
+//                                clip's loudest moment, a
+//                                Whoosh on the cut and a
+//                                Ding on a question line,
+//                                each with its evidence —
+//                                and the will-be-placed
+//                                line above the Place
+//                                button (wave 76).
+//   wave-77-ask.png            — the Ask sheet over the
+//                                editor: "remove the
+//                                pauses" typed, and the
+//                                confirm card standing —
+//                                the picked tool named in
+//                                words (Perfect Cuts,
+//                                with its list-first
+//                                promise) above the Do
+//                                it button, the quick
+//                                chips above the card
+//                                and the command list
+//                                below (wave 77).
+//   wave-78-stickers.png       — the Animated Stickers
+//                                studio over the editor:
+//                                "WAIT FOR IT" typed in
+//                                the Your words shelf,
+//                                the Pop style chosen, and
+//                                the words playing on the
+//                                stage in the app yellow
+//                                above the style chips —
+//                                stickers the app draws
+//                                itself from the user's
+//                                own words (wave 78).
+//   wave-79-3d-photo-scene.png — the 3D Photo Scene
+//                                sheet over the editor:
+//                                the clip's frame on the
+//                                stage with the camera's
+//                                view box drawn over it,
+//                                the Golden Hour style
+//                                chosen (its camera, sweep
+//                                light and warm look set
+//                                into the real controls
+//                                below), the person found
+//                                and Depth & Focus
+//                                standing ready, and the
+//                                printed limits (wave 79).
 
 import 'dart:async';
 import 'dart:io';
@@ -186,13 +275,16 @@ import 'package:editor/models/overlay_settings.dart';
 import 'package:editor/models/photo_edit.dart';
 import 'package:editor/models/photo_frame.dart';
 import 'package:editor/models/project.dart';
+import 'package:editor/models/prompter_script.dart';
 import 'package:editor/models/saved_setup.dart';
+import 'package:editor/models/silence_range.dart';
 import 'package:editor/models/sticker_settings.dart';
 import 'package:editor/models/title_settings.dart';
 import 'package:editor/models/transition.dart';
 import 'package:editor/models/video_filter.dart';
 import 'package:editor/state/editor_state.dart';
 import 'package:editor/storage/project_library.dart';
+import 'package:editor/storage/prompter_scripts_store.dart';
 import 'package:editor/storage/setups_store.dart';
 import 'package:editor/ui/app_theme.dart';
 import 'package:editor/ui/home_screen.dart';
@@ -2865,6 +2957,768 @@ void main() {
           _ThumbnailHttpClient(frameFile.readAsBytesSync()),
     );
   });
+
+  testWidgets('capture: the Teleprompter record view mid-read',
+      (tester) async {
+    // The review phone.
+    useReviewPhone(tester);
+    // A memory shelf holding one script, seeded through
+    // the store itself (the app's own save shape).
+    final kv = MemoryKeyValueStore();
+    final store = PrompterScriptsStore(kv);
+    await store.addScript(const PrompterScript(
+      id: 'script-shot',
+      name: 'My channel intro',
+      text: 'Welcome back to my channel.\n'
+          'Today we are building a small wooden table.\n'
+          'I will show you every step, from the first cut '
+          'to the final polish.\n'
+          'You do not need expensive tools for this project.\n'
+          'A saw, a drill, and some sandpaper are enough.\n'
+          'First, we measure the wood and mark the lines.\n'
+          'Then we cut each piece slowly and carefully.\n'
+          'Watch your fingers, and keep the blade straight.\n'
+          'Next, we join the legs to the top with screws.\n'
+          'Finally, we sand it smooth and add the finish.',
+      updatedAtMs: 1,
+    ));
+    // The real app over the fake camera: its preview is a
+    // stand-in panel, so the capture shows the record
+    // view's own furniture honestly.
+    await tester.pumpWidget(EditorApp(
+      keyValueStore: kv,
+      thumbnailService: FakeThumbnailService([frameFile]),
+      filterPreviewService: FakeFilterPreviewService(frameFile),
+      prompterCamera: FakePrompterCamera(),
+    ));
+    await tester.pumpAndSettle();
+
+    // Open the Teleprompter door from Home.
+    await tester.ensureVisible(
+      find.byKey(const ValueKey<String>('home-teleprompter')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey<String>('home-teleprompter')),
+    );
+    await tester.pumpAndSettle();
+    // The seeded script stands on the shelf.
+    expect(find.text('My channel intro'), findsOneWidget);
+
+    // Record with it: the record view stands.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('prompter-record-script-shot')),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey<String>('prompter-band')),
+      findsOneWidget,
+    );
+
+    // Start the recording and let the read run: the
+    // three-second countdown, then eight seconds of
+    // scrolling, so the capture stands mid-read — the
+    // band a few lines in, the recording light and clock
+    // standing.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('prompter-record-button')),
+    );
+    await tester.pump();
+    for (var i = 0; i < 11; i++) {
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(
+      find.byKey(const ValueKey<String>('prompter-elapsed')),
+      findsOneWidget,
+    );
+    expect(find.text('0:08'), findsOneWidget);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-72-teleprompter.png');
+  });
+
+  testWidgets('capture: the Person Cutout sheet with the '
+      'Colour background chosen', (tester) async {
+    useReviewPhone(tester);
+    // A one-clip editor (16:9), the cutout seam faked: the
+    // Trim panel's Person Cutout button opens the sheet
+    // over the clip's frame (the fake thumbnails' drawn
+    // frame).
+    final state = oneClipState();
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            cutoutService: FakePersonCutoutService(shotDir),
+            // Every file "exists": the open-time
+            // missing-files check must not flag the seeded
+            // clip's made-up path over the capture.
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    await openVideoTool(tester, 'Trim');
+    // The Person Cutout row stands low in the panel:
+    // scroll it in and open the sheet (its open awaits the
+    // frame, so poll for the sheet).
+    final cutoutButton =
+        find.byKey(const ValueKey<String>('trim-cutout'));
+    await revealInVideoPanel(
+        tester, 'trim-panel-scroll', cutoutButton);
+    await tester.tap(cutoutButton);
+    await pumpUntil(
+      tester,
+      () => found(find.byKey(const ValueKey<String>('cutout-sheet'))),
+    );
+    await pumpFrames(tester);
+    // Choose the Colour background so the swatch row
+    // stands in the capture.
+    final sheet = find.byKey(const ValueKey<String>('cutout-sheet'));
+    await tester.tap(
+      find.descendant(of: sheet, matching: find.text('Colour')),
+    );
+    await pumpFrames(tester);
+    // The sheet stands: the frame, the three background
+    // choices, the swatches, and the honesty lines.
+    expect(sheet, findsOneWidget);
+    expect(find.text('Person Cutout'), findsOneWidget);
+    expect(
+      find.textContaining('Keeps the person in this clip'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('up to 3 minutes'), findsOneWidget);
+    // The frame picture paints the real-time way (see the
+    // Layout capture's note): two rounds, so the stage is
+    // painted, not black.
+    await letPicturesPaint(tester);
+    await letPicturesPaint(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-73-person-cutout.png');
+  });
+
+  // WAVE 74: the Post Generator sheet over the Export
+  // panel, opened the user's own way — an export first
+  // (the button is a finished export's companion), then
+  // the button beside Post to TikTok. The project carries
+  // a title and captions, so the sheet stands on the
+  // video's own material: the title in its field, the
+  // captions named as the words' source, the card preview
+  // drawn from the frame (the fake renderer answers the
+  // drawn frame as the card).
+  testWidgets('capture: the Post Generator sheet after an '
+      'export', (tester) async {
+    useReviewPhone(tester);
+    // The Gallery channel, mocked for this capture: the
+    // export's save lands with a plausible location, and
+    // the name probe answers "not there".
+    const channel = MethodChannel('editor/media');
+    final messenger = TestDefaultBinaryMessengerBinding
+        .instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'saveToGallery') {
+        final args = call.arguments as Map;
+        return 'Movies/Editor/${args['name']}';
+      }
+      if (call.method == 'galleryNameExists') return false;
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(channel, null),
+    );
+    // A one-clip project with a title and captions on —
+    // the material the pack is built from.
+    final state = oneClipState();
+    state.setTitle(
+      const TitleSettings(text: 'Every US Aircraft Used In WWII'),
+    );
+    state.setCaptions(
+      const CaptionSettings(
+        enabled: true,
+        lines: [
+          CaptionLine(
+            startSeconds: 0,
+            endSeconds: 4,
+            text: 'The P51 Mustang changed the air war over Europe',
+          ),
+          CaptionLine(
+            startSeconds: 4,
+            endSeconds: 9,
+            text: 'Its Merlin engine gave it the range to escort bombers',
+          ),
+        ],
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            runner: FakeFfmpegRunner(),
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            postImageRenderer: FakePostImageRenderer(frameFile),
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    // Run the export from the header pill: the panel opens
+    // as it runs, and the Post Generator button arrives
+    // with the finished file.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('header-export')),
+    );
+    await pumpUntil(
+      tester,
+      () => found(
+        find.byKey(const ValueKey<String>('post-generator-open')),
+      ),
+    );
+    // Open the sheet: scroll the button in and tap it; the
+    // open gathers the frame first, so poll for the sheet.
+    final openButton =
+        find.byKey(const ValueKey<String>('post-generator-open'));
+    await tester.scrollUntilVisible(
+      openButton,
+      120,
+      scrollable: find
+          .descendant(
+            of: find.byKey(
+              const ValueKey<String>('export-panel-scroll'),
+            ),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tester.ensureVisible(openButton);
+    await tester.pump();
+    await tester.tap(openButton);
+    await pumpUntil(
+      tester,
+      () => found(
+        find.byKey(const ValueKey<String>('post-generator-sheet')),
+      ),
+    );
+    // Let the sheet's entrance finish and its first card
+    // land, then let the preview picture paint.
+    await tester.pump(const Duration(milliseconds: 400));
+    await pumpFrames(tester);
+    // The sheet stands on the project's own material.
+    final sheet =
+        find.byKey(const ValueKey<String>('post-generator-sheet'));
+    expect(sheet, findsOneWidget);
+    // The sheet's own title (the panel's button carries
+    // the same words — the finder is scoped to the sheet).
+    expect(
+      find.descendant(of: sheet, matching: find.text('Post Generator')),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('come from your title and this video'),
+      findsOneWidget,
+    );
+    await letPicturesPaint(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-74-post-generator.png');
+  });
+
+  // Wave 75: the Perfect Cuts sheet after a review. The
+  // project is one 40-second clip whose captions hold a
+  // repeated line and an unfinished try, and the fake
+  // silence scan hears one long pause — so the sheet's
+  // list stands with all three kinds of suggested cut,
+  // each ticked, with the before/after line above Apply.
+  testWidgets('capture: the Perfect Cuts sheet after a '
+      'review', (tester) async {
+    useReviewPhone(tester);
+    // The seeded state: one 40-second clip, selected,
+    // with captions standing inside it (the clip stands
+    // first on the timeline, so timeline and window
+    // seconds agree).
+    final state = EditorState();
+    final clip = state.makeClip(
+      sourcePath: '/media/clip.mp4',
+      fileName: 'clip.mp4',
+      sourceDuration: const Duration(seconds: 40),
+      sourceWidth: 1280,
+      sourceHeight: 720,
+    );
+    state.addClips([clip]);
+    state.setCaptions(
+      const CaptionSettings(
+        enabled: true,
+        lines: [
+          CaptionLine(
+            startSeconds: 2,
+            endSeconds: 5,
+            text: 'welcome back to the channel everyone',
+          ),
+          CaptionLine(
+            startSeconds: 7,
+            endSeconds: 10,
+            text: 'welcome back to the channel everyone',
+          ),
+          CaptionLine(
+            startSeconds: 14,
+            endSeconds: 15.2,
+            text: 'i went to the',
+          ),
+          CaptionLine(
+            startSeconds: 16,
+            endSeconds: 19,
+            text: 'i went to the store yesterday',
+          ),
+        ],
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            fileExists: (_) => true,
+            // The scan's hearing: one 4-second pause at
+            // 30–34s of the window.
+            silenceFinder: FakeSilenceFinder(const [
+              SilenceRange(
+                start: Duration(seconds: 30),
+                end: Duration(seconds: 34),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    await openVideoTool(tester, 'Audio');
+    // Open the sheet from the Perfect Cuts section.
+    final openButton =
+        find.byKey(const ValueKey<String>('perfect-cuts-open'));
+    await revealInVideoPanel(tester, 'audio-panel-scroll', openButton);
+    await tester.tap(openButton);
+    await pumpFrames(tester);
+    expect(
+      find.byKey(const ValueKey<String>('perfect-cuts-sheet')),
+      findsOneWidget,
+    );
+    // Run the review: the fake scan lands and the list
+    // is built from it and the captions.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('perfect-cuts-review')),
+    );
+    await pumpFrames(tester);
+    // All three kinds stand, ticked.
+    expect(find.text('Found 3 suggested cuts'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('perfect-cut-row-0')),
+      findsOneWidget,
+    );
+    // Frame the list: scroll the sheet so the rows and
+    // the before/after line stand in view together.
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey<String>('perfect-cuts-summary')),
+      80,
+      scrollable: find
+          .descendant(
+            of: find.byKey(
+              const ValueKey<String>('perfect-cuts-sheet'),
+            ),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await pumpFrames(tester);
+    await letImagesDecode(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-75-perfect-cuts.png');
+  });
+
+  // Wave 76: the Auto SFX sheet after a review — two
+  // clips and captions stand on the project, the fake
+  // loudness listener hears a peak in each clip, so the
+  // sheet's list stands with all three kinds of
+  // suggested sound, each ticked, with the
+  // will-be-placed line above Place sounds.
+  testWidgets('capture: the Auto SFX sheet after a '
+      'review', (tester) async {
+    useReviewPhone(tester);
+    // A temp folder for the sound fakes' dummy files.
+    final sfxDir =
+        Directory.systemTemp.createTempSync('feature_shot_sfx76_');
+    addTearDown(() => sfxDir.delete(recursive: true));
+    // The seeded state: two 20-second clips, with
+    // captions standing on the timeline (a "wow" line
+    // at 2–5s, a question line at 25–28s).
+    final state = EditorState();
+    final clipA = state.makeClip(
+      sourcePath: '/media/clip-a.mp4',
+      fileName: 'clip-a.mp4',
+      sourceDuration: const Duration(seconds: 20),
+      sourceWidth: 1280,
+      sourceHeight: 720,
+    );
+    final clipB = state.makeClip(
+      sourcePath: '/media/clip-b.mp4',
+      fileName: 'clip-b.mp4',
+      sourceDuration: const Duration(seconds: 20),
+      sourceWidth: 1280,
+      sourceHeight: 720,
+    );
+    state.addClips([clipA, clipB]);
+    state.setCaptions(
+      const CaptionSettings(
+        enabled: true,
+        lines: [
+          CaptionLine(
+            startSeconds: 2,
+            endSeconds: 5,
+            text: 'wow this is great',
+          ),
+          CaptionLine(
+            startSeconds: 25,
+            endSeconds: 28,
+            text: 'where are we?',
+          ),
+        ],
+      ),
+    );
+    // The loudness the fake listener answers for every
+    // window: flat with one loud second at index 15.
+    final series = List<double>.filled(20, -30);
+    series[15] = -6;
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            momentFinder: FakeMomentFinder(series: series),
+            sfxService: FakeSfxService(sfxDir),
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    await openVideoTool(tester, 'Audio');
+    // Open the sheet from the Sound effects section.
+    final openButton =
+        find.byKey(const ValueKey<String>('audio-auto-sfx-open'));
+    await revealInVideoPanel(tester, 'audio-panel-scroll', openButton);
+    await tester.tap(openButton);
+    await pumpFrames(tester);
+    expect(
+      find.byKey(const ValueKey<String>('auto-sfx-sheet')),
+      findsOneWidget,
+    );
+    // Run the review: the fake listening lands and the
+    // list is built from it, the captions and the cut.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('auto-sfx-review')),
+    );
+    await pumpFrames(tester);
+    // All five suggestions stand, ticked.
+    expect(find.text('Found 5 suggested sounds'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('auto-sfx-row-0')),
+      findsOneWidget,
+    );
+    // Frame the list: scroll the sheet so the rows and
+    // the will-be-placed line stand in view together.
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey<String>('auto-sfx-summary')),
+      80,
+      scrollable: find
+          .descendant(
+            of: find.byKey(
+              const ValueKey<String>('auto-sfx-sheet'),
+            ),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await pumpFrames(tester);
+    await letImagesDecode(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-76-auto-sfx.png');
+  });
+
+  // Wave 77: the Ask sheet over the editor — "remove
+  // the pauses" typed, and the confirm card standing:
+  // the picked tool named in words above its Do it
+  // button, the quick chips above the card and the
+  // command list below.
+  testWidgets('capture: the Ask sheet with a matched '
+      'command', (tester) async {
+    useReviewPhone(tester);
+    // The seeded state: one 40-second clip, selected
+    // (the editor the sheet opens over).
+    final state = EditorState();
+    final clip = state.makeClip(
+      sourcePath: '/media/clip.mp4',
+      fileName: 'clip.mp4',
+      sourceDuration: const Duration(seconds: 40),
+      sourceWidth: 1280,
+      sourceHeight: 720,
+    );
+    state.addClips([clip]);
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    // Open Ask from the header button and ask for the
+    // pauses to be removed.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('header-ask')),
+    );
+    await pumpFrames(tester);
+    expect(
+      find.byKey(const ValueKey<String>('ask-sheet')),
+      findsOneWidget,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey<String>('ask-input')),
+      'remove the pauses',
+    );
+    await tester.tap(
+      find.byKey(const ValueKey<String>('ask-submit')),
+    );
+    await pumpFrames(tester);
+    // The confirm card stands with its promise and
+    // its Do it button.
+    expect(
+      find.byKey(const ValueKey<String>('ask-match')),
+      findsOneWidget,
+    );
+    await letImagesDecode(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-77-ask.png');
+  });
+
+  // The wave-78 capture: the Animated Stickers studio over
+  // the editor — the Sticker panel's section opened the
+  // sheet, "WAIT FOR IT" typed in the Your words shelf
+  // with the Pop style standing chosen, and the words
+  // themselves playing on the stage above in the app
+  // yellow: the studio's whole promise in one frame —
+  // stickers made from the user's own words, drawn by the
+  // app itself.
+  testWidgets('capture: the Animated Stickers studio with '
+      'typed words playing', (tester) async {
+    useReviewPhone(tester);
+    // The seeded editor: one ten-second clip on a
+    // LANDSCAPE canvas, so the studio's stage stands at
+    // the sheet's full width and the words read at the
+    // size a landscape video would really show them.
+    final state = oneClipState();
+    state.setCanvas(CanvasPreset.landscape169);
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            animatedStickerService:
+                FakeAnimatedStickerService(shotDir),
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    // Open the Sticker tool and its Animated stickers
+    // section, then the studio itself.
+    await openVideoTool(tester, 'Sticker');
+    final openButton =
+        find.byKey(const ValueKey<String>('sticker-animated-open'));
+    await revealInVideoPanel(tester, 'sticker-panel-scroll', openButton);
+    await tester.tap(openButton);
+    await pumpFrames(tester);
+    expect(
+      find.byKey(const ValueKey<String>('animated-sticker-sheet')),
+      findsOneWidget,
+    );
+    // Type the words the stage will play: scroll the
+    // sheet's controls to the field and type.
+    final sheetScrollable = find
+        .descendant(
+          of: find.byKey(
+            const ValueKey<String>('animated-sticker-sheet'),
+          ),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    final wordsField =
+        find.byKey(const ValueKey<String>('sticker-words-field'));
+    await tester.scrollUntilVisible(
+      wordsField,
+      80,
+      scrollable: sheetScrollable,
+    );
+    await tester.ensureVisible(wordsField);
+    await tester.pump();
+    await tester.enterText(wordsField, 'WAIT FOR IT');
+    // Let the preview clock run into the loop's full-size
+    // stretch (the Pop arrival finishes early; the words
+    // then stand at full size, breathing).
+    for (var i = 0; i < 14; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    await letPicturesPaint(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-78-stickers.png');
+  });
+
+  // The wave-79 capture: the 3D Photo Scene sheet over
+  // the editor — the Trim panel's button opens the sheet
+  // over the clip's grabbed frame (the shot service
+  // hands back the drawn frame), the probe has found
+  // the person, and the Golden Hour style stands chosen
+  // so its bundle (the drifting camera, the sweep, the
+  // warm look, Focus on) shows set into the real
+  // controls.
+  testWidgets('capture: the 3D Photo Scene sheet with '
+      'the Golden Hour style chosen', (tester) async {
+    useReviewPhone(tester);
+    // A one-clip editor (16:9), the scene seam faked.
+    final state = oneClipState();
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            sceneService: _ShotSceneService(shotDir, frameFile.path),
+            // Every file "exists": the open-time
+            // missing-files check must not flag the seeded
+            // clip's made-up path over the capture.
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    await openVideoTool(tester, 'Trim');
+    // The Scene row stands low in the panel: scroll it
+    // in and open the sheet (its open awaits the frame
+    // grab, so poll for the sheet).
+    final sceneButton =
+        find.byKey(const ValueKey<String>('trim-scene'));
+    await revealInVideoPanel(tester, 'trim-panel-scroll', sceneButton);
+    await tester.tap(sceneButton);
+    await pumpUntil(
+      tester,
+      () => found(find.byKey(const ValueKey<String>('scene-sheet'))),
+    );
+    // The probe lands a beat after the sheet stands.
+    await pumpUntil(
+      tester,
+      () => found(find.textContaining('A person was found')),
+    );
+    await pumpFrames(tester);
+    // Choose the Golden Hour style: its values land in
+    // the controls (the Ken Burns camera, the sweep, the
+    // warm look, Focus on).
+    await tester.tap(
+      find.byKey(const ValueKey<String>('scene-style-goldenHour')),
+    );
+    await pumpFrames(tester);
+    // The sheet stands: the stage with its view box, the
+    // found-person line, and the printed limits.
+    expect(
+      find.byKey(const ValueKey<String>('scene-sheet')),
+      findsOneWidget,
+    );
+    expect(find.text('3D Photo Scene'), findsOneWidget);
+    expect(find.textContaining('up to 60'), findsOneWidget);
+    // The frame picture paints the real-time way (see
+    // the Layout capture's note): two rounds, so the
+    // stage is painted, not black.
+    await letPicturesPaint(tester);
+    await letPicturesPaint(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-79-3d-photo-scene.png');
+  });
+}
+
+// The shot's scene service (wave 79): the flow fake,
+// except its frame grab hands back the harness's drawn
+// frame — so the sheet's stage in the capture shows the
+// same picture the other sheets show, not the fake's
+// 1x1 placeholder.
+class _ShotSceneService extends FakePhotoSceneService {
+  _ShotSceneService(super.dir, this.framePath);
+
+  // The drawn frame the grab copies.
+  final String framePath;
+
+  @override
+  Future<String> grabFrame({
+    required String videoPath,
+    required Duration at,
+  }) async {
+    // Remember the ask, like the fake's own grab does.
+    grabAsks.add((videoPath, at));
+    // The grabbed frame: a copy of the drawn frame.
+    final out = '${dir.path}/grab_shot.jpg';
+    await File(framePath).copy(out);
+    return out;
+  }
 }
 
 // An HTTP client that answers every request with the
