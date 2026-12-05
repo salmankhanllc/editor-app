@@ -293,6 +293,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:editor/engine/direct_clip_session.dart';
 import 'package:editor/engine/media_probe.dart';
 import 'package:editor/engine/title_png.dart';
 import 'package:editor/engine/caption_recognizer.dart';
@@ -4022,6 +4023,162 @@ void main() {
     // Write the review capture.
     await captureApp(tester, 'wave-81-direct-clips-fix.png');
   });
+
+  // The wave-82 capture: the Make Clips sheet REOPENED
+  // after the app died mid-batch on the phone — the
+  // recovery state. The store is seeded with the dead
+  // visit: its analysis, clip 1 made and saved, and a
+  // step log that stops while drawing clip 2. The sheet
+  // must stand the list and the finished clip back up,
+  // print the recovery line naming the step, and hold
+  // the other two moments ticked under a Make 2 clips
+  // button.
+  testWidgets('capture: the Make Clips recovery after a stopped batch',
+      (tester) async {
+    useReviewPhone(tester);
+    // The made clip's file: it must really stand on
+    // disk, or the restore honestly drops it. Written
+    // synchronously — a test body's awaited IO never
+    // completes in the fake-async zone.
+    final madeFile = File('${shotDir.path}/dc_made_1.mp4');
+    madeFile.writeAsBytesSync(const [1, 2, 3]);
+    // The three spoken moments the dead visit listed.
+    ClipMoment shotMoment(int startSec, String title) {
+      return ClipMoment(
+        start: Duration(seconds: startSec),
+        end: Duration(seconds: startSec + 30),
+        peakAt: Duration(seconds: startSec + 10),
+        peakDb: -10,
+        louderDb: 20,
+        score: 90 - startSec ~/ 100,
+        segments: [
+          RecognizedSegment(
+            text: title,
+            start: Duration(seconds: startSec + 2),
+            end: Duration(seconds: startSec + 12),
+          ),
+        ],
+        title: title,
+      );
+    }
+
+    final moments = [
+      shotMoment(100, 'the charge begins at dawn'),
+      shotMoment(1000, 'the bridge cannot hold'),
+      shotMoment(2000, 'the last stand at the river'),
+    ];
+    final analysis = DirectClipAnalysis(
+      moments: moments,
+      speechFound: true,
+      speechNote: null,
+    );
+    // The dead visit, as the store holds it.
+    final store = FakeDirectClipSessionStore(
+      session: DirectClipSession(
+        sourcePath: '/media/match_final.mp4',
+        sourceDurationMs: 754000,
+        sourceWidth: 1920,
+        sourceHeight: 1080,
+        languageTag: 'en',
+        analysis: analysis,
+        count: 3,
+        tickedStartsMs: {100000, 1000000, 2000000},
+        titles: const {},
+        made: [
+          DirectClipMadeEntry(
+            momentStartMs: 100000,
+            clip: MadeClip(
+              filePath: madeFile.path,
+              title: 'the charge begins at dawn',
+              duration: const Duration(seconds: 30),
+              width: 1080,
+              height: 1920,
+              hasAudio: true,
+              faceLayout: false,
+            ),
+            used: false,
+          ),
+        ],
+      ),
+      logLines: const [
+        'analysis started',
+        'analysis done',
+        'batch started: 3',
+        'clip 1 of 3: working',
+        'clip 1 of 3: face',
+        'clip 1 of 3: saved',
+        'clip 2 of 3: working',
+        'clip 2 of 3: draw',
+      ],
+    );
+    final state = EditorState();
+    state.addClips([
+      state.makeClip(
+        sourcePath: '/media/match_final.mp4',
+        fileName: 'match_final.mp4',
+        sourceDuration: const Duration(seconds: 754),
+        sourceWidth: 1920,
+        sourceHeight: 1080,
+      ),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            directClipService: _ShotDirectClipService(
+              shotDir,
+              frameFile.path,
+              analysis: analysis,
+            ),
+            directClipSessionStore: store,
+            // Every file "exists" (see the wave-81 shot).
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    await openVideoTool(tester, 'Trim');
+    final clipsButton =
+        find.byKey(const ValueKey<String>('trim-direct-clips'));
+    await revealInVideoPanel(tester, 'trim-panel-scroll', clipsButton);
+    await tester.tap(clipsButton);
+    // The restore lands: the recovery line stands.
+    await pumpUntil(
+      tester,
+      () => found(
+          find.byKey(const ValueKey<String>('direct-clips-recovery'))),
+    );
+    await pumpFrames(tester);
+    // The state the capture must show: the line naming
+    // the step and clip, the finished clip standing,
+    // and the rest still ticked under Make 2 clips.
+    expect(
+      find.text('Last time, making clips stopped while '
+          'drawing the title and captions for clip 2 of 3. '
+          'The finished clip is saved below — the rest are '
+          'still ticked, so tap Make to carry on.'),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey<String>('direct-clips-result-0')),
+      findsOneWidget,
+    );
+    expect(find.text('Make 2 clips'), findsOneWidget);
+    // The pictures paint the real-time way.
+    await letPicturesPaint(tester);
+    await letPicturesPaint(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-82-make-clips-recovery.png');
+  });
 }
 
 // The shot's scene service (wave 79): the flow fake,
@@ -4066,9 +4223,11 @@ class _ShotDirectClipService extends FakeDirectClipService {
   Future<String> grabFrame({
     required String videoPath,
     required Duration at,
+    int? maxLongSide,
   }) async {
     // Remember the ask, like the fake's own grab does.
     grabAsks.add((videoPath, at));
+    grabMaxLongSides.add(maxLongSide);
     // The grabbed frame: a copy of the drawn frame,
     // under this grab's own name.
     final out = '${dir.path}/dc_grab_shot_${grabAsks.length}.jpg';
