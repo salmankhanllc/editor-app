@@ -91,6 +91,7 @@ import '../engine/filter_preview_service.dart';
 import '../engine/frame_save_service.dart';
 import '../engine/cutout_service.dart';
 import '../engine/scene_service.dart';
+import '../engine/direct_clip_service.dart';
 import '../models/scene_settings.dart';
 import '../engine/layout_service.dart';
 import '../engine/media_probe.dart';
@@ -156,6 +157,7 @@ import 'animated_sticker_sheet.dart';
 import 'ask_sheet.dart';
 import 'cutout_sheet.dart';
 import 'scene_sheet.dart';
+import 'direct_clips_sheet.dart';
 import 'auto_sfx_sheet.dart';
 import 'perfect_cuts_sheet.dart';
 import 'post_generator_sheet.dart';
@@ -281,6 +283,7 @@ class HomeScreen extends StatefulWidget {
     this.cutoutService,
     this.cutoutImagePicker,
     this.sceneService,
+    this.directClipService,
     this.scopeService,
     this.lutStore,
     this.runner,
@@ -388,6 +391,20 @@ class HomeScreen extends StatefulWidget {
   // setup → bake → new-clip flow can be exercised
   // without a real bake. Null = the real baker is created.
   final PhotoSceneService? sceneService;
+
+  // Optional Direct Clips service for the Trim panel's
+  // Make Clips section (wave 80): analyses the selected
+  // clip's whole source video (loudness + speech), lists
+  // its strongest moments and renders the ticked ones as
+  // 9:16 clips, landed as NEW clips after the selected
+  // one. The app uses the real service over the screen's
+  // own runner, probe, loudness measurer and caption
+  // recogniser; widget tests pass a fake that answers
+  // canned moments and writes dummy bytes, so the
+  // find → tick → make → new-clip flow can be exercised
+  // without a real render. Null = the real service is
+  // created.
+  final DirectClipService? directClipService;
 
   // Optional scope renderer for the Filters panel's Scopes section
   // (wave 22). The app uses the platform default (built over the
@@ -824,6 +841,23 @@ class _HomeScreenState extends State<HomeScreen> {
   // segmenter behind its probe.
   late final PhotoSceneService _sceneService = widget.sceneService ??
       createDefaultSceneService(runner: _runner, probe: _probe);
+
+  // Direct Clips service for the Trim panel's Make Clips
+  // section (wave 80): the one handed in (tests) when
+  // there is one, otherwise the platform default over
+  // the screen's own runner, probe, loudness measurer,
+  // caption recogniser and layout baker — the screen's
+  // engine pieces again, so one screen never runs two
+  // engines.
+  late final DirectClipService _directClipService =
+      widget.directClipService ??
+          createDefaultDirectClipService(
+            runner: _runner,
+            probe: _probe,
+            momentFinder: _momentFinder,
+            recognizer: _captionRecognizer,
+            layoutService: _layoutService,
+          );
 
   // Scope renderer for the Filters panel's Scopes section: the one
   // handed in (tests) when there is one, otherwise the platform
@@ -1327,6 +1361,19 @@ class _HomeScreenState extends State<HomeScreen> {
   // the Cutout message above.
   bool _sceneBusy = false;
   String _sceneMessage = '';
+
+  // The Direct Clips flow's state (Trim panel, wave
+  // 80): [_directClipsBusy] disables the section's
+  // button while the sheet is open (the sheet carries
+  // the analysis, the list and the render progress;
+  // the flag is the panel's own guard, the Scene
+  // habit); [_directClipsMessage] is its outcome line
+  // under the button — the added line, or the closed-
+  // without-adding line — '' until a sheet visit lands;
+  // a fresh open of the sheet clears it, like the
+  // Scene message above.
+  bool _directClipsBusy = false;
+  String _directClipsMessage = '';
 
   // Local Voice Fix slider positions (Audio panel), with the same
   // drag habit as the filter sliders: they move freely while
@@ -4169,6 +4216,86 @@ class _HomeScreenState extends State<HomeScreen> {
         await File(framePath).delete();
       } catch (_) {
         // Already gone: nothing to clean.
+      }
+    }
+  }
+
+  // The Make Clips sheet over the selected clip's whole
+  // SOURCE video (wave 80): the sheet analyses the
+  // video, lists its strongest moments and renders the
+  // ticked ones as 9:16 clips; each clip the user adds
+  // lands as a NEW timeline clip right after the
+  // selected one (one undo step each, the Scene bake's
+  // landing), and the outcome line under the section's
+  // button says how many were added. The selected clip
+  // itself is never changed.
+  Future<void> _openDirectClipsSheet() async {
+    // The clip whose source video is mined (the panel
+    // only shows the button when one is selected, but
+    // stay safe).
+    final selected = _state.selectedClip;
+    if (selected == null) return;
+    // A fresh attempt retires the last visit's outcome
+    // line, and the panel's own guard goes up while the
+    // sheet stands (the Scene habit).
+    setState(() {
+      _directClipsBusy = true;
+      _directClipsMessage = '';
+    });
+    // How many clips this visit added — the outcome
+    // line's count when the sheet closes.
+    var added = 0;
+    try {
+      // Drag-to-dismiss is OFF, like the Scene sheet: a
+      // render in flight must not be dismissible by
+      // accident. The sheet owns the analysis, the list,
+      // the render progress and the Cancel.
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        enableDrag: false,
+        builder: (sheetContext) => DirectClipsSheet(
+          videoName: selected.fileName,
+          sourcePath: selected.sourcePath,
+          sourceDuration: selected.sourceDuration,
+          sourceWidth: selected.sourceWidth,
+          sourceHeight: selected.sourceHeight,
+          introText: 'Finds this video\u2019s strongest '
+              'moments and turns the ones you pick into '
+              'short 9:16 clips, each with its title and '
+              'captions. It runs on this phone \u2014 nothing '
+              'is uploaded. Each clip you add lands as a '
+              'new clip right after this one; this clip '
+              'is not changed.',
+          service: _directClipService,
+          useLabel: 'Add to project',
+          closeOnUse: false,
+          onUseClip: (made) async {
+            // The landing: a fresh clip over the made
+            // file — its whole file IS its used window —
+            // inserted right after the original, one
+            // undo step (the Scene bake's landing).
+            final newClip = _state.makeClip(
+              sourcePath: made.filePath,
+              fileName: made.filePath.split('/').last,
+              sourceDuration: made.duration,
+              sourceWidth: made.width,
+              sourceHeight: made.height,
+            );
+            _state.insertClipAfter(selected.id, newClip);
+            added++;
+          },
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _directClipsBusy = false;
+          _directClipsMessage = added > 0
+              ? 'Added $added ${added == 1 ? 'clip' : 'clips'} '
+                  'after this one.'
+              : 'No clips added.';
+        });
       }
     }
   }
@@ -7496,6 +7623,51 @@ class _HomeScreenState extends State<HomeScreen> {
               Text(
                 _sceneMessage,
                 key: const ValueKey<String>('trim-scene-message'),
+              ),
+            ],
+            const SizedBox(height: 12),
+            // Make Clips (wave 80): this clip's whole
+            // SOURCE video is mined for its strongest
+            // moments — loudness peaks joined with the
+            // speech recogniser's words — and the moments
+            // the user ticks become 9:16 clips with their
+            // title and word-by-word captions, each landed
+            // as a NEW clip right after this one (one undo
+            // step each). The button opens the sheet (the
+            // list comes first — nothing renders before a
+            // tick); the outcome line stands under the
+            // button, in the Scene habit.
+            OutlinedButton.icon(
+              // A key so tests can address this button
+              // directly.
+              key: const ValueKey<String>('trim-direct-clips'),
+              onPressed:
+                  _directClipsBusy ? null : _openDirectClipsSheet,
+              icon: const Icon(Icons.content_cut),
+              label: const Text('Make Clips\u2026'),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Find this video\u2019s strongest moments and '
+              'turn the ones you pick into short 9:16 '
+              'clips with titles and captions. New clips '
+              'are added; this clip is not changed.',
+              style: TextStyle(fontSize: 12),
+            ),
+            // While the sheet stands, its progress line
+            // stands here (the button above is disabled
+            // meanwhile; the sheet itself carries the
+            // live progress).
+            if (_directClipsBusy) ...[
+              const SizedBox(height: 4),
+              const Text('Finding moments\u2026'),
+            ],
+            // The last visit's outcome, in plain words.
+            if (_directClipsMessage.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                _directClipsMessage,
+                key: const ValueKey<String>('trim-direct-clips-message'),
               ),
             ],
             // Export this clip (wave 14): the one clip rendered on
