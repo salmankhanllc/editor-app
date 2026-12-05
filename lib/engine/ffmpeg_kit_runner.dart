@@ -12,6 +12,20 @@ import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 
 import 'ffmpeg_runner.dart';
 
+// Cancels every ffmpeg-kit session currently running on
+// this device (the kit's own global stop). The Person
+// Cutout bake's cancel uses it (engine/cutout_service
+// .dart): the FfmpegRunner interface has no per-run stop,
+// and a bake is the only session the user can be waiting
+// on when they press its Cancel — a filmstrip extraction
+// caught by the same stop simply fails soft, the way it
+// already does when a frame cannot be read. Fire and
+// forget: the cancelled session's own completion reports
+// its failure through the normal callback.
+void cancelAllFfmpegKitSessions() {
+  FFmpegKit.cancel();
+}
+
 class FfmpegKitRunner implements FfmpegRunner {
   @override
   Future<ExportResult> run(
