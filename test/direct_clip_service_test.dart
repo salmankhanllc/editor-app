@@ -34,6 +34,19 @@ List<double> shoutSeries() {
   return values;
 }
 
+// A loudness series at REALISTIC levels (wave 81):
+// 120 seconds at -30 dB, seconds 50–54 at only -27 dB
+// — a normal spoken video's peaks, +3 dB over the
+// median, under the standing 6 dB line.
+List<double> modestSeries() {
+  // The flat series with the modest burst painted.
+  final values = List<double>.filled(120, -30);
+  for (var s = 50; s <= 54; s++) {
+    values[s] = -27;
+  }
+  return values;
+}
+
 // One heard segment inside the shout's window.
 RecognizedSegment heard() {
   return RecognizedSegment(
@@ -153,6 +166,84 @@ void main() {
       expect(analysis.speechNote, contains('language pack'));
       expect(analysis.speechNote, contains('loudness alone'));
       expect(analysis.moments, hasLength(1));
+    });
+
+    test('an evenly loud video: Tier 2 moments, flagged as such',
+        () async {
+      // Wave 81's phone failure, at the service seam:
+      // peaks only +3 dB over the median found NOTHING
+      // in wave 80. Now the loudest-parts fallback
+      // answers, and the analysis carries the flag the
+      // sheet's evenly-loud line stands on.
+      final service = serviceFor(
+        dir,
+        finder: FakeMomentFinder(series: modestSeries()),
+        recognizer: FakeCaptionRecognizer(
+          error: const CaptionRecognitionException(
+            'languageNotSupported',
+            'This phone\u2019s speech listener does not '
+                'support English.',
+          ),
+        ),
+      );
+      final analysis = await service.analyse(
+        sourcePath: '/video.mp4',
+        duration: const Duration(seconds: 120),
+        language: CaptionLanguage.english,
+        token: DirectClipToken(),
+        onProgress: (_, _) {},
+      );
+      expect(analysis.moments, hasLength(1));
+      expect(analysis.moments.single.peakAt,
+          const Duration(milliseconds: 50500));
+      expect(analysis.evenlyLoud, isTrue);
+      // The speech story is unchanged: the phone could
+      // not listen, so the note carries its words.
+      expect(analysis.speechFound, isFalse);
+      expect(analysis.speechNote, contains('loudness alone'));
+    });
+
+    test('a loud video: Tier 1 moments, not flagged', () async {
+      final service = serviceFor(
+        dir,
+        finder: FakeMomentFinder(series: shoutSeries()),
+        recognizer: FakeCaptionRecognizer(segments: [heard()]),
+      );
+      final analysis = await service.analyse(
+        sourcePath: '/video.mp4',
+        duration: const Duration(seconds: 120),
+        language: CaptionLanguage.english,
+        token: DirectClipToken(),
+        onProgress: (_, _) {},
+      );
+      expect(analysis.moments, hasLength(1));
+      expect(analysis.evenlyLoud, isFalse);
+    });
+
+    test('a flat video: no moments from either tier, not flagged',
+        () async {
+      final service = serviceFor(
+        dir,
+        finder: FakeMomentFinder(
+          series: List<double>.filled(120, -30),
+        ),
+        recognizer: FakeCaptionRecognizer(
+          error: const CaptionRecognitionException(
+            'noWords',
+            'No speech could be heard.',
+          ),
+        ),
+      );
+      final analysis = await service.analyse(
+        sourcePath: '/video.mp4',
+        duration: const Duration(seconds: 120),
+        language: CaptionLanguage.english,
+        token: DirectClipToken(),
+        onProgress: (_, _) {},
+      );
+      // The honest empty answer survives the fallback.
+      expect(analysis.moments, isEmpty);
+      expect(analysis.evenlyLoud, isFalse);
     });
 
     test('a cancelled listen ends as cancelled, not an error', () async {
