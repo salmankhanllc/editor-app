@@ -97,7 +97,9 @@ void main() {
       expect(
         graph,
         contains(",scale=w='iw*(1+0.3*t/10.000)':h='ih*(1+0.3*t/10.000)'"
-            ':eval=frame,crop=1080:1920,setsar=1'),
+            ':eval=frame,crop=1080:1920'
+            ":x='0.5*1080*(1+0.3*t/10.000)-540'"
+            ":y='0.5*1920*(1+0.3*t/10.000)-960',setsar=1"),
       );
     });
 
@@ -116,13 +118,17 @@ void main() {
 
     test('Zoom out is Zoom in run backwards over the span', () {
       // The scale factor starts at 1.3 and falls to 1.0 behind
-      // the same fixed crop — the full graph, pinned exactly.
+      // the same centred crop (its corner spelled from t, so
+      // the window stays centred as it widens) — the full
+      // graph, pinned exactly.
       expect(
         graphFor(PhotoVideoMovement.zoomOut),
         '[0:v]scale=1080:1920:force_original_aspect_ratio=increase'
         ',crop=1080:1920,setsar=1'
         ",scale=w='iw*(1.3-0.3*t/5.000)':h='ih*(1.3-0.3*t/5.000)'"
-        ':eval=frame,crop=1080:1920,setsar=1'
+        ':eval=frame,crop=1080:1920'
+        ":x='0.5*1080*(1.3-0.3*t/5.000)-540'"
+        ":y='0.5*1920*(1.3-0.3*t/5.000)-960',setsar=1"
         ',fps=30,format=yuv420p[vout]',
       );
     });
