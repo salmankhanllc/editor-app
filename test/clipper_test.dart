@@ -13,9 +13,11 @@ import 'dart:io';
 import 'package:editor/clipper/clipper_source.dart';
 import 'package:editor/clipper/youtube_clipper_source.dart';
 import 'package:editor/ui/clipper_screen.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
-import 'package:youtube_explode_dart/youtube_explode_dart.dart';
+
+import 'fakes.dart';
 
 void main() {
   group('extractYouTubeVideoId accepts the link shapes', () {
@@ -381,12 +383,13 @@ void main() {
   });
 
   group('clipperExceptionFor names the failures', () {
-    // A real-shaped id for the package's exceptions.
-    final videoId = VideoId('dQw4w9WgXcQ');
-
-    test('an unavailable video is unavailable', () {
+    // Since fix #2 the extraction's failures arrive as
+    // PlatformExceptions carrying the Kotlin side's named
+    // codes (see ClipperExtractor.kt); each code must land
+    // as the door's own named failure, in plain words.
+    test('a private or deleted video is unavailable', () {
       final error = clipperExceptionFor(
-        VideoUnavailableException.unavailable(videoId),
+        PlatformException(code: 'unavailable', message: 'gone'),
       );
       expect(error.kind, ClipperErrorKind.unavailable);
       expect(error.message, contains('private or deleted'));
@@ -394,10 +397,7 @@ void main() {
 
     test('an age-restricted video says the app cannot sign in', () {
       final error = clipperExceptionFor(
-        VideoUnplayableException.unplayable(
-          videoId,
-          reason: 'Sign in to confirm your age',
-        ),
+        PlatformException(code: 'ageRestricted', message: 'age'),
       );
       expect(error.kind, ClipperErrorKind.ageRestricted);
       expect(error.message, contains('age-restricted'));
@@ -406,10 +406,49 @@ void main() {
 
     test('an ongoing live stream is a live-stream failure', () {
       final error = clipperExceptionFor(
-        VideoUnplayableException.liveStream(videoId),
+        PlatformException(code: 'liveStream', message: 'live'),
       );
       expect(error.kind, ClipperErrorKind.liveStream);
       expect(error.message, contains('live stream'));
+    });
+
+    test('paid content and a country block are named', () {
+      final paid = clipperExceptionFor(
+        PlatformException(code: 'paid', message: 'paid'),
+      );
+      expect(paid.kind, ClipperErrorKind.unavailable);
+      expect(paid.message, contains('members-only'));
+      final geo = clipperExceptionFor(
+        PlatformException(code: 'geoBlocked', message: 'geo'),
+      );
+      expect(geo.kind, ClipperErrorKind.unavailable);
+      expect(geo.message, contains('your country'));
+    });
+
+    test('a captcha demand is named as a human check', () {
+      final error = clipperExceptionFor(
+        PlatformException(code: 'captcha', message: 'captcha'),
+      );
+      expect(error.kind, ClipperErrorKind.unavailable);
+      expect(error.message, contains('human check'));
+    });
+
+    test('the channel’s own network failure is a network '
+        'failure with the connectivity words', () {
+      final error = clipperExceptionFor(
+        PlatformException(code: 'network', message: 'down'),
+      );
+      expect(error.kind, ClipperErrorKind.network);
+      expect(error.message, contains('Check your internet connection'));
+    });
+
+    test('an unknown channel code keeps the channel’s real '
+        'words', () {
+      final error = clipperExceptionFor(
+        PlatformException(code: 'extractFailed', message: 'parser died'),
+      );
+      expect(error.kind, ClipperErrorKind.unavailable);
+      expect(error.message, contains('parser died'));
     });
 
     test('network failures are network failures', () {
@@ -427,6 +466,246 @@ void main() {
     test('one of ours passes through untouched', () {
       const own = ClipperException(ClipperErrorKind.cancelled, 'x');
       expect(clipperExceptionFor(own), same(own));
+    });
+  });
+
+  group('clipperInfoFromExtractPayload', () {
+    // One stream map, in the channel payload's shape (see
+    // ClipperExtractor.kt): plain facts only — an itag, a
+    // URL, a kind word, the container and codec words, the
+    // frame, the bitrate, the size.
+    Map<String, dynamic> streamMap({
+      required int itag,
+      required String kind,
+      String container = 'mp4',
+      String videoCodec = '',
+      String audioCodec = '',
+      int width = 0,
+      int height = 0,
+      int bitrateBps = 0,
+      int sizeBytes = 0,
+      bool isDefaultAudio = false,
+      String? url,
+    }) =>
+        {
+          'itag': itag,
+          'url': url ?? 'https://streams.test/$itag',
+          'kind': kind,
+          'container': container,
+          'videoCodec': videoCodec,
+          'audioCodec': audioCodec,
+          'width': width,
+          'height': height,
+          'bitrateBps': bitrateBps,
+          'sizeBytes': sizeBytes,
+          'isDefaultAudio': isDefaultAudio,
+        };
+
+    // A whole payload around a stream list, in the
+    // channel's shape.
+    Map<String, dynamic> payload(List<Map<String, dynamic>> streams) => {
+          'title': 'Payload Video',
+          'author': 'Payload Channel',
+          'durationSeconds': 754,
+          'thumbnailUrl': 'https://i.ytimg.com/vi/x/hq.jpg',
+          'streams': streams,
+        };
+
+    test('the facts ride through and the streams pair into '
+        'options, tallest first', () {
+      final info = clipperInfoFromExtractPayload(
+        'dQw4w9WgXcQ',
+        payload([
+          streamMap(
+            itag: 18,
+            kind: 'muxed',
+            videoCodec: 'avc1.64001F',
+            audioCodec: 'mp4a.40.2',
+            width: 640,
+            height: 360,
+            bitrateBps: 1000000,
+            sizeBytes: 5000000,
+          ),
+          streamMap(
+            itag: 137,
+            kind: 'videoOnly',
+            videoCodec: 'avc1.640028',
+            width: 1920,
+            height: 1080,
+            bitrateBps: 2500000,
+            sizeBytes: 190000,
+          ),
+          // The same height in WebM: the MP4 pair stands.
+          streamMap(
+            itag: 248,
+            kind: 'videoOnly',
+            container: 'webm',
+            videoCodec: 'vp09.00.51.08',
+            width: 1920,
+            height: 1080,
+            bitrateBps: 2600000,
+            sizeBytes: 180000,
+          ),
+          streamMap(
+            itag: 140,
+            kind: 'audioOnly',
+            audioCodec: 'mp4a.40.2',
+            bitrateBps: 128000,
+            sizeBytes: 10000,
+            isDefaultAudio: true,
+          ),
+          streamMap(
+            itag: 251,
+            kind: 'audioOnly',
+            container: 'webm',
+            audioCodec: 'opus',
+            bitrateBps: 160000,
+            sizeBytes: 12000,
+            isDefaultAudio: true,
+          ),
+        ]),
+      );
+      // The video's facts, exactly as the payload stated.
+      expect(info.title, 'Payload Video');
+      expect(info.author, 'Payload Channel');
+      expect(info.duration, const Duration(seconds: 754));
+      expect(info.thumbnailUrl, 'https://i.ytimg.com/vi/x/hq.jpg');
+      // The options: the 1080p MP4 pair, then the 360p
+      // single file.
+      expect(info.options.map((o) => o.heightLabel), ['1080p', '360p']);
+      final top = info.defaultOption;
+      expect(top.isPair, isTrue);
+      expect(top.container, 'mp4');
+      expect(top.sizeBytes, 200000);
+      // The parts carry their itag + URL handles, so the
+      // download and its refetch can find them again.
+      final videoHandle = top.videoPart.handle as ClipperStreamHandle;
+      expect(videoHandle.itag, 137);
+      expect(videoHandle.url.toString(), 'https://streams.test/137');
+      final audioHandle = top.audioPart!.handle as ClipperStreamHandle;
+      expect(audioHandle.itag, 140);
+    });
+
+    test('a payload with nothing pairable refuses as no '
+        'playable stream', () {
+      expect(
+        () => clipperInfoFromExtractPayload(
+          'dQw4w9WgXcQ',
+          payload([
+            streamMap(
+              itag: 140,
+              kind: 'audioOnly',
+              audioCodec: 'mp4a.40.2',
+            ),
+          ]),
+        ),
+        throwsA(
+          isA<ClipperException>().having(
+            (e) => e.kind,
+            'kind',
+            ClipperErrorKind.noPlayableStream,
+          ),
+        ),
+      );
+      expect(
+        () => clipperInfoFromExtractPayload(
+          'dQw4w9WgXcQ',
+          payload(const []),
+        ),
+        throwsA(isA<ClipperException>()),
+      );
+    });
+
+    test('streams with no URL or an unknown kind are '
+        'skipped, never offered', () {
+      final info = clipperInfoFromExtractPayload(
+        'dQw4w9WgXcQ',
+        payload([
+          // A tall picture with no URL: undownloadable.
+          streamMap(
+            itag: 999,
+            kind: 'videoOnly',
+            videoCodec: 'avc1.640028',
+            width: 1920,
+            height: 1080,
+            url: '',
+          ),
+          // A kind this door does not know.
+          streamMap(
+            itag: 998,
+            kind: 'storyboard',
+            width: 1920,
+            height: 1080,
+          ),
+          streamMap(
+            itag: 18,
+            kind: 'muxed',
+            videoCodec: 'avc1.64001F',
+            audioCodec: 'mp4a.40.2',
+            width: 640,
+            height: 360,
+            sizeBytes: 5000000,
+          ),
+        ]),
+      );
+      // Only the honest single file stands.
+      expect(info.options, hasLength(1));
+      expect(info.options.single.heightLabel, '360p');
+    });
+  });
+
+  group('fetchInfo through the injected extraction', () {
+    test('answers the payload’s facts', () async {
+      final source = YoutubeClipperSource(
+        runner: FakeFfmpegRunner(),
+        extract: (videoId) async {
+          expect(videoId, 'dQw4w9WgXcQ');
+          return {
+            'title': 'Payload Video',
+            'author': 'Payload Channel',
+            'durationSeconds': 754,
+            'thumbnailUrl': '',
+            'streams': [
+              {
+                'itag': 18,
+                'url': 'https://streams.test/18',
+                'kind': 'muxed',
+                'container': 'mp4',
+                'videoCodec': 'avc1.64001F',
+                'audioCodec': 'mp4a.40.2',
+                'width': 640,
+                'height': 360,
+                'bitrateBps': 1000000,
+                'sizeBytes': 5000000,
+                'isDefaultAudio': true,
+              },
+            ],
+          };
+        },
+      );
+      final info = await source.fetchInfo('dQw4w9WgXcQ');
+      expect(info.title, 'Payload Video');
+      expect(info.options.single.heightLabel, '360p');
+    });
+
+    test('a channel refusal is named by its code', () async {
+      final source = YoutubeClipperSource(
+        runner: FakeFfmpegRunner(),
+        extract: (videoId) async => throw PlatformException(
+          code: 'ageRestricted',
+          message: 'age',
+        ),
+      );
+      await expectLater(
+        source.fetchInfo('dQw4w9WgXcQ'),
+        throwsA(
+          isA<ClipperException>().having(
+            (e) => e.kind,
+            'kind',
+            ClipperErrorKind.ageRestricted,
+          ),
+        ),
+      );
     });
   });
 
