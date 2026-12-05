@@ -20,7 +20,11 @@
 //     rendered into a silent clip that starts a new project),
 //     and a third row's wide "Clipper" door (a YouTube stream
 //     link downloaded into a new project — ui/clipper_screen.dart,
-//     wave 63),
+//     wave 63), a fourth row's wide "Teleprompter" door (wave 72),
+//     and a fifth row's wide "Ask" door (wave 77 — quick commands
+//     typed in plain words, routed into the real tools: its own
+//     two doors from here, project jobs by opening the most
+//     recent project with the command riding in),
 //     a "Start from a template" strip (the six structural
 //     templates as sideways cards — the Templates tab's own
 //     start, without leaving Home; a project started here is
@@ -74,10 +78,14 @@ import '../clipper/clipper_source.dart';
 import '../clipper/youtube_clipper_source.dart';
 import '../engine/filter_preview_service.dart';
 import '../engine/photo_preview_service.dart';
+import '../engine/prompter_camera.dart';
 import '../engine/photo_video_builder.dart';
 import '../engine/photo_video_service.dart';
+import '../engine/scene_service.dart';
+import 'scene_sheet.dart';
 import '../engine/project_package.dart';
 import '../engine/thumbnail_service.dart';
+import '../models/ask_commands.dart';
 import '../models/clip.dart' as clip_model;
 import '../models/photo_edit.dart';
 import '../models/project.dart';
@@ -92,7 +100,9 @@ import '../storage/cache_store.dart';
 import '../storage/media_saver.dart';
 import '../storage/photo_store.dart';
 import '../storage/project_library.dart';
+import '../storage/prompter_scripts_store.dart';
 import '../updates/update_service.dart';
+import 'ask_sheet.dart';
 import 'brand_screen.dart';
 import 'help_center_screen.dart';
 import 'clipper_screen.dart';
@@ -100,6 +110,7 @@ import 'collage_screen.dart';
 import 'home_screen.dart';
 import 'photo_editor_screen.dart';
 import 'project_history_screen.dart';
+import 'teleprompter_screen.dart';
 import 'settings_screen.dart';
 import 'app_theme.dart';
 import 'design_widgets.dart';
@@ -270,7 +281,9 @@ class AppShell extends StatefulWidget {
     this.packagePicker,
     this.photoVideoService,
     this.photoVideoPicker,
+    this.sceneService,
     this.clipperSource,
+    this.prompterCamera,
     this.onAccentChanged,
   });
 
@@ -316,12 +329,25 @@ class AppShell extends StatefulWidget {
   // Null = the real file picker, images only.
   final Future<String?> Function()? photoVideoPicker;
 
+  // Optional 3D Photo Scene baker for the Photo to Video
+  // door's scene choice (wave 79): films the picked photo
+  // into a cinematic moving scene and opens a new project
+  // holding it. Null = the real one, over the platform
+  // runner and probe with the platform person segmenter.
+  final PhotoSceneService? sceneService;
+
   // Optional YouTube source for the Clipper door (Home's
   // Clipper card): fetches a linked video's facts and
   // downloads it into a new project. Null = the real
   // YouTube source; tests pass a fake, so the door's flow
   // runs without the network.
   final ClipperSource? clipperSource;
+
+  // Optional camera for the Teleprompter door (Home's
+  // Teleprompter card): the phone's camera behind its seam.
+  // Null = the real plugin camera; tests pass a fake, so the
+  // door's record flow runs without a phone.
+  final PrompterCamera? prompterCamera;
 
   // Optional accent-change callback, handed on to Settings (via
   // the editor and the Me tab) so a pick recolours the app at once.
@@ -362,10 +388,26 @@ class _AppShellState extends State<AppShell> {
   late final PhotoToVideoService _photoVideos =
       widget.photoVideoService ?? createDefaultPhotoToVideoService();
 
+  // The 3D Photo Scene baker (the Photo to Video door's
+  // scene choice, wave 79): the one handed in, or the
+  // real platform one.
+  late final PhotoSceneService _scenes =
+      widget.sceneService ?? createDefaultSceneService();
+
   // The YouTube source behind the Clipper door (Home's
   // Clipper card): the one handed in, or the real one.
   late final ClipperSource _clipper =
       widget.clipperSource ?? createDefaultClipperSource();
+
+  // The camera behind the Teleprompter door (Home's
+  // Teleprompter card): the one handed in, or the real one.
+  late final PrompterCamera _prompterCamera =
+      widget.prompterCamera ?? createDefaultPrompterCamera();
+
+  // The Teleprompter's script shelf, over the shell's own
+  // key-value store (the shelf other small saves live in).
+  late final PrompterScriptsStore _prompterScripts =
+      PrompterScriptsStore(widget.keyValueStore);
 
   // The media bridge the built package is handed to for sharing
   // (its shareFile route — the data export's own route).
@@ -685,8 +727,11 @@ class _AppShellState extends State<AppShell> {
   Future<void> _openEditor(
     String projectId,
     Project project,
-    String projectName,
-  ) async {
+    String projectName, {
+    // An Ask command chosen on Home (wave 77), riding
+    // in to run as the editor opens (see _openAsk).
+    AskIntent? askIntent,
+  }) async {
     // The project as this visit opens it, encoded the same way
     // the stored payload is encoded: when the visit is over, the
     // stored payload is encoded and compared against this — a
@@ -735,6 +780,10 @@ class _AppShellState extends State<AppShell> {
             // The project's library id, for the header's Takes
             // button (wave 48): its takes live beside this slot.
             projectId: projectId,
+            // The Ask command riding in from Home (wave
+            // 77), if one does: the editor runs it as it
+            // opens.
+            initialAskIntent: askIntent,
           ),
         ),
       ),
@@ -882,12 +931,23 @@ class _AppShellState extends State<AppShell> {
     final size = await decodePhotoSize(path);
     if (!mounted) return;
     // The choices sheet: length + movement, or not now.
+    // Its answer also carries the scene flag (wave 79):
+    // the sheet's second door, "Make a 3D Photo Scene…",
+    // which hands the same photo and length to the scene
+    // flow below instead of the still render.
     final choice = await showModalBottomSheet<
-        ({Duration length, PhotoVideoMovement movement})>(
+        ({Duration length, PhotoVideoMovement movement, bool scene})>(
       context: context,
       builder: (_) => _PhotoToVideoSheet(photoName: photoVideoBaseName(path!)),
     );
     if (choice == null || !mounted) return;
+    // The scene door: the photo and its chosen length go
+    // to the 3D Photo Scene flow (its own sheet, its own
+    // bake, its own new project).
+    if (choice.scene) {
+      await _startPhotoScene(path, size, choice.length);
+      return;
+    }
     // The render takes a few seconds: a plain busy dialog over
     // the shell while it runs (not dismissible — the wait is
     // short and the outcome is a new editor opening).
@@ -951,6 +1011,231 @@ class _AppShellState extends State<AppShell> {
     );
     if (!mounted) return;
     await _openEditor(summary.id, seeded, summary.name);
+  }
+
+  // The Photo to Video door's 3D Photo Scene choice
+  // (wave 79): the scene setup sheet opens over the
+  // picked photo (its stage IS the photo; its probe
+  // reads it on the phone), and a landed bake becomes a
+  // NEW project holding the scene as its one clip —
+  // named from the photo, on the photo's bucketed
+  // canvas — opened in the editor, exactly like the
+  // door's still render above. The photo itself is
+  // never changed: the bake reads it and writes a new
+  // file in the app's files folder.
+  Future<void> _startPhotoScene(
+    String path,
+    Size? size,
+    Duration length,
+  ) async {
+    // The photo's size as whole pixels (0 when the
+    // decode could not answer — the canvas bucketing
+    // and the limits line both read 0 as "unknown").
+    final photoWidth = size?.width.round() ?? 0;
+    final photoHeight = size?.height.round() ?? 0;
+    // The canvas the scene is filmed at: the door's own
+    // bucketing of the photo's shape, at its full size.
+    final canvas = photoVideoCanvasFor(photoWidth, photoHeight);
+    // The bucketed canvas's pixel size (a named record:
+    // width and height ride by name).
+    final canvasSize = photoVideoCanvasSize(canvas);
+    final canvasWidth = canvasSize.width;
+    final canvasHeight = canvasSize.height;
+    // The bake's answer, filled by the sheet's Make when
+    // a scene lands (null every other way out: closed,
+    // or cancelled — the sheet closes on both, and this
+    // flow simply ends).
+    SceneResult? baked;
+    // The setup sheet: it owns the choice, the probe,
+    // the progress and the Cancel, and calls back to
+    // bake through the shell's scene seam. The project
+    // is made only AFTER the sheet closes (below): the
+    // sheet pops itself when the bake lands, and the
+    // editor must not be pushed under it.
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      enableDrag: false,
+      builder: (sheetContext) => SceneSheet(
+        frameFile: File(path),
+        aspect: photoWidth > 0 && photoHeight > 0
+            ? photoWidth / photoHeight
+            : 16 / 9,
+        introText: 'Turns this photo into a short film \u2014 '
+            'a camera moving over the picture, with depth '
+            'when a person stands in it, animated light '
+            'and a colour look. It runs on this phone \u2014 '
+            'nothing is uploaded. A new project is made '
+            'with the scene as its first clip; the photo '
+            'itself is not changed.',
+        duration: length,
+        photoWidth: photoWidth,
+        photoHeight: photoHeight,
+        blockedReason: null,
+        probePerson: () => _scenes.probePerson(
+          imagePath: path,
+          imageWidth: photoWidth,
+          imageHeight: photoHeight,
+        ),
+        onDiscardProbe: _scenes.discardProbe,
+        onApply: (settings, maskPath, onProgress, token) async {
+          // The bake, through the shell's seam: film the
+          // photo at the bucketed canvas over the chosen
+          // length. Its answer rides back to the sheet:
+          // null when it landed (the facts wait in
+          // [baked] for the project below), the failure's
+          // words when it did not.
+          try {
+            baked = await _scenes.renderScene(
+              photoPath: path,
+              photoWidth: photoWidth,
+              photoHeight: photoHeight,
+              canvasWidth: canvasWidth,
+              canvasHeight: canvasHeight,
+              duration: length,
+              settings: settings,
+              maskPath: maskPath,
+              token: token,
+              onProgress: onProgress,
+            );
+            return null;
+          } on SceneCancelled {
+            // The user's own stop: the sheet closes on
+            // its token; no project is made.
+            return 'cancelled';
+          } on SceneException catch (e) {
+            // A named refusal or failure, in its words.
+            return e.message;
+          } catch (e) {
+            // Anything else is still reported in words.
+            return '$e';
+          }
+        },
+        onCancelRun: _scenes.cancelCurrentRun,
+      ),
+    );
+    // No bake landed (closed or cancelled): the door ends.
+    if (baked == null || !mounted) return;
+    // The landed scene, for the project's clip below.
+    final result = baked!;
+    // The new project: the user's defaults, on the
+    // bucketed canvas, holding the one scene clip. The
+    // clip's facts are the bake's own answers, its sound
+    // included (the silent track the bake carries).
+    final seeded = (await _projectFromDefaults()).copyWith(
+      canvas: canvas,
+      clips: [
+        // Prefixed: this file also uses dart:ui's Clip,
+        // so the model rides in under its own name.
+        clip_model.Clip(
+          id: 'clip-1',
+          sourcePath: result.filePath,
+          fileName: result.filePath.split('/').last,
+          sourceDuration: result.duration,
+          trimStart: Duration.zero,
+          trimEnd: result.duration,
+          sourceWidth: result.width,
+          sourceHeight: result.height,
+          hasAudio: result.hasAudio,
+        ),
+      ],
+    );
+    // The project is named from the photo, and exists in
+    // the lists from the start, like every new project.
+    final summary = await _library.create(
+      name: photoVideoBaseName(path),
+      project: seeded,
+    );
+    if (!mounted) return;
+    await _openEditor(summary.id, seeded, summary.name);
+  }
+
+  // ---- ask ----------------------------------------------------------
+
+  // Home's Ask card (wave 77): the quick-commands sheet
+  // in the shell's own theme. Its two Home doors
+  // (PlayCut, the Teleprompter) run from here directly;
+  // a project job opens the most recent project in the
+  // editor with the intent riding in, and the editor
+  // runs it there (see _openEditor's askIntent). With
+  // no project yet, the project jobs stand with their
+  // reason instead of a "Do it" — recognised,
+  // explained, never faked. Undo and Redo belong to an
+  // open editor, so here they carry their reason too.
+  Future<void> _openAsk() async {
+    // The most recent project (the lists load newest
+    // first): the one a project job would open, named
+    // in its confirm line.
+    final recent = _entries.isEmpty ? null : _entries.first;
+    // The sheet's answer: the intent its "Do it"
+    // chose, or null every other way out.
+    final intent = await showModalBottomSheet<AskIntent>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => AskSheet(
+        // The whole set stands in the list.
+        commands: askCommands,
+        // The common jobs as one-tap chips: Home's own
+        // doors first, then the project jobs.
+        chipIntents: const [
+          AskIntent.clipper,
+          AskIntent.teleprompter,
+          AskIntent.perfectCuts,
+          AskIntent.autoCaptions,
+          AskIntent.postGenerator,
+          AskIntent.export,
+        ],
+        // No editor stands open here, so nothing runs
+        // in place.
+        onRunInPlace: null,
+        unavailableReasons: {
+          // Undo and Redo live in an open editor.
+          AskIntent.undo: 'Undo works inside a project '
+              '\u2014 open one and ask there; the '
+              'editor\u2019s Ask button is in its top '
+              'bar.',
+          AskIntent.redo: 'Redo works inside a project '
+              '\u2014 open one and ask there; the '
+              'editor\u2019s Ask button is in its top '
+              'bar.',
+          // No project yet: every project job waits
+          // for one (Undo and Redo keep their own
+          // reason above).
+          if (recent == null)
+            for (final command in askCommands)
+              if (command.needsProject &&
+                  command.intent != AskIntent.undo &&
+                  command.intent != AskIntent.redo)
+                command.intent: 'You have no project yet '
+                    '\u2014 start a New Video first, then '
+                    'ask inside the editor.',
+        },
+        // The project a project job would open, folded
+        // into its confirm line.
+        projectName: recent?.summary.name,
+      ),
+    );
+    // Closed without a choice, or the screen is gone:
+    // nothing to route.
+    if (intent == null || !mounted) return;
+    switch (intent) {
+      case AskIntent.clipper:
+        await _openClipper();
+      case AskIntent.teleprompter:
+        await _openTeleprompter();
+      default:
+        // A project job: open the most recent project
+        // with the intent riding in. (With no project
+        // the sheet never offered it — see the reasons
+        // above — so a recent project stands here.)
+        if (recent == null) return;
+        await _openEditor(
+          recent.summary.id,
+          recent.project ?? Project.empty(),
+          recent.summary.name,
+          askIntent: intent,
+        );
+    }
   }
 
   // ---- clipper ------------------------------------------------------
@@ -1019,6 +1304,81 @@ class _AppShellState extends State<AppShell> {
     final title = result.title.trim();
     final summary = await _library.create(
       name: title.isEmpty ? 'YouTube clip' : title,
+      project: seeded,
+    );
+    if (!mounted) return;
+    await _openEditor(summary.id, seeded, summary.name);
+  }
+
+  // ---- teleprompter -------------------------------------------------
+
+  // Home's Teleprompter card: the Teleprompter screen's door
+  // (wave 72). The screen keeps the script shelf, walks to
+  // the camera and records; a finished recording comes back
+  // as a TeleprompterResult, and the project is then started
+  // here, the way the Clipper starts its project. Backing
+  // out of the screen answers null — nothing is created,
+  // nothing is said.
+  Future<void> _openTeleprompter() async {
+    // The screen's answer: the recorded file and its facts,
+    // or null when the user left without one.
+    final result = await Navigator.of(context).push<TeleprompterResult>(
+      MaterialPageRoute<TeleprompterResult>(
+        builder: (_) => TeleprompterScreen(
+          store: _prompterScripts,
+          camera: _prompterCamera,
+        ),
+      ),
+    );
+    if (result == null || !mounted) return;
+    await _startTeleprompterProject(result);
+  }
+
+  // A finished Teleprompter recording becomes a project:
+  // the user's defaults, on the canvas the recorded frame's
+  // shape asks for (the Clipper's bucketing — a phone held
+  // upright records a tall frame, and gets the portrait
+  // canvas), holding the one recorded clip — named after
+  // the script that was read — and opened in the editor,
+  // where the take is trimmed and cut like any other
+  // project's.
+  Future<void> _startTeleprompterProject(TeleprompterResult result) async {
+    // The canvas that fits the recorded frame.
+    final canvas = result.height > result.width
+        ? CanvasPreset.portrait916
+        : result.width > result.height
+            ? CanvasPreset.landscape169
+            : CanvasPreset.square11;
+    // The new project: the defaults, on that canvas,
+    // holding the one recorded clip. The clip's facts are
+    // the probe's answers about the recorded file; a
+    // camera recording always carries the voice, so
+    // hasAudio is honestly true.
+    final seeded = (await _projectFromDefaults()).copyWith(
+      canvas: canvas,
+      clips: [
+        // Prefixed like the clipper's clip: this file also
+        // uses dart:ui's Clip.
+        clip_model.Clip(
+          id: 'clip-1',
+          sourcePath: result.filePath,
+          fileName: result.filePath.split('/').last,
+          sourceDuration: result.duration,
+          trimStart: Duration.zero,
+          trimEnd: result.duration,
+          sourceWidth: result.width,
+          sourceHeight: result.height,
+          hasAudio: true,
+        ),
+      ],
+    );
+    // The project is named after the script that was read
+    // (a blank name — never expected from the shelf —
+    // falls back to a plain one), and exists in the lists
+    // from the start, like every new project.
+    final name = result.scriptName.trim();
+    final summary = await _library.create(
+      name: name.isEmpty ? 'Teleprompter recording' : name,
       project: seeded,
     );
     if (!mounted) return;
@@ -1508,6 +1868,8 @@ class _AppShellState extends State<AppShell> {
             onMakeCollage: () => unawaited(_openCollage()),
             onPhotoToVideo: () => unawaited(_startPhotoToVideo()),
             onClipper: () => unawaited(_openClipper()),
+            onTeleprompter: () => unawaited(_openTeleprompter()),
+            onAsk: () => unawaited(_openAsk()),
             // A strip card tapped: the Templates tab's own start
             // (confirm sheet, then the planned project in the
             // editor), with the project named after its template.
@@ -1703,6 +2065,12 @@ class _HomeTab extends StatelessWidget {
   // The Clipper card (and its shortcut) tapped.
   final VoidCallback onClipper;
 
+  // The Teleprompter card tapped.
+  final VoidCallback onTeleprompter;
+
+  // The Ask card tapped (wave 77).
+  final VoidCallback onAsk;
+
   // A "Start from a template" strip card tapped (the shell
   // confirms, then starts the planned project in the editor).
   final void Function(StructuralTemplate template) onPickStructural;
@@ -1727,6 +2095,8 @@ class _HomeTab extends StatelessWidget {
     required this.onMakeCollage,
     required this.onPhotoToVideo,
     required this.onClipper,
+    required this.onTeleprompter,
+    required this.onAsk,
     required this.onPickStructural,
     required this.onOpenProject,
     required this.onOpenLibrary,
@@ -1855,6 +2225,50 @@ class _HomeTab extends StatelessWidget {
                   actionKey: const ValueKey<String>('home-clipper'),
                   // The PlayCut brand mark (wave 67).
                   markAsset: 'assets/images/playcut-mark.png',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          // The fourth row: the Teleprompter door, wide like
+          // PlayCut's — one card across the full row, in the
+          // same uniform door style (wave 72). It stands
+          // alone in its row for the same reason: the door
+          // opens a whole job of its own — write a script
+          // and record yourself reading it.
+          Row(
+            children: [
+              // Teleprompter: a uniform door card, full width.
+              Expanded(
+                child: DoorCard(
+                  icon: Icons.record_voice_over_outlined,
+                  title: 'Teleprompter',
+                  subtitle: 'Read a script while you record',
+                  onTap: onTeleprompter,
+                  // A key so tests can press the very card.
+                  actionKey: const ValueKey<String>('home-teleprompter'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          // The fifth row: the Ask door, wide like
+          // PlayCut's and the Teleprompter's (wave 77).
+          // It opens the quick-commands sheet: type the
+          // job in plain words and Ask routes it into
+          // the real tool — its own doors from here,
+          // project jobs inside the most recent project.
+          Row(
+            children: [
+              // Ask: a uniform door card, full width.
+              Expanded(
+                child: DoorCard(
+                  icon: Icons.question_answer_outlined,
+                  title: 'Ask',
+                  subtitle: 'Say the job in plain words',
+                  onTap: onAsk,
+                  // A key so tests can press the very card.
+                  actionKey: const ValueKey<String>('home-ask'),
                 ),
               ),
             ],
@@ -2061,11 +2475,12 @@ class _HomeTab extends StatelessWidget {
           const SizedBox(height: 24),
           // The shortcuts heading.
           const SectionLabel('Shortcuts', bottomPadding: 12),
-          // Eight shortcuts, every one a real destination: New
+          // Nine shortcuts, every one a real destination: New
           // Video (the same action as the big card), Edit Photo
           // (the photo editor), Collage (the collage screen),
           // Photo to Video (the photo-to-video door), Clipper
-          // (the stream-link door), My
+          // (the stream-link door), Teleprompter (the script
+          // record door, wave 72), My
           // Projects (the Library tab), Templates (the Templates
           // tab) and Help (the Help Center).
           GridView.count(
@@ -2101,6 +2516,11 @@ class _HomeTab extends StatelessWidget {
                 // The Clipper section's brand name (wave 67).
                 label: 'PlayCut',
                 onTap: onClipper,
+              ),
+              _ShortcutCard(
+                icon: Icons.record_voice_over_outlined,
+                label: 'Teleprompter',
+                onTap: onTeleprompter,
               ),
               _ShortcutCard(
                 icon: Icons.video_library,
@@ -3106,6 +3526,23 @@ class _PhotoToVideoSheetState extends State<_PhotoToVideoSheet> {
                 ],
               ),
               const SizedBox(height: 16),
+              // The second door (wave 79): the same photo
+              // and length, filmed as a 3D Photo Scene —
+              // its own setup sheet opens (camera, depth,
+              // light, colour look), and the scene becomes
+              // a new project's first clip.
+              OutlinedButton.icon(
+                // A key so tests can press the very button.
+                key: const ValueKey<String>('photo-video-scene'),
+                onPressed: () => Navigator.of(context).pop((
+                  length: Duration(seconds: _seconds),
+                  movement: PhotoVideoMovement.still,
+                  scene: true,
+                )),
+                icon: const Icon(Icons.view_in_ar),
+                label: const Text('Make a 3D Photo Scene\u2026'),
+              ),
+              const SizedBox(height: 16),
               // What happens next, in plain words — the small
               // print the door promises.
               const Text(
@@ -3130,6 +3567,7 @@ class _PhotoToVideoSheetState extends State<_PhotoToVideoSheet> {
                       onPressed: () => Navigator.of(context).pop((
                         length: Duration(seconds: _seconds),
                         movement: _movement,
+                        scene: false,
                       )),
                       child: const Text('Make video'),
                     ),
