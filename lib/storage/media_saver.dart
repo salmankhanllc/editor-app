@@ -76,6 +76,12 @@ String audioDisplayName(DateTime when) => _datedName(when, 'm4a', 'Audio');
 // for the whole project's export in the album.
 String clipDisplayName(DateTime when) => _datedName(when, 'mp4', 'Clip');
 
+// The Post Generator card's name (wave 74):
+// "Editor_Post_20261128_224501.png" — saved through the image
+// route into the Pictures/Editor album; the .png ending is
+// what makes the Android side file it under the PNG type.
+String postImageDisplayName(DateTime when) => _datedName(when, 'png', 'Post');
+
 // The shared date-based name builder behind the display names:
 // "Editor_<yyyyMMdd>_<HHmmss>.<extension>", with an optional
 // [infix] word between "Editor_" and the date ("Editor_Draft_…").
