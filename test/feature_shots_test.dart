@@ -257,6 +257,22 @@
 //                                and Depth & Focus
 //                                standing ready, and the
 //                                printed limits (wave 79).
+//   wave-80-playcut-clips.png  — the Make Clips sheet
+//                                over the editor: the
+//                                moment list standing
+//                                after Find — three
+//                                moments with their
+//                                thumbnails, spans,
+//                                scores and their own
+//                                spoken words as titles
+//                                in the editable fields,
+//                                all ticked, the honesty
+//                                line (loudness + speech
+//                                on this phone, no AI)
+//                                printed at the top, and
+//                                the Make button waiting
+//                                — nothing rendered yet
+//                                (wave 80).
 
 import 'dart:async';
 import 'dart:io';
@@ -264,8 +280,10 @@ import 'dart:ui' as ui;
 
 import 'package:editor/engine/media_probe.dart';
 import 'package:editor/engine/title_png.dart';
+import 'package:editor/engine/caption_recognizer.dart';
 import 'package:editor/main.dart';
 import 'package:editor/ui/clipper_screen.dart';
+import 'package:editor/models/direct_clip.dart';
 import 'package:editor/models/audio_settings.dart';
 import 'package:editor/models/captions.dart';
 import 'package:editor/models/clip.dart';
@@ -3694,6 +3712,158 @@ void main() {
     // Write the review capture.
     await captureApp(tester, 'wave-79-3d-photo-scene.png');
   });
+
+  // The wave-80 capture: the Make Clips sheet over the
+  // editor — the Trim panel's Make Clips button opens
+  // the sheet over a long video's clip, Find has run
+  // (the shot service answers the canned analysis), and
+  // the moment list stands: three moments, thumbnails
+  // painted from the drawn frame, their spans, scores
+  // and spoken-word titles in the editable fields, all
+  // ticked, with the Make button waiting — the
+  // list-first moment, before anything is rendered.
+  testWidgets('capture: the Make Clips moment list after Find',
+      (tester) async {
+    useReviewPhone(tester);
+    // A one-clip editor over a long video (12:34), the
+    // Direct Clips seam faked with a canned analysis.
+    final state = EditorState();
+    state.addClips([
+      state.makeClip(
+        sourcePath: '/media/match_final.mp4',
+        fileName: 'match_final.mp4',
+        sourceDuration: const Duration(seconds: 754),
+        sourceWidth: 1920,
+        sourceHeight: 1080,
+      ),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            directClipService: _ShotDirectClipService(
+              shotDir,
+              frameFile.path,
+              analysis: DirectClipAnalysis(
+                moments: [
+                  ClipMoment(
+                    start: const Duration(seconds: 155),
+                    end: const Duration(seconds: 185),
+                    peakAt: const Duration(seconds: 165),
+                    peakDb: -9,
+                    louderDb: 18.4,
+                    score: 92,
+                    segments: const [
+                      RecognizedSegment(
+                        text: 'and that is the moment '
+                            'everything changed',
+                        start: Duration(seconds: 157),
+                        end: Duration(seconds: 170),
+                      ),
+                    ],
+                    title: 'and that is the moment '
+                        'everything changed',
+                  ),
+                  ClipMoment(
+                    start: const Duration(seconds: 430),
+                    end: const Duration(seconds: 458),
+                    peakAt: const Duration(seconds: 441),
+                    peakDb: -12,
+                    louderDb: 14.2,
+                    score: 85,
+                    segments: const [
+                      RecognizedSegment(
+                        text: 'you will not believe '
+                            'what happens next',
+                        start: Duration(seconds: 432),
+                        end: Duration(seconds: 445),
+                      ),
+                    ],
+                    title: 'you will not believe '
+                        'what happens next',
+                  ),
+                  ClipMoment(
+                    start: const Duration(seconds: 602),
+                    end: const Duration(seconds: 631),
+                    peakAt: const Duration(seconds: 612),
+                    peakDb: -14,
+                    louderDb: 11.6,
+                    score: 78,
+                    segments: const [
+                      RecognizedSegment(
+                        text: 'the crowd goes '
+                            'absolutely wild tonight',
+                        start: Duration(seconds: 604),
+                        end: Duration(seconds: 616),
+                      ),
+                    ],
+                    title: 'the crowd goes '
+                        'absolutely wild tonight',
+                  ),
+                ],
+                speechFound: true,
+                speechNote: null,
+              ),
+            ),
+            // Every file "exists": the open-time
+            // missing-files check must not flag the seeded
+            // clip's made-up path over the capture.
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    await openVideoTool(tester, 'Trim');
+    // The Make Clips row stands low in the panel: scroll
+    // it in and open the sheet.
+    final clipsButton =
+        find.byKey(const ValueKey<String>('trim-direct-clips'));
+    await revealInVideoPanel(tester, 'trim-panel-scroll', clipsButton);
+    await tester.tap(clipsButton);
+    await pumpUntil(
+      tester,
+      () => found(find.byKey(const ValueKey<String>('direct-clips-sheet'))),
+    );
+    await pumpFrames(tester);
+    // Run the Find: the canned analysis lands and the
+    // list stands (the rows' thumbnails land a beat
+    // after — the poll waits for the third row).
+    await tester.tap(
+      find.byKey(const ValueKey<String>('direct-clips-find')),
+    );
+    await pumpUntil(
+      tester,
+      () => found(find.byKey(const ValueKey<String>('direct-clips-row-2'))),
+    );
+    await pumpFrames(tester);
+    // The sheet stands with its list: the honesty line,
+    // the heard-words line, the scores in the open and
+    // the Make button counting the three ticks.
+    expect(
+      find.byKey(const ValueKey<String>('direct-clips-sheet')),
+      findsOneWidget,
+    );
+    expect(find.text('Make Clips'), findsOneWidget);
+    expect(find.textContaining('no AI picks them'), findsOneWidget);
+    expect(find.textContaining('Score 92'), findsOneWidget);
+    expect(find.text('Make 3 clips'), findsOneWidget);
+    // The thumbnails paint the real-time way (see the
+    // Layout capture's note): two rounds, so the rows'
+    // pictures are painted, not placeholders.
+    await letPicturesPaint(tester);
+    await letPicturesPaint(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-80-playcut-clips.png');
+  });
 }
 
 // The shot's scene service (wave 79): the flow fake,
@@ -3716,6 +3886,34 @@ class _ShotSceneService extends FakePhotoSceneService {
     grabAsks.add((videoPath, at));
     // The grabbed frame: a copy of the drawn frame.
     final out = '${dir.path}/grab_shot.jpg';
+    await File(framePath).copy(out);
+    return out;
+  }
+}
+
+// The shot's Direct Clips service (wave 80): the flow
+// fake, except its frame grab hands back a copy of the
+// harness's drawn frame — so the moment rows in the
+// capture show the same picture the other sheets show,
+// not the fake's 1x1 placeholder. (Each grab copies to
+// its own name: the sheet deletes its thumbnails when
+// it closes, and the shared frame must survive.)
+class _ShotDirectClipService extends FakeDirectClipService {
+  _ShotDirectClipService(super.dir, this.framePath, {super.analysis});
+
+  // The drawn frame the grabs copy.
+  final String framePath;
+
+  @override
+  Future<String> grabFrame({
+    required String videoPath,
+    required Duration at,
+  }) async {
+    // Remember the ask, like the fake's own grab does.
+    grabAsks.add((videoPath, at));
+    // The grabbed frame: a copy of the drawn frame,
+    // under this grab's own name.
+    final out = '${dir.path}/dc_grab_shot_${grabAsks.length}.jpg';
     await File(framePath).copy(out);
     return out;
   }
