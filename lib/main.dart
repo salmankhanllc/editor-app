@@ -30,6 +30,7 @@ import 'engine/photo_preview_service.dart';
 import 'engine/photo_video_service.dart';
 import 'engine/scene_service.dart';
 import 'engine/direct_clip_service.dart';
+import 'engine/direct_clip_session.dart';
 import 'engine/project_package.dart';
 import 'engine/prompter_camera.dart';
 import 'engine/thumbnail_service.dart';
@@ -77,6 +78,7 @@ class EditorApp extends StatefulWidget {
     this.sceneService,
     this.clipperSource,
     this.directClipService,
+    this.directClipSessionStore,
     this.prompterCamera,
   });
 
@@ -147,6 +149,12 @@ class EditorApp extends StatefulWidget {
   // the real platform service.
   final DirectClipService? directClipService;
 
+  // Optional Direct Clips session store (wave 82), handed
+  // on with the service: the sheet's on-disk memory of a
+  // visit (its analysis, ticks, titles, finished clips
+  // and step log). Null = the real app-files store.
+  final DirectClipSessionStore? directClipSessionStore;
+
   // Optional camera for the shell's Teleprompter door,
   // handed on to the shell (tests pass a fake, so the door's
   // record flow runs without a phone). Null = the real
@@ -211,6 +219,7 @@ class _EditorAppState extends State<EditorApp> {
         sceneService: widget.sceneService,
         clipperSource: widget.clipperSource,
         directClipService: widget.directClipService,
+        directClipSessionStore: widget.directClipSessionStore,
         prompterCamera: widget.prompterCamera,
         onAccentChanged: _onAccentChanged,
       ),
