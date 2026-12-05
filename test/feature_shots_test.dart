@@ -273,6 +273,21 @@
 //                                the Make button waiting
 //                                — nothing rendered yet
 //                                (wave 80).
+//   wave-81-direct-clips-fix.png — the same sheet after
+//                                wave 81's fix, standing
+//                                in sal's real phone
+//                                situation: the phone
+//                                could not listen (the
+//                                listener note in the
+//                                open), the video is
+//                                evenly loud, and the
+//                                list is the Tier 2
+//                                loudest-parts fallback —
+//                                the evenly-loud line
+//                                printed, wordless rows
+//                                wearing their loudness-
+//                                only labels and modest
+//                                +3 dB facts (wave 81).
 
 import 'dart:async';
 import 'dart:io';
@@ -3863,6 +3878,149 @@ void main() {
 
     // Write the review capture.
     await captureApp(tester, 'wave-80-playcut-clips.png');
+  });
+
+  // The wave-81 capture: the Make Clips sheet in sal's
+  // real first-run situation — the phone's listener
+  // does not support the chosen language (its note
+  // standing in the open, the way his screenshot showed
+  // it) and the video is evenly loud, so the list is
+  // the Tier 2 loudest-parts fallback: the evenly-loud
+  // line printed under the speech note, three wordless
+  // moments with modest +3 dB facts, their loudness-
+  // only labels standing, and their title fields
+  // waiting empty for the user's own words.
+  testWidgets('capture: the Make Clips Tier 2 list (evenly loud)',
+      (tester) async {
+    useReviewPhone(tester);
+    // The same one-clip editor over a long video, the
+    // Direct Clips seam faked with the Tier 2 analysis.
+    final state = EditorState();
+    state.addClips([
+      state.makeClip(
+        sourcePath: '/media/match_final.mp4',
+        fileName: 'match_final.mp4',
+        sourceDuration: const Duration(seconds: 754),
+        sourceWidth: 1920,
+        sourceHeight: 1080,
+      ),
+    ]);
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        home: Theme(
+          data: buildEditorTheme(),
+          child: HomeScreen(
+            state: state,
+            keyValueStore: MemoryKeyValueStore(),
+            thumbnailService: FakeThumbnailService([frameFile]),
+            filterPreviewService:
+                FakeFilterPreviewService(frameFile),
+            directClipService: _ShotDirectClipService(
+              shotDir,
+              frameFile.path,
+              analysis: const DirectClipAnalysis(
+                moments: [
+                  ClipMoment(
+                    start: Duration(seconds: 155),
+                    end: Duration(seconds: 185),
+                    peakAt: Duration(seconds: 165),
+                    peakDb: -26.8,
+                    louderDb: 3.2,
+                    score: 9,
+                    segments: [],
+                    title: '',
+                  ),
+                  ClipMoment(
+                    start: Duration(seconds: 430),
+                    end: Duration(seconds: 460),
+                    peakAt: Duration(seconds: 441),
+                    peakDb: -27.2,
+                    louderDb: 2.8,
+                    score: 7,
+                    segments: [],
+                    title: '',
+                  ),
+                  ClipMoment(
+                    start: Duration(seconds: 602),
+                    end: Duration(seconds: 632),
+                    peakAt: Duration(seconds: 612),
+                    peakDb: -27.6,
+                    louderDb: 2.4,
+                    score: 6,
+                    segments: [],
+                    title: '',
+                  ),
+                ],
+                speechFound: false,
+                speechNote: 'This phone\u2019s speech listener '
+                    'does not support English. These moments '
+                    'are picked from loudness alone.',
+                evenlyLoud: true,
+              ),
+            ),
+            // Every file "exists": the open-time
+            // missing-files check must not flag the seeded
+            // clip's made-up path over the capture.
+            fileExists: (_) => true,
+          ),
+        ),
+      ),
+    );
+    await pumpFrames(tester);
+    await openVideoTool(tester, 'Trim');
+    // The Make Clips row stands low in the panel: scroll
+    // it in and open the sheet.
+    final clipsButton =
+        find.byKey(const ValueKey<String>('trim-direct-clips'));
+    await revealInVideoPanel(tester, 'trim-panel-scroll', clipsButton);
+    await tester.tap(clipsButton);
+    await pumpUntil(
+      tester,
+      () => found(find.byKey(const ValueKey<String>('direct-clips-sheet'))),
+    );
+    await pumpFrames(tester);
+    // Run the Find: the Tier 2 list stands (the rows'
+    // thumbnails land a beat after — the poll waits for
+    // the third row).
+    await tester.tap(
+      find.byKey(const ValueKey<String>('direct-clips-find')),
+    );
+    await pumpUntil(
+      tester,
+      () => found(find.byKey(const ValueKey<String>('direct-clips-row-2'))),
+    );
+    await pumpFrames(tester);
+    // The sheet stands with its fallback list: the
+    // listener's note, the evenly-loud line, the modest
+    // facts in the open and the Make button counting
+    // the three ticks.
+    expect(
+      find.byKey(const ValueKey<String>('direct-clips-sheet')),
+      findsOneWidget,
+    );
+    expect(find.text('Make Clips'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('direct-clips-tier-note')),
+      findsOneWidget,
+    );
+    expect(
+      find.text('This video is evenly loud, so these are '
+          'simply its loudest parts.'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('does not support English'),
+        findsOneWidget);
+    expect(find.textContaining('Score 9'), findsOneWidget);
+    expect(find.text('Make 3 clips'), findsOneWidget);
+    // The thumbnails paint the real-time way: two
+    // rounds, so the rows' pictures are painted, not
+    // placeholders.
+    await letPicturesPaint(tester);
+    await letPicturesPaint(tester);
+
+    // Write the review capture.
+    await captureApp(tester, 'wave-81-direct-clips-fix.png');
   });
 }
 
