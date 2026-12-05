@@ -178,6 +178,17 @@ class TitleOverlay {
   // motionSampleStep in models/motion_track.dart).
   final Duration motionStep;
 
+  // Direct Clips only (wave 80): the fraction of the frame's
+  // height the title's CENTRE sits at, when the render names
+  // one — the facecam layout's seam is a place no TitlePosition
+  // names, and the seam-straddling title is placed by it (the
+  // motion steps' centre spelling: fraction × H − h/2). It
+  // speaks only in the PLAIN step (no animation, no motion
+  // track — the combination the Direct Clips render uses);
+  // null — the default — keeps [position] in charge and every
+  // older build's arguments byte-identical.
+  final double? yFraction;
+
   const TitleOverlay({
     required this.pngPath,
     required this.position,
@@ -187,6 +198,7 @@ class TitleOverlay {
     this.typewriterStep = Duration.zero,
     this.motionFrames = const [],
     this.motionStep = Duration.zero,
+    this.yFraction,
   });
 }
 
@@ -469,10 +481,19 @@ class CaptionOverlay {
   // part.
   final double endSeconds;
 
+  // Direct Clips only (wave 80): the fraction of the frame's
+  // height the line's TOP sits at, when the render names one —
+  // a clip's captions stand just under its title, a place the
+  // caption's standing bottom placement does not name. Null —
+  // the default — keeps the bottom placement and every older
+  // build's arguments byte-identical.
+  final double? topFraction;
+
   const CaptionOverlay({
     required this.pngPath,
     required this.startSeconds,
     required this.endSeconds,
+    this.topFraction,
   });
 }
 
@@ -837,6 +858,12 @@ class FfmpegCommandBuilder {
               position: title.position,
               timing: title.timing,
               outLabel: outLabel,
+              // A named centre height (Direct Clips' seam
+              // title, wave 80) replaces the position's y;
+              // unset, the statement is exactly as always.
+              yOverride: title.yFraction == null
+                  ? null
+                  : "'${_fractionText(title.yFraction!)}*H-h/2'",
             );
 
     // Motion, with its baked frames present: one step per frame,
@@ -1518,12 +1545,18 @@ class FfmpegCommandBuilder {
           return _pngOverlayStatement(
             inLabel: inLabel,
             pngIndex: firstIndex + k,
-            // The placement is the caption's: bottom-centre.
+            // The placement is the caption's: bottom-centre —
+            // or, when the overlay names a top (Direct Clips'
+            // under-the-title captions, wave 80), that top
+            // instead: the same statement, its y replaced.
             // The timing is not consulted — the enable window
             // below replaces it.
             position: TitlePosition.bottom,
             timing: TitleTiming.wholeVideo,
             outLabel: outLabel,
+            yOverride: captions[k].topFraction == null
+                ? null
+                : "'${_fractionText(captions[k].topFraction!)}*H'",
             enableOverride: ":enable='between(t,$startText,$endText)'",
           );
         },
@@ -2208,6 +2241,9 @@ class FfmpegCommandBuilder {
               pngPath: caption.pngPath,
               startSeconds: start,
               endSeconds: end,
+              // The named top (Direct Clips, wave 80) rides
+              // the pinning like the path does.
+              topFraction: caption.topFraction,
             ),
           );
         }
