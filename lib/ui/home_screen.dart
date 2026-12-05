@@ -89,9 +89,16 @@ import '../engine/ffmpeg_runner.dart';
 import '../engine/project_files_check.dart';
 import '../engine/filter_preview_service.dart';
 import '../engine/frame_save_service.dart';
+import '../engine/cutout_service.dart';
+import '../engine/scene_service.dart';
+import '../models/scene_settings.dart';
 import '../engine/layout_service.dart';
 import '../engine/media_probe.dart';
+import '../engine/animated_sticker_service.dart';
+import '../engine/auto_sfx.dart';
 import '../engine/moment_finder.dart';
+import '../engine/perfect_cuts.dart';
+import '../engine/post_image_renderer.dart';
 import '../engine/noise_floor.dart';
 import '../engine/noise_residual.dart';
 import '../engine/scope_service.dart';
@@ -101,12 +108,14 @@ import '../engine/silence_finder.dart';
 import '../engine/sound_analyser.dart';
 import '../engine/thumbnail_service.dart';
 import '../engine/title_png.dart';
+import '../models/ask_commands.dart';
 import '../models/audio_fix.dart';
 import '../models/audio_settings.dart';
 import '../models/background_settings.dart';
 import '../models/captions.dart';
 import '../models/clip.dart';
 import '../models/clip_effect.dart';
+import '../models/cutout_settings.dart';
 import '../models/facecam_box.dart';
 import '../models/export_preset.dart';
 import '../models/export_queue.dart';
@@ -116,10 +125,12 @@ import '../models/loud_moment.dart';
 import '../models/motion_track.dart';
 import '../models/overlay_settings.dart';
 import '../models/polish_recipe.dart';
+import '../models/post_pack.dart';
 import '../models/project.dart';
 import '../models/saved_setup.dart';
 import '../models/silence_range.dart';
 import '../models/sound_levels.dart';
+import '../models/placed_sticker.dart';
 import '../models/sticker_settings.dart';
 import '../models/title_settings.dart';
 import '../models/title_style_preset.dart';
@@ -141,6 +152,13 @@ import '../storage/project_library.dart';
 import '../storage/setups_store.dart';
 import 'background_row.dart';
 import 'brand_widgets.dart';
+import 'animated_sticker_sheet.dart';
+import 'ask_sheet.dart';
+import 'cutout_sheet.dart';
+import 'scene_sheet.dart';
+import 'auto_sfx_sheet.dart';
+import 'perfect_cuts_sheet.dart';
+import 'post_generator_sheet.dart';
 import 'sfx_library_sheet.dart';
 import 'my_sticker_tile.dart';
 import 'project_takes_screen.dart';
@@ -260,6 +278,9 @@ class HomeScreen extends StatefulWidget {
     this.filterPreviewService,
     this.frameSaveService,
     this.layoutService,
+    this.cutoutService,
+    this.cutoutImagePicker,
+    this.sceneService,
     this.scopeService,
     this.lutStore,
     this.runner,
@@ -284,9 +305,12 @@ class HomeScreen extends StatefulWidget {
     this.stickerImagePicker,
     this.fileExists,
     this.sfxService,
+    this.animatedStickerService,
+    this.postImageRenderer,
     this.mySoundsStore,
     this.sfxSoundPicker,
     this.sfxPreviewPlayerFactory,
+    this.initialAskIntent,
   });
 
   // Optional ready-made editor state. The app's start-up passes one
@@ -332,6 +356,38 @@ class HomeScreen extends StatefulWidget {
   // exercised without a real bake. Null = the real baker is
   // created.
   final ClipLayoutService? layoutService;
+
+  // Optional Person Cutout baker for the Trim panel's
+  // Cutout section (wave 73): cuts the person out of the
+  // selected clip's used window over a new background and
+  // lands the result as a NEW clip after it. The app uses
+  // the real baker over the screen's own runner and probe
+  // (with the platform person segmenter); widget tests pass
+  // a fake that records the ask and writes dummy bytes, so
+  // the setup → bake → new-clip flow can be exercised
+  // without a real bake. Null = the real baker is created.
+  final PersonCutoutService? cutoutService;
+
+  // Optional background-photo picker for the Cutout sheet's
+  // image background (wave 73): answers the picked photo's
+  // path, or null when the user cancelled. The app uses the
+  // system image picker; tests hand in a canned answer.
+  // Null = the system picker is used.
+  final Future<String?> Function()? cutoutImagePicker;
+
+  // Optional 3D Photo Scene baker for the Trim panel's
+  // Scene section (wave 79): turns the selected clip's
+  // frame at its used window's start into a cinematic
+  // moving scene (camera moves over the frame, with the
+  // cutout's person layer travelling ahead of the scene
+  // when one is found) and lands the result as a NEW
+  // clip after it. The app uses the real baker over the
+  // screen's own runner and probe (with the platform
+  // person segmenter); widget tests pass a fake that
+  // records the ask and writes dummy bytes, so the
+  // setup → bake → new-clip flow can be exercised
+  // without a real bake. Null = the real baker is created.
+  final PhotoSceneService? sceneService;
 
   // Optional scope renderer for the Filters panel's Scopes section
   // (wave 22). The app uses the platform default (built over the
@@ -520,6 +576,27 @@ class HomeScreen extends StatefulWidget {
   // real service is created.
   final SfxService? sfxService;
 
+  // Optional animated-sticker service for the Sticker
+  // panel's Animated Stickers studio (wave 78): renders a
+  // sticker spec into its animated file and makes the
+  // copies placements keep. The app uses the real service
+  // over the screen's own runner; widget tests pass a fake
+  // that records the asks and writes dummy files, so the
+  // compose → place flow runs without a real render — the
+  // sfxService seam, mirrored. Null = the real service is
+  // created.
+  final AnimatedStickerService? animatedStickerService;
+
+  // Optional card renderer for the Export panel's Post
+  // Generator (wave 74): draws the post pack's picture
+  // card from the project's frame and title. The app uses
+  // the real dart:ui renderer; widget tests pass a fake
+  // that records the asks and answers a stand-in file, so
+  // the generate → save flow runs without a real draw —
+  // the frameSaveService seam, mirrored. Null = the real
+  // renderer is created.
+  final PostImageRenderer? postImageRenderer;
+
   // Optional My Sounds shelf for the same library (wave 70):
   // the user's own audio files, copied into the app's
   // storage. The app leaves this null and the real shelf is
@@ -543,6 +620,15 @@ class HomeScreen extends StatefulWidget {
   // a fake that only records the asks, so no test ever makes
   // a sound.
   final SfxPreviewPlayer Function()? sfxPreviewPlayerFactory;
+
+  // Optional Ask command to run as this editor opens
+  // (wave 77): chosen in the Home shell's Ask panel,
+  // which opened this project for it. The editor runs
+  // it once, after its first frame, through the same
+  // dispatch its own Ask panel uses (see
+  // _dispatchAskIntent). Null = the editor opens
+  // plainly, as it always has.
+  final AskIntent? initialAskIntent;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -582,12 +668,22 @@ class _MainExportOutcome {
   // video was made at all, with or without anything).
   final bool stickerImageMissing;
 
+  // How many placed ANIMATED stickers (wave 78) were left
+  // out of this render because their rendered files are no
+  // longer on the phone: the video was made WITHOUT them,
+  // and the callers name the gap in their result line
+  // (animatedStickerMissingMessage — the missing-part
+  // rule, the photo sticker's rule restated for a list).
+  // Zero for a failed render (no video was made at all).
+  final int animatedStickersMissing;
+
   const _MainExportOutcome._({
     required this.rendered,
     required this.saved,
     this.error,
     this.outputPath,
     this.stickerImageMissing = false,
+    this.animatedStickersMissing = 0,
   });
 
   // The render (or building its command) failed: no file.
@@ -600,6 +696,7 @@ class _MainExportOutcome {
     String outputPath,
     String error, {
     bool stickerImageMissing = false,
+    int animatedStickersMissing = 0,
   }) =>
       _MainExportOutcome._(
         rendered: true,
@@ -607,18 +704,21 @@ class _MainExportOutcome {
         error: error,
         outputPath: outputPath,
         stickerImageMissing: stickerImageMissing,
+        animatedStickersMissing: animatedStickersMissing,
       );
 
   // The file was made and saved to the Gallery.
   factory _MainExportOutcome.savedOk(
     String outputPath, {
     bool stickerImageMissing = false,
+    int animatedStickersMissing = 0,
   }) =>
       _MainExportOutcome._(
         rendered: true,
         saved: true,
         outputPath: outputPath,
         stickerImageMissing: stickerImageMissing,
+        animatedStickersMissing: animatedStickersMissing,
       );
 }
 
@@ -707,6 +807,24 @@ class _HomeScreenState extends State<HomeScreen> {
   late final ClipLayoutService _layoutService = widget.layoutService ??
       AppClipLayoutService(runner: _runner, probe: _probe);
 
+  // Person Cutout baker for the Trim panel's Cutout section
+  // (wave 73): the one handed in (tests) when there is one,
+  // otherwise the platform default over the screen's own
+  // runner and probe — the export's engine pieces again,
+  // with the platform person segmenter behind it.
+  late final PersonCutoutService _cutoutService =
+      widget.cutoutService ??
+          createDefaultCutoutService(runner: _runner, probe: _probe);
+
+  // 3D Photo Scene baker for the Trim panel's Scene
+  // section (wave 79): the one handed in (tests) when
+  // there is one, otherwise the platform default over
+  // the screen's own runner and probe — the cutout's
+  // engine pieces again, with the platform person
+  // segmenter behind its probe.
+  late final PhotoSceneService _sceneService = widget.sceneService ??
+      createDefaultSceneService(runner: _runner, probe: _probe);
+
   // Scope renderer for the Filters panel's Scopes section: the one
   // handed in (tests) when there is one, otherwise the platform
   // default built over the thumbnail service above (the scopes
@@ -752,6 +870,23 @@ class _HomeScreenState extends State<HomeScreen> {
   // never runs two engines.
   late final SfxService _sfxService =
       widget.sfxService ?? createDefaultSfxService(runner: _runner);
+
+  // Animated-sticker service for the Sticker panel's
+  // Animated Stickers studio (wave 78): the one handed in
+  // (tests) when there is one, otherwise the real service
+  // over this screen's own runner — the export's engine,
+  // so one screen never runs two engines.
+  late final AnimatedStickerService _animatedStickerService =
+      widget.animatedStickerService ??
+      createDefaultAnimatedStickerService(runner: _runner);
+
+  // Card renderer for the Export panel's Post Generator
+  // (wave 74): the one handed in (tests) when there is one,
+  // otherwise the real dart:ui renderer — it draws through
+  // the engine's own canvas, not the runner, so there is
+  // nothing to share with the export's engine here.
+  late final PostImageRenderer _postImageRenderer =
+      widget.postImageRenderer ?? DartUiPostImageRenderer();
 
   // The My Sounds shelf (the user's own sounds, wave 70) over
   // the same string store — shared across every project by
@@ -1111,6 +1246,24 @@ class _HomeScreenState extends State<HomeScreen> {
   Set<int> _tickedSilences = {};
   String _silenceMessage = '';
 
+  // The Perfect Cuts outcome line (Audio panel, wave 75):
+  // what the last landed apply did, in plain words — "Cut
+  // 3 suggested cuts" with its too-small tail when any
+  // were skipped. The review itself lives in its sheet
+  // (ui/perfect_cuts_sheet.dart); this line is the
+  // section's standing record of it, the silence scan's
+  // message habit. '' until an apply lands.
+  String _perfectCutsMessage = '';
+
+  // The Auto SFX outcome line (Audio panel, wave 76):
+  // what the last landed placement did, in plain words —
+  // "Placed 6 sounds" with its could-not-be-made tail
+  // when any ticked sound failed. The review itself
+  // lives in its sheet (ui/auto_sfx_sheet.dart); this
+  // line is the section's standing record of it. ''
+  // until a placement lands.
+  String _autoSfxMessage = '';
+
   // The Loud moments scan's working state (Audio panel, wave
   // 64): whether a scan is running, the moments the last scan
   // found, the clip + trim window those moments belong to (the
@@ -1150,6 +1303,30 @@ class _HomeScreenState extends State<HomeScreen> {
   // new attempt (the Replace habit above).
   bool _layoutBusy = false;
   String _layoutMessage = '';
+
+  // The Person Cutout flow's state (Trim panel, wave 73):
+  // [_cutoutBusy] disables the section's button while a
+  // bake runs (the sheet carries the live progress and the
+  // Cancel; the flag is the panel's own guard, the Layout
+  // habit); [_cutoutMessage] is its outcome line under the
+  // button — the made line from the bake's own frame
+  // counts, the cancelled line, or the refusal/failure's
+  // plain words — '' until a bake lands; a fresh open of
+  // the sheet clears it, like the Layout message above.
+  bool _cutoutBusy = false;
+  String _cutoutMessage = '';
+
+  // The 3D Photo Scene flow's state (Trim panel, wave
+  // 79): [_sceneBusy] disables the section's button while
+  // a bake runs (the sheet carries the live progress and
+  // the Cancel; the flag is the panel's own guard, the
+  // Cutout habit); [_sceneMessage] is its outcome line
+  // under the button — the made line, the cancelled line,
+  // or the refusal/failure's plain words — '' until a
+  // bake lands; a fresh open of the sheet clears it, like
+  // the Cutout message above.
+  bool _sceneBusy = false;
+  String _sceneMessage = '';
 
   // Local Voice Fix slider positions (Audio panel), with the same
   // drag habit as the filter sliders: they move freely while
@@ -1283,6 +1460,17 @@ class _HomeScreenState extends State<HomeScreen> {
     // project count and the 'guided.done' flag (wave 46,
     // fire-and-forget, the same habit).
     unawaited(_loadGuideState());
+    // An Ask command chosen on Home rides in with this
+    // editor (wave 77): once the first frame stands, run
+    // it through the same dispatch the editor's own Ask
+    // panel uses — the user confirmed it in the shell's
+    // sheet, so it runs without being asked twice.
+    final askIntent = widget.initialAskIntent;
+    if (askIntent != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_dispatchAskIntent(askIntent));
+      });
+    }
   }
 
   @override
@@ -2356,6 +2544,10 @@ class _HomeScreenState extends State<HomeScreen> {
     // because the sticker's photo is gone (the gap the summary
     // names once, however many jobs it touched).
     var stickerMissing = false;
+    // How many placed animated stickers (wave 78) the whole
+    // run left out because their files are gone (the summary
+    // names the total once, in the model's words).
+    var animatedMissingTotal = 0;
     for (var i = 0; i < jobs.length; i++) {
       // A disposed screen stops the run where it stands.
       if (!mounted) return;
@@ -2402,6 +2594,10 @@ class _HomeScreenState extends State<HomeScreen> {
       if (outcome.rendered && outcome.stickerImageMissing) {
         stickerMissing = true;
       }
+      // The run's animated-sticker gaps add up the same way.
+      if (outcome.rendered) {
+        animatedMissingTotal += outcome.animatedStickersMissing;
+      }
       if (outcome.saved) {
         // A finished job leaves the queue.
         savedCount++;
@@ -2432,7 +2628,8 @@ class _HomeScreenState extends State<HomeScreen> {
       _exportProgress = 0;
       _exportFailed = failedCount > 0;
       _exportMessage = 'Done — $savedCount saved, $failedCount failed.'
-          '${stickerMissing ? '\n$stickerImageMissingVideoMessage' : ''}';
+          '${stickerMissing ? '\n$stickerImageMissingVideoMessage' : ''}'
+          '${animatedMissingTotal > 0 ? '\n${animatedStickerMissingMessage(animatedMissingTotal)}' : ''}';
     });
     // A queue run that saved anything is an export too: the
     // guided first run ends here as surely as at the single
@@ -2509,13 +2706,21 @@ class _HomeScreenState extends State<HomeScreen> {
     final stickerNote = outcome.stickerImageMissing
         ? '\n$stickerImageMissingVideoMessage'
         : '';
+    // The animated-sticker gap, when there is one: the video
+    // WAS made, without those stickers, and the result line
+    // names the gap in the model's exact words (the
+    // missing-part rule, the photo sticker's note restated
+    // for a count) — whichever ending below the export took.
+    final animatedNote = outcome.animatedStickersMissing > 0
+        ? '\n${animatedStickerMissingMessage(outcome.animatedStickersMissing)}'
+        : '';
     if (!outcome.saved) {
       setState(() {
         _exporting = false;
         _exportFailed = true;
         _exportMessage =
             'Your video was made, but it could not be saved to the '
-            'Gallery:\n${outcome.error}$stickerNote';
+            'Gallery:\n${outcome.error}$stickerNote$animatedNote';
       });
       return;
     }
@@ -2527,7 +2732,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _exportFailed = false;
       _exportMessage =
           'Saved as $displayName — look in the album Movies/Editor'
-          '$stickerNote';
+          '$stickerNote$animatedNote';
     });
     // A first video now exists: the guided first run is done
     // (wave 46) — the step line vanishes for good.
@@ -2549,6 +2754,50 @@ class _HomeScreenState extends State<HomeScreen> {
   // to the one the app has always built for the plain export:
   // the view is the project itself with a null canvas override
   // (see _exportViewFor).
+  // The placed animated stickers (wave 78) as builder
+  // overlays for ONE render of [project]: one overlay per
+  // placement whose rendered file is still on the phone,
+  // in the placements' own (start-sorted) order, plus the
+  // count of placements left out because their files are
+  // gone. The missing-part rule, the photo sticker's shape
+  // restated for a list: a vanished file never fails the
+  // render — the video is made without that sticker, and
+  // the MAIN export's callers name the gap in their result
+  // line (the drafts and the GIF leave theirs out silently,
+  // like the photo sticker's gap there). The existence
+  // check is the injected seam, so a test answers it
+  // without real files.
+  ({List<AnimatedStickerOverlay> overlays, int missing})
+      _animatedStickerOverlaysFor(Project project) {
+    // The existence check: the screen's own seam (the
+    // injected fake in tests, the disk itself otherwise).
+    final exists = _fileExists;
+    // The overlays that will draw, and the gap count.
+    final overlays = <AnimatedStickerOverlay>[];
+    var missing = 0;
+    for (final sticker in project.animatedStickers) {
+      // A placement whose file is gone is counted, not
+      // drawn (see the note above).
+      if (!exists(sticker.renderPath)) {
+        missing++;
+        continue;
+      }
+      // The placement as an overlay: its window, its
+      // resolved centre, its size.
+      overlays.add(
+        AnimatedStickerOverlay(
+          filePath: sticker.renderPath,
+          startSeconds: sticker.at.inMilliseconds / 1000,
+          durationSeconds: sticker.duration.inMilliseconds / 1000,
+          centerX: sticker.centerX,
+          centerY: sticker.centerY,
+          sizePercent: sticker.sizePercent,
+        ),
+      );
+    }
+    return (overlays: overlays, missing: missing);
+  }
+
   Future<_MainExportOutcome> _renderMainExport({
     required Project project,
     required ExportPreset? preset,
@@ -2580,6 +2829,12 @@ class _HomeScreenState extends State<HomeScreen> {
       // exactly like no captions at all.
       final captionOverlays =
           await _renderCaptions(project, effectiveSize.width);
+      // The placed animated stickers for this export (wave
+      // 78): the overlays whose files survive, and the count
+      // of the ones left out — the count rides the outcome
+      // to the caller's result line (see
+      // _animatedStickerOverlaysFor).
+      final animatedStickers = _animatedStickerOverlaysFor(project);
       // Build the ffmpeg argument list for this project.
       final args = _builder.build(
         project: viewProject,
@@ -2596,6 +2851,9 @@ class _HomeScreenState extends State<HomeScreen> {
         // The captions, drawn over everything (see
         // _renderCaptions).
         captions: captionOverlays,
+        // The placed animated stickers, drawn under the
+        // captions (see _animatedStickerOverlaysFor).
+        animatedStickers: animatedStickers.overlays,
         // The preset's canvas, when it names one.
         canvasSizeOverride: canvasOverride,
       );
@@ -2665,6 +2923,7 @@ class _HomeScreenState extends State<HomeScreen> {
         return _MainExportOutcome.savedOk(
           result.outputPath,
           stickerImageMissing: stickerImageMissing,
+          animatedStickersMissing: animatedStickers.missing,
         );
       } catch (e) {
         // The video WAS made but could not reach the Gallery:
@@ -2673,6 +2932,7 @@ class _HomeScreenState extends State<HomeScreen> {
           result.outputPath,
           '$e',
           stickerImageMissing: stickerImageMissing,
+          animatedStickersMissing: animatedStickers.missing,
         );
       }
     } catch (e) {
@@ -2865,6 +3125,13 @@ class _HomeScreenState extends State<HomeScreen> {
         overlay: _mediaOverlayFor(project),
         // The captions ride the draft too (see above).
         captions: captionOverlays,
+        // The placed animated stickers ride the draft too —
+        // they are part of the picture being checked. (A
+        // placement whose file is gone is simply left out
+        // here, like the photo sticker's gap: the main
+        // export's result line names it, not a draft's.)
+        animatedStickers:
+            _animatedStickerOverlaysFor(project).overlays,
         // The preset's canvas, halved by the builder like the
         // project's own would be.
         canvasSizeOverride: canvasOverride,
@@ -2956,6 +3223,13 @@ class _HomeScreenState extends State<HomeScreen> {
         overlay: _mediaOverlayFor(project),
         // The captions ride the GIF too (see above).
         captions: captionOverlays,
+        // The placed animated stickers ride the GIF too —
+        // an animated sticker in an animated GIF is the
+        // most natural pairing there is. (A placement whose
+        // file is gone is left out silently, like the photo
+        // sticker's gap here.)
+        animatedStickers:
+            _animatedStickerOverlaysFor(project).overlays,
         // The preset's canvas, when it names one.
         canvasSizeOverride: canvasOverride,
       );
@@ -3215,6 +3489,91 @@ class _HomeScreenState extends State<HomeScreen> {
         SnackBar(content: Text('Could not open TikTok: $e')),
       );
     }
+  }
+
+  // The Post Generator flow (wave 74): the Post to TikTok
+  // button's companion in the Export panel — build a
+  // ready-to-post pack (picture card, post words, hashtags)
+  // from the finished video's OWN material and let the user
+  // edit and save/share it. The material, gathered here:
+  //   * the title — the project's title text when it has
+  //     one, else the name this project goes by in the
+  //     Library, else the exported file's own name;
+  //   * the transcript — the project's caption lines when
+  //     captions are on (the same lines the export's .srt
+  //     sidecar carries), else nothing, and the sheet says
+  //     the words then come from the title alone;
+  //   * the frame — the first clip's first filmstrip
+  //     frame, when one can be read.
+  // The pack changes nothing on the project: it is a
+  // delivery, not an edit, so there is no undo step.
+  Future<void> _openPostGenerator() async {
+    // The project as it stands.
+    final project = _state.project;
+    // The title chain (see above): the typed title first.
+    var title = project.title.text.trim();
+    if (title.isEmpty) {
+      // The Library name this project goes by.
+      title = (widget.projectName ?? '').trim();
+    }
+    if (title.isEmpty) {
+      // The exported file's own name, without its ending.
+      final fileName = _lastExportPath?.split('/').last ?? '';
+      title = fileName.replaceAll(RegExp(r'\.mp4$', caseSensitive: false), '');
+    }
+    // The transcript: the caption lines the export would
+    // carry (worded lines, pinned to the video's length),
+    // or nothing when captions are off.
+    final captions = project.captions;
+    // The video's length in seconds (the templates' measure).
+    final durationSeconds = project.totalDuration.inMilliseconds / 1000;
+    final transcriptLines = captions.enabled
+        ? [
+            for (final line
+                in captions.linesForDuration(durationSeconds))
+              line.text.trim(),
+          ]
+        : const <String>[];
+    // The frame: the first clip's first filmstrip frame,
+    // when the timeline has a clip and a frame can be read
+    // (the Layout sheet's own gathering, mirrored).
+    File? frame;
+    if (project.clips.isNotEmpty) {
+      try {
+        // The extracted frames, oldest first.
+        final frames = await _thumbnails.thumbnailsFor(project.clips.first);
+        if (frames.isNotEmpty) frame = frames.first;
+      } catch (_) {
+        // No frame: the card stands on its plain
+        // background, and the sheet says so.
+        frame = null;
+      }
+    }
+    // The screen may be gone by now.
+    if (!mounted) return;
+    // The sheet itself: it owns the choices and the edits,
+    // and saves/shares through the media hands below.
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => PostGeneratorSheet(
+        source: PostSource(
+          title: title,
+          transcriptLines: transcriptLines,
+          durationSeconds: durationSeconds,
+        ),
+        frameFile: frame,
+        renderer: _postImageRenderer,
+        // The card's Gallery save: the image route, under
+        // the post name (Pictures/Editor, PNG by its name).
+        onSaveImage: (image) => _mediaSaver.saveImageToGallery(
+          image.path,
+          postImageDisplayName(DateTime.now()),
+        ),
+        // The card's share: the image share route.
+        onShareImage: (image) => _mediaSaver.shareImage(image.path),
+      ),
+    );
   }
 
   // The Audio panel's "Add music" flow: pick one audio file and
@@ -3511,6 +3870,414 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  // The Trim panel's Person Cutout flow (wave 73): open the
+  // setup sheet — the clip's frame, the three backgrounds,
+  // and the limits for THIS clip's used window in plain
+  // words — and, on the sheet's Make, bake the cutout
+  // through the screen's cutout service seam and land the
+  // result as a NEW clip right after the original
+  // (EditorState.insertClipAfter, one undo step). The
+  // original clip is never touched: the bake reads it and
+  // writes a new file beside it.
+  Future<void> _openCutoutSheet() async {
+    // The clip being cut out (the panel only shows the
+    // button when one is selected, but stay safe).
+    final selected = _state.selectedClip;
+    if (selected == null) return;
+    // A fresh attempt retires the last bake's outcome line.
+    setState(() => _cutoutMessage = '');
+    // The frame the sheet's stage shows: the clip's first
+    // filmstrip frame (the Layout sheet's own route; a
+    // frameless clip gets the sheet's placeholder).
+    File? frame;
+    try {
+      // The extracted frames, oldest first.
+      final frames = await _thumbnails.thumbnailsFor(selected);
+      if (frames.isNotEmpty) frame = frames.first;
+    } catch (_) {
+      // No frame: the placeholder stands (see above).
+      frame = null;
+    }
+    // The screen may be gone by now.
+    if (!mounted) return;
+    // The sheet's words for THIS clip: its used window's
+    // length and the rate its outline will be read at (the
+    // real numbers from cutout_settings.dart), and the
+    // block when the window runs past the spoken limit.
+    final window = selected.trimLength;
+    final overLimit = !cutoutWindowAllowed(window);
+    // The setup sheet itself: it owns the choice, the
+    // progress and the Cancel, and calls back to bake.
+    // Drag-to-dismiss is OFF, like the Layout sheet: a bake
+    // in flight must not be dismissible by accident.
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      enableDrag: false,
+      builder: (sheetContext) => CutoutSheet(
+        frameFile: frame,
+        aspect: selected.sourceWidth > 0 && selected.sourceHeight > 0
+            ? selected.sourceWidth / selected.sourceHeight
+            : 16 / 9,
+        introText: 'Keeps the person in this clip and replaces '
+            'the background behind them. It runs on this '
+            'phone \u2014 nothing is uploaded. A new clip is '
+            'added right after this one; this clip is not '
+            'changed.',
+        limitsText: 'Works on the part of this clip you are '
+            'using (${formatClock(window)}), up to 3 minutes '
+            'at a time. The outline is '
+            'read ${cutoutFrameRateFor(window)} times a '
+            'second at up to 720 wide, then stretched back '
+            'to the full frame \u2014 edges can shimmer when '
+            'the person moves fast.',
+        blockedReason: overLimit
+            ? 'This clip\u2019s used part is '
+                '${formatClock(window)} \u2014 longer than the '
+                '3 minutes a cutout works on. Trim the clip '
+                'to the part you want first.'
+            : null,
+        pickBackgroundImage:
+            widget.cutoutImagePicker ?? _pickCutoutImageFromFiles,
+        onApply: (settings, onProgress, token) =>
+            _applyCutout(selected.id, settings, onProgress, token),
+        onCancelRun: _cutoutService.cancelCurrentRun,
+      ),
+    );
+  }
+
+  // The platform route behind the Cutout sheet's
+  // background-photo pick: the system file picker in image
+  // mode (the Sticker pick's twin). Answers the picked
+  // photo's path, or null when the user cancelled (or the
+  // platform handed back no usable file).
+  Future<String?> _pickCutoutImageFromFiles() async {
+    // file_picker with the image type.
+    final files = await FilePicker.pickFiles(type: FileType.image);
+    // The user cancelled the picker: nothing to do.
+    if (files.isEmpty) return null;
+    // The one chosen file's path (null on platforms that
+    // stream bytes — the sheet then simply keeps waiting
+    // for a pick, and Make stays disabled).
+    return files.first.path;
+  }
+
+  // One Person Cutout bake for the clip [clipId] with the
+  // sheet's [settings]: bake the clip's used window through
+  // the service (its progress and the token ride through),
+  // then land the finished file as a new clip after the
+  // original. Answers null when the bake landed (the sheet
+  // then closes), or the failure's plain words (the sheet
+  // stays open and shows them, and the panel's outcome
+  // line carries them too). A cancelled bake answers the
+  // word 'cancelled', which the sheet reads off its token
+  // and closes on; the panel's line says what happened.
+  Future<String?> _applyCutout(
+    String clipId,
+    CutoutSettings settings,
+    CutoutProgress onProgress,
+    CutoutCancelToken token,
+  ) async {
+    // The clip as it now stands (it cannot have left the
+    // timeline while its own sheet is open, but stay safe).
+    final found = _state.project.clips.where((c) => c.id == clipId);
+    if (found.isEmpty) return 'That clip is no longer on the timeline.';
+    // The clip being baked.
+    final target = found.first;
+    // The busy flag disables the panel's button meanwhile.
+    setState(() => _cutoutBusy = true);
+    try {
+      // The bake itself, through the screen's seam: it
+      // reads the used window's frames, segments each one
+      // on the phone, and composites the person over the
+      // chosen background into a new file.
+      final result = await _cutoutService.cutoutVideo(
+        sourcePath: target.sourcePath,
+        sourceWidth: target.sourceWidth,
+        sourceHeight: target.sourceHeight,
+        trimStart: target.trimStart,
+        trimEnd: target.trimEnd,
+        settings: settings,
+        token: token,
+        onProgress: onProgress,
+      );
+      // The screen may be gone by now.
+      if (!mounted) return null;
+      // The landing: a fresh clip over the baked file — its
+      // whole file IS its used window (makeClip's untrimmed
+      // start) — inserted right after the original, one
+      // undo step, the selection moving onto it.
+      final newClip = _state.makeClip(
+        sourcePath: result.filePath,
+        fileName: result.filePath.split('/').last,
+        sourceDuration: result.duration,
+        sourceWidth: result.width,
+        sourceHeight: result.height,
+        hasAudio: result.hasAudio,
+      );
+      _state.insertClipAfter(clipId, newClip);
+      // The panel mirrors follow the clip as it now stands
+      // (the Layout flow's mirror step), and the outcome
+      // line is the bake's own note, built from its frame
+      // counts (kept-original and failed readings spoken
+      // together, as cutoutOutcomeNote documents).
+      final now = _state.selectedClip;
+      setState(() {
+        _cutoutMessage = cutoutOutcomeNote(
+          framesTotal: result.framesTotal,
+          framesWithPerson: result.framesWithPerson,
+          framesKeptOriginal:
+              result.framesKeptOriginal + result.framesFailed,
+        );
+        if (now != null) {
+          _trimStartSec = now.trimStart.inMilliseconds / 1000;
+          _trimEndSec = now.trimEnd.inMilliseconds / 1000;
+          _splitPointSec =
+              _state.splitOffsetFor(now).inMilliseconds / 1000;
+        }
+      });
+      // Landed: the sheet closes.
+      return null;
+    } on CutoutCancelled {
+      // The user's own stop: the panel's line says so, and
+      // the sheet closes on its token (see the header).
+      if (mounted) {
+        setState(() => _cutoutMessage =
+            'Person cutout cancelled \u2014 nothing was changed.');
+      }
+      return 'cancelled';
+    } on CutoutException catch (e) {
+      // A named refusal or failure: the panel's line and
+      // the sheet both carry its plain words; nothing was
+      // added to the timeline.
+      if (mounted) setState(() => _cutoutMessage = e.message);
+      return e.message;
+    } catch (e) {
+      // Anything else the service throws is still reported
+      // in words, never swallowed (LESSONS rule 3).
+      if (mounted) setState(() => _cutoutMessage = '$e');
+      return '$e';
+    } finally {
+      // The bake is over either way: the button wakes.
+      if (mounted) setState(() => _cutoutBusy = false);
+    }
+  }
+
+  // Opens the 3D Photo Scene setup sheet (Trim panel,
+  // wave 79) for the selected clip: grab the frame at the
+  // used window's start in full size (the scene is built
+  // FROM that frame — the probe reads it and the bake
+  // films it), hand the sheet the words and limits for
+  // THIS clip's window, and — on the sheet's Make — bake
+  // the scene through the screen's scene service seam
+  // and land the result as a NEW clip right after the
+  // original (EditorState.insertClipAfter, one undo
+  // step). The original clip is never touched. The
+  // grabbed frame is the flow's own scratch: it is
+  // deleted once the sheet closes, whatever happened.
+  Future<void> _openSceneSheet() async {
+    // The clip being filmed (the panel only shows the
+    // button when one is selected, but stay safe).
+    final selected = _state.selectedClip;
+    if (selected == null) return;
+    // A fresh attempt retires the last bake's outcome line.
+    setState(() => _sceneMessage = '');
+    // The frame the scene is built from: the used
+    // window's first frame, grabbed full-size through
+    // the service. A grab failure stops the flow here,
+    // with its words on the panel's line — there is no
+    // honest sheet without the frame it films.
+    final String framePath;
+    try {
+      framePath = await _sceneService.grabFrame(
+        videoPath: selected.sourcePath,
+        at: selected.trimStart,
+      );
+    } on SceneException catch (e) {
+      // The grab's refusal, in its own words.
+      if (mounted) setState(() => _sceneMessage = e.message);
+      return;
+    } catch (e) {
+      // Anything else is still reported in words.
+      if (mounted) setState(() => _sceneMessage = '$e');
+      return;
+    }
+    // The screen may be gone by now: the frame is scratch
+    // either way, so it goes before the flow ends here.
+    if (!mounted) {
+      try {
+        await File(framePath).delete();
+      } catch (_) {
+        // Already gone: nothing to clean.
+      }
+      return;
+    }
+    try {
+      // The sheet's words for THIS clip: its used window's
+      // length, and the block when the window runs past
+      // the spoken limit. The sheet itself owns the
+      // choice, the probe, the progress and the Cancel,
+      // and calls back to bake. Drag-to-dismiss is OFF,
+      // like the Cutout sheet: a bake in flight must not
+      // be dismissible by accident.
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        enableDrag: false,
+        builder: (sheetContext) => SceneSheet(
+          frameFile: File(framePath),
+          aspect: selected.sourceWidth > 0 && selected.sourceHeight > 0
+              ? selected.sourceWidth / selected.sourceHeight
+              : 16 / 9,
+          introText: 'Turns this clip\u2019s first frame into a '
+              'short film of its own \u2014 a camera moving over '
+              'the picture, with depth when a person stands '
+              'in it. It runs on this phone \u2014 nothing is '
+              'uploaded. A new clip is added right after '
+              'this one; this clip is not changed.',
+          duration: selected.trimLength,
+          photoWidth: selected.sourceWidth,
+          photoHeight: selected.sourceHeight,
+          blockedReason: sceneDurationAllowed(selected.trimLength)
+              ? null
+              : 'This clip\u2019s used part is '
+                  '${formatClock(selected.trimLength)} \u2014 longer '
+                  'than the 1 minute a scene works on. Trim '
+                  'the clip to the part you want first.',
+          probePerson: () => _sceneService.probePerson(
+            imagePath: framePath,
+            imageWidth: selected.sourceWidth,
+            imageHeight: selected.sourceHeight,
+          ),
+          onDiscardProbe: _sceneService.discardProbe,
+          onApply: (settings, maskPath, onProgress, token) =>
+              _applyScene(
+            selected.id,
+            framePath,
+            settings,
+            maskPath,
+            onProgress,
+            token,
+          ),
+          onCancelRun: _sceneService.cancelCurrentRun,
+        ),
+      );
+    } finally {
+      // The grabbed frame is scratch: the bake read what
+      // it needed while the sheet stood, so it goes now.
+      try {
+        await File(framePath).delete();
+      } catch (_) {
+        // Already gone: nothing to clean.
+      }
+    }
+  }
+
+  // One 3D Photo Scene bake for the clip [clipId] from
+  // its grabbed frame [framePath] with the sheet's
+  // [settings] and the probe's mask ([maskPath], null
+  // when no person stands — the bake consumes it either
+  // way): film the frame through the service (its
+  // progress and the token ride through), then land the
+  // finished file as a new clip after the original.
+  // Answers null when the bake landed (the sheet then
+  // closes), or the failure's plain words (the sheet
+  // stays open and shows them, and the panel's outcome
+  // line carries them too). A cancelled bake answers
+  // the word 'cancelled', which the sheet reads off its
+  // token and closes on; the panel's line says what
+  // happened. Mirrors _applyCutout's shape exactly.
+  Future<String?> _applyScene(
+    String clipId,
+    String framePath,
+    SceneSettings settings,
+    String? maskPath,
+    SceneProgress onProgress,
+    SceneCancelToken token,
+  ) async {
+    // The clip as it now stands (it cannot have left the
+    // timeline while its own sheet is open, but stay safe).
+    final found = _state.project.clips.where((c) => c.id == clipId);
+    if (found.isEmpty) return 'That clip is no longer on the timeline.';
+    // The clip being baked.
+    final target = found.first;
+    // The busy flag disables the panel's button meanwhile.
+    setState(() => _sceneBusy = true);
+    try {
+      // The bake itself, through the screen's seam: it
+      // films the frame with the chosen camera (and the
+      // person layer ahead of the scene when the probe
+      // found one) into a new file at the clip's own
+      // frame size, over its used window's length.
+      final result = await _sceneService.renderScene(
+        photoPath: framePath,
+        photoWidth: target.sourceWidth,
+        photoHeight: target.sourceHeight,
+        canvasWidth: target.sourceWidth,
+        canvasHeight: target.sourceHeight,
+        duration: target.trimLength,
+        settings: settings,
+        maskPath: maskPath,
+        token: token,
+        onProgress: onProgress,
+      );
+      // The screen may be gone by now.
+      if (!mounted) return null;
+      // The landing: a fresh clip over the baked file —
+      // its whole file IS its used window (makeClip's
+      // untrimmed start) — inserted right after the
+      // original, one undo step, the selection moving
+      // onto it. The scene always carries its silent
+      // sound track, which the result states itself.
+      final newClip = _state.makeClip(
+        sourcePath: result.filePath,
+        fileName: result.filePath.split('/').last,
+        sourceDuration: result.duration,
+        sourceWidth: result.width,
+        sourceHeight: result.height,
+        hasAudio: result.hasAudio,
+      );
+      _state.insertClipAfter(clipId, newClip);
+      // The panel mirrors follow the clip as it now
+      // stands (the Cutout flow's mirror step), and the
+      // outcome line is the scene's own made line.
+      final now = _state.selectedClip;
+      setState(() {
+        _sceneMessage = sceneOutcomeNote(inEditor: true);
+        if (now != null) {
+          _trimStartSec = now.trimStart.inMilliseconds / 1000;
+          _trimEndSec = now.trimEnd.inMilliseconds / 1000;
+          _splitPointSec =
+              _state.splitOffsetFor(now).inMilliseconds / 1000;
+        }
+      });
+      // Landed: the sheet closes.
+      return null;
+    } on SceneCancelled {
+      // The user's own stop: the panel's line says so,
+      // and the sheet closes on its token (see the header).
+      if (mounted) {
+        setState(() => _sceneMessage =
+            '3D scene cancelled \u2014 nothing was changed.');
+      }
+      return 'cancelled';
+    } on SceneException catch (e) {
+      // A named refusal or failure: the panel's line and
+      // the sheet both carry its plain words; nothing was
+      // added to the timeline.
+      if (mounted) setState(() => _sceneMessage = e.message);
+      return e.message;
+    } catch (e) {
+      // Anything else the service throws is still
+      // reported in words, never swallowed.
+      if (mounted) setState(() => _sceneMessage = '$e');
+      return '$e';
+    } finally {
+      // The bake is over either way: the button wakes.
+      if (mounted) setState(() => _sceneBusy = false);
+    }
+  }
+
   // The Filters panel's "Save this frame as a photo" flow
   // (wave 58): render the selected clip's current frame —
   // canvas-fitted, graded with the project's look at the
@@ -3753,6 +4520,215 @@ class _HomeScreenState extends State<HomeScreen> {
   // moves, so the panel retires the list instead of offering
   // to trim to moments that no longer line up.
   String _momentKeyFor(Clip clip) => _silenceKeyFor(clip);
+
+  // The Perfect Cuts flow (wave 75): opens the review sheet
+  // over the Audio panel for the selected clip. The evidence
+  // is gathered here: the sheet runs the silence scan itself
+  // (through the screen's listener seam), and the clip's
+  // caption transcript is read from the project's own
+  // caption lines standing inside the clip's window —
+  // converted to window-relative segments by the review's
+  // pure reader. No captions standing in the window (or
+  // captions switched off) hands the sheet a null
+  // transcript: it then says plainly that repetitions and
+  // unfinished tries need captions, and its Make auto
+  // captions answer reopens THIS flow as the Auto Captions
+  // sheet — the route, never a silent skip.
+  Future<void> _openPerfectCuts() async {
+    // The clip to review (the panel only shows the button
+    // when one is selected and eligible, but stay safe).
+    final selected = _state.selectedClip;
+    if (selected == null) return;
+    // Where the clip's window stands on the timeline: the
+    // caption lines speak timeline seconds, the review
+    // speaks window seconds (the Auto Captions reader).
+    final timelineStart = clipTimelineStart(_state.project, selected);
+    if (timelineStart == null) return;
+    // The transcript: the worded caption lines standing
+    // inside this clip's window, as timed segments — or
+    // null when there are none to read.
+    final captions = _state.project.captions;
+    final segments = captions.enabled
+        ? transcriptSegmentsInWindow(
+            lines: captions.lines,
+            windowStart: timelineStart,
+            windowLength: selected.trimLength,
+          )
+        : const <RecognizedSegment>[];
+    // The sheet itself: it owns the review — the scan, the
+    // threshold, the ticks, the before/after — and applies
+    // through the state's own hand. Drag-to-dismiss is off
+    // while a scan could be running (the Auto Captions
+    // sheet's lesson): the sheet rests through its own
+    // buttons.
+    final answer = await showModalBottomSheet<Object>(
+      context: context,
+      isScrollControlled: true,
+      enableDrag: false,
+      builder: (sheetContext) => PerfectCutsSheet(
+        clipName: selected.fileName,
+        sourcePath: selected.sourcePath,
+        windowStart: selected.trimStart,
+        windowLength: selected.trimLength,
+        silenceFinder: _silenceFinder,
+        transcriptSegments: segments.isEmpty ? null : segments,
+        onApply: (removals) =>
+            _state.applyPerfectCuts(selected.id, removals),
+      ),
+    );
+    // The screen may be gone by now.
+    if (!mounted) return;
+    // The captions route: the sheet closed asking for
+    // captions — open the Auto Captions sheet, whose own
+    // flow takes it from there.
+    if (answer == perfectCutsMakeCaptions) {
+      await _openAutoCaptions();
+      return;
+    }
+    // A landed apply answers its counts: the section's
+    // outcome line carries them, in the Cut Silences
+    // words' shape.
+    if (answer is ({int cut, int tooSmall})) {
+      setState(() {
+        final cutPart = answer.cut == 0
+            ? 'Nothing cut'
+            : 'Cut ${answer.cut} suggested '
+                'cut${answer.cut == 1 ? '' : 's'}';
+        _perfectCutsMessage = answer.tooSmall == 0
+            ? cutPart
+            : '$cutPart · ${answer.tooSmall} piece'
+                '${answer.tooSmall == 1 ? '' : 's'} too small to '
+                'cut, left as is';
+      });
+    }
+  }
+
+  // The Auto SFX flow (wave 76): opens the review sheet
+  // over the Audio panel for the WHOLE project. The
+  // evidence is gathered here: the clip boundaries off
+  // the timeline, the caption transcript read from the
+  // project's own caption lines over the whole timeline
+  // (the Perfect Cuts reader with its window opened to
+  // the project — no captions hands the sheet a null
+  // transcript, and its Make auto captions answer
+  // reopens THIS flow as the Auto Captions sheet), and
+  // the list of clips the sheet may listen to for loud
+  // moments — only clips the listening gates pass
+  // (sound, plain 1x speed, no speed curve, not
+  // backwards: a measured second must be a timeline
+  // second). Clips with sound that the gates skip are
+  // counted and handed in, so the sheet can say how
+  // many were not listened to instead of passing over
+  // them.
+  Future<void> _openAutoSfx() async {
+    // The project as it stands: every input below is
+    // read from this one snapshot.
+    final project = _state.project;
+    // The boundaries: every non-ignored clip after the
+    // first, by where it starts on the timeline (an
+    // ignored clip has no start and makes no cut).
+    final boundaries = <AutoSfxBoundary>[];
+    // The listening list, and the count of sounding
+    // clips the gates skip.
+    final loudnessAsks = <AutoSfxLoudnessAsk>[];
+    var skippedLoudClips = 0;
+    for (final clip in project.clips) {
+      // Ignored clips are out of the export: no cut, no
+      // listening.
+      if (clip.ignored) continue;
+      // Where this clip's window stands on the timeline.
+      final timelineStart = clipTimelineStart(project, clip);
+      if (timelineStart == null) continue;
+      // A clip standing after the project's start makes
+      // a boundary at its start.
+      if (timelineStart > Duration.zero) {
+        boundaries.add(
+          AutoSfxBoundary(
+            timelineStart: timelineStart,
+            clipName: clip.fileName,
+          ),
+        );
+      }
+      // A clip with no sound has no loud moment to find
+      // (and is not a gate skip — there is nothing to
+      // listen to).
+      if (!clip.hasAudio) continue;
+      // The listening gates: the measured seconds must
+      // map onto the timeline one for one.
+      if (clip.speed != 1.0 ||
+          clip.speedCurve != SpeedCurve.none ||
+          clip.reversed) {
+        skippedLoudClips++;
+        continue;
+      }
+      loudnessAsks.add(
+        AutoSfxLoudnessAsk(
+          clipName: clip.fileName,
+          sourcePath: clip.sourcePath,
+          windowStart: clip.trimStart,
+          windowLength: clip.trimLength,
+          timelineStart: timelineStart,
+        ),
+      );
+    }
+    // The transcript: the worded caption lines over the
+    // whole timeline, as timed segments — or null when
+    // there are none to read.
+    final captions = project.captions;
+    final segments = captions.enabled
+        ? transcriptSegmentsInWindow(
+            lines: captions.lines,
+            windowStart: Duration.zero,
+            windowLength: project.totalDuration,
+          )
+        : const <RecognizedSegment>[];
+    // The sheet itself: it owns the review — the
+    // listening, the list, the ticks, the making — and
+    // places through the state's own hand. Drag-to-
+    // dismiss is off while listening or making could be
+    // running (the Perfect Cuts sheet's lesson).
+    final answer = await showModalBottomSheet<Object>(
+      context: context,
+      isScrollControlled: true,
+      enableDrag: false,
+      builder: (sheetContext) => AutoSfxSheet(
+        totalDuration: project.totalDuration,
+        boundaries: boundaries,
+        transcriptSegments: segments.isEmpty ? null : segments,
+        loudnessAsks: loudnessAsks,
+        skippedLoudClips: skippedLoudClips,
+        existingSoundStarts: [
+          for (final sound in project.sounds) sound.at,
+        ],
+        momentFinder: _momentFinder,
+        sfxService: _sfxService,
+        onPlace: (entries) => _state.addSounds(entries),
+      ),
+    );
+    // The screen may be gone by now.
+    if (!mounted) return;
+    // The captions route: the sheet closed asking for
+    // captions — open the Auto Captions sheet, whose own
+    // flow takes it from there.
+    if (answer == autoSfxMakeCaptions) {
+      await _openAutoCaptions();
+      return;
+    }
+    // A landed placement answers its counts: the
+    // section's outcome line carries them.
+    if (answer is ({int placed, int failed})) {
+      setState(() {
+        final placedPart = answer.placed == 0
+            ? 'No sounds were placed'
+            : 'Placed ${answer.placed} '
+                'sound${answer.placed == 1 ? '' : 's'}';
+        _autoSfxMessage = answer.failed == 0
+            ? placedPart
+            : '$placedPart · ${answer.failed} '
+                'could not be made';
+      });
+    }
+  }
 
   // The Loud moments "Find loud moments" flow: measure the
   // selected clip's used window second by second, then pick
@@ -5010,6 +5986,20 @@ class _HomeScreenState extends State<HomeScreen> {
         // width (Wave R1).
         title: const Text('Cutroom'),
         actions: [
+          // Ask (wave 77): the quick-commands panel — type
+          // the job in plain words and Ask opens the real
+          // tool for it. An icon button, so the bar keeps
+          // its shape on narrow phones (the Export pill
+          // beside it keeps the bar's one loud action).
+          IconButton(
+            // A key so tests can address the very button.
+            key: const ValueKey<String>('header-ask'),
+            icon: const Icon(Icons.question_answer_outlined),
+            tooltip: 'Ask',
+            onPressed: _exporting || _importing
+                ? null
+                : () => unawaited(_openAsk()),
+          ),
           // Export, always visible at the top-right (checklist
           // item 70 — CapCut keeps it there too): the same action
           // as the tool line's Export tool, opening the Export
@@ -6409,6 +7399,104 @@ class _HomeScreenState extends State<HomeScreen> {
             if (_layoutMessage.isNotEmpty) ...[
               const SizedBox(height: 4),
               Text(_layoutMessage),
+            ],
+            const SizedBox(height: 12),
+            // Person Cutout (wave 73): the person in this
+            // clip is kept and the background behind them is
+            // replaced — the scene blurred, one flat colour,
+            // or another photo — read on the phone itself by
+            // ML Kit, nothing uploaded. Unlike Layout above,
+            // the bake does NOT take this clip's place: its
+            // result is a NEW clip landed right after this
+            // one (one undo step), made from this clip's used
+            // window only. The button opens the setup sheet
+            // (the background choice, the limits for this
+            // window, the live progress and Cancel); the
+            // outcome line stands under the button, in the
+            // Layout habit. Offered on an ignored clip too,
+            // like the rows above: the bake is about the
+            // clip's file, not its place in the export.
+            OutlinedButton.icon(
+              // A key so tests can address this button
+              // directly.
+              key: const ValueKey<String>('trim-cutout'),
+              onPressed: _cutoutBusy ? null : _openCutoutSheet,
+              icon: const Icon(Icons.content_cut),
+              label: const Text('Person Cutout\u2026'),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Keep the person, replace the background: the '
+              'scene blurred, one colour, or another photo. '
+              'A new clip is added; this clip is not changed.',
+              style: TextStyle(fontSize: 12),
+            ),
+            // While a bake runs, its progress line stands
+            // here (the button above is disabled meanwhile;
+            // the sheet itself carries the live progress).
+            if (_cutoutBusy) ...[
+              const SizedBox(height: 4),
+              const Text('Making the cutout\u2026'),
+            ],
+            // The last bake's outcome, in plain words: the
+            // made line, the cancelled line, or the
+            // refusal/failure's own words.
+            if (_cutoutMessage.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                _cutoutMessage,
+                key: const ValueKey<String>('trim-cutout-message'),
+              ),
+            ],
+            const SizedBox(height: 12),
+            // 3D Photo Scene (wave 79): this clip's first
+            // frame becomes a short film of its own — a
+            // camera moving over the picture (presets or
+            // the user's own keyframe views), with the
+            // Person Cutout's layers travelling at
+            // different rates when a person stands in the
+            // frame, animated light, and a colour look.
+            // Like the Cutout above, the bake does NOT
+            // take this clip's place: its result is a NEW
+            // clip landed right after this one (one undo
+            // step), over this clip's used window's length.
+            // The button opens the setup sheet (the camera,
+            // the depth, the light, the limits for this
+            // window, the live progress and Cancel); the
+            // outcome line stands under the button, in the
+            // Cutout habit.
+            OutlinedButton.icon(
+              // A key so tests can address this button
+              // directly.
+              key: const ValueKey<String>('trim-scene'),
+              onPressed: _sceneBusy ? null : _openSceneSheet,
+              icon: const Icon(Icons.view_in_ar),
+              label: const Text('3D Photo Scene\u2026'),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Film this clip\u2019s first frame: a moving '
+              'camera, depth when a person stands in it, '
+              'light and a colour look. A new clip is '
+              'added; this clip is not changed.',
+              style: TextStyle(fontSize: 12),
+            ),
+            // While a bake runs, its progress line stands
+            // here (the button above is disabled meanwhile;
+            // the sheet itself carries the live progress).
+            if (_sceneBusy) ...[
+              const SizedBox(height: 4),
+              const Text('Making the scene\u2026'),
+            ],
+            // The last bake's outcome, in plain words: the
+            // made line, the cancelled line, or the
+            // refusal/failure's own words.
+            if (_sceneMessage.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                _sceneMessage,
+                key: const ValueKey<String>('trim-scene-message'),
+              ),
             ],
             // Export this clip (wave 14): the one clip rendered on
             // its own — its trim, speed, effect and Voice Fix
@@ -8943,6 +10031,183 @@ class _HomeScreenState extends State<HomeScreen> {
     return (path: path, name: file.name);
   }
 
+  // The Ask flow (wave 77): the quick-commands sheet
+  // over the editor. The sheet matches the typed job
+  // against the fixed command set (models/
+  // ask_commands.dart) and shows the picked tool in
+  // words before anything runs; its "Do it" answers
+  // with the intent, and the dispatch below opens the
+  // very flow that tool's own button opens — Ask adds
+  // the routing, never a second implementation, and
+  // never skips a tool's own confirmation.
+  //
+  // Two commands cannot run inside a project —
+  // PlayCut and the Teleprompter are Home doors that
+  // START projects — so the sheet marks them with
+  // their reason instead of offering a dead "Do it".
+  Future<void> _openAsk() async {
+    // The sheet's answer: the intent its "Do it"
+    // chose, or null every other way out.
+    final intent = await showModalBottomSheet<AskIntent>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => AskSheet(
+        // The whole set stands in the list; the
+        // reasons below carry the two Home doors.
+        commands: askCommands,
+        // The common jobs as one-tap chips.
+        chipIntents: const [
+          AskIntent.perfectCuts,
+          AskIntent.autoCaptions,
+          AskIntent.cutSilences,
+          AskIntent.autoSfx,
+          AskIntent.postGenerator,
+          AskIntent.personCutout,
+          AskIntent.export,
+          AskIntent.volume,
+        ],
+        // Undo and Redo run in place (see below).
+        onRunInPlace: _runAskInPlace,
+        unavailableReasons: const {
+          AskIntent.clipper: 'PlayCut is a Home door '
+              '\u2014 it starts a new project from a '
+              'link. Back out to Home and tap the '
+              'PlayCut card.',
+          AskIntent.teleprompter: 'The Teleprompter is '
+              'a Home door \u2014 it records a new '
+              'project. Back out to Home and tap the '
+              'Teleprompter card.',
+        },
+      ),
+    );
+    // Closed without a choice, or the screen is gone:
+    // nothing to route.
+    if (intent == null || !mounted) return;
+    await _dispatchAskIntent(intent);
+  }
+
+  // Ask's in-place commands (wave 77): Undo and Redo
+  // have no screen to open, so the sheet runs them
+  // through this hand against the editor's real state
+  // and stands the outcome as its status line. Every
+  // other intent is a navigation and never arrives
+  // here (the sheet pops with it instead).
+  Future<String> _runAskInPlace(AskIntent intent) async {
+    switch (intent) {
+      case AskIntent.undo:
+        // Nothing stands to take back: say so, change
+        // nothing.
+        if (!_state.canUndo) {
+          return 'Nothing to undo yet \u2014 no change '
+              'stands to take back.';
+        }
+        _state.undo();
+        return 'Undone \u2014 the last change is '
+            'reversed. Ask for Redo to put it back.';
+      case AskIntent.redo:
+        // Nothing was taken back: say so.
+        if (!_state.canRedo) {
+          return 'Nothing to redo \u2014 Undo has not '
+              'taken anything back.';
+        }
+        _state.redo();
+        return 'Redone \u2014 the change is back in '
+            'place.';
+      default:
+        // Unreachable by the sheet's contract; the
+        // honest sentence if it ever happens.
+        return 'That job opens its tool \u2014 tap Do '
+            'it and Ask will take you there.';
+    }
+  }
+
+  // Routes one chosen Ask intent into its real flow —
+  // the same methods the tools' own buttons call.
+  // Shared by the editor's Ask sheet and by an intent
+  // that rode in from Home (see initState). Flows
+  // that would refuse silently from here (Perfect
+  // Cuts and Person Cutout with no clip selected, an
+  // export with nothing to export) speak their
+  // refusal as a snackbar instead, so an Ask tap is
+  // always answered in words.
+  Future<void> _dispatchAskIntent(AskIntent intent) async {
+    switch (intent) {
+      case AskIntent.perfectCuts:
+        // The review needs its clip (its own button
+        // only stands when one is selected).
+        if (_state.selectedClip == null) {
+          _askRefusal('Select a clip on the timeline '
+              'first \u2014 Perfect Cuts reviews the '
+              'selected clip.');
+          return;
+        }
+        await _openPerfectCuts();
+      case AskIntent.cutSilences:
+      case AskIntent.volume:
+      case AskIntent.music:
+        // All three live in the Audio panel: Cut
+        // Silences' list, the volume slider and Add
+        // music stand there together.
+        if (_openPanel != _ToolPanel.audio) {
+          _togglePanel(_ToolPanel.audio);
+        }
+      case AskIntent.autoCaptions:
+        await _openAutoCaptions();
+      case AskIntent.editCaptions:
+        // The Captions panel, the tool line's own
+        // route.
+        if (_openPanel != _ToolPanel.captions) {
+          _togglePanel(_ToolPanel.captions);
+        }
+      case AskIntent.autoSfx:
+        await _openAutoSfx();
+      case AskIntent.sfxLibrary:
+        await _openSfxLibrary();
+      case AskIntent.postGenerator:
+        await _openPostGenerator();
+      case AskIntent.personCutout:
+        // The bake needs its clip, like Perfect Cuts.
+        if (_state.selectedClip == null) {
+          _askRefusal('Select a clip on the timeline '
+              'first \u2014 Person Cutout works on the '
+              'selected clip.');
+          return;
+        }
+        await _openCutoutSheet();
+      case AskIntent.export:
+        // Nothing on the timeline: the header Export
+        // button is greyed for the same reason; Ask
+        // says it in words.
+        if (_state.project.isEmpty) {
+          _askRefusal('Add a clip first \u2014 there '
+              'is nothing to export yet.');
+          return;
+        }
+        await _export();
+      case AskIntent.undo:
+      case AskIntent.redo:
+        // In-place commands: the sheet runs them
+        // itself (see _runAskInPlace); they never
+        // arrive here.
+        return;
+      case AskIntent.clipper:
+      case AskIntent.teleprompter:
+        // Home doors: the editor's sheet marks them
+        // with their reason, so they never arrive
+        // here either.
+        return;
+    }
+  }
+
+  // An Ask refusal, spoken where the user stands: the
+  // plain-words snackbar the app's other refusals use.
+  void _askRefusal(String words) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(words)),
+    );
+  }
+
   // The Sound effects library flow (wave 70): opens the
   // library sheet over the Audio panel. The sheet owns the
   // browsing — categories, search, previews, My Sounds — and
@@ -8972,6 +10237,53 @@ class _HomeScreenState extends State<HomeScreen> {
           at: playhead,
           duration: duration,
         ),
+      ),
+    );
+  }
+
+  // Opens the Animated Stickers studio (wave 78) as a modal
+  // sheet over the editor — a guest handed everything it
+  // needs (the _openSfxLibrary pattern): the sticker
+  // service, the playhead moment (where a new sticker
+  // lands), the project's length and frame shape, the
+  // current placements, and the three state callbacks.
+  // Each callback is exactly one undo step in the state;
+  // the sheet mirrors the placements itself, so it never
+  // needs this screen to rebuild it.
+  Future<void> _openAnimatedStickers() async {
+    // The moment a new sticker will land at, and the
+    // project's shape for the stage, read as the sheet
+    // opens.
+    final playhead = _sfxPlayhead();
+    final size = _state.project.canvasSize();
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) => AnimatedStickerSheet(
+        service: _animatedStickerService,
+        playhead: playhead,
+        projectDuration: _state.project.totalDuration,
+        frameAspect: size.height == 0 ? 1 : size.width / size.height,
+        stickers: _state.project.animatedStickers,
+        onAdd: ({
+          required spec,
+          required placedPath,
+          required position,
+          required freeX,
+          required freeY,
+          required sizePercent,
+        }) =>
+            _state.addAnimatedSticker(
+          spec: spec,
+          renderPath: placedPath,
+          at: playhead,
+          position: position,
+          freeX: freeX,
+          freeY: freeY,
+          sizePercent: sizePercent,
+        ),
+        onUpdate: _state.updateAnimatedSticker,
+        onRemove: _state.removeAnimatedSticker,
       ),
     );
   }
@@ -9331,6 +10643,48 @@ class _HomeScreenState extends State<HomeScreen> {
                     ? () => _state.setSticker(const StickerSettings())
                     : null,
                 child: const Text('Remove sticker'),
+              ),
+            ),
+            // Animated stickers (wave 78) — a SEPARATE thing
+            // from the one still sticker above: short looping
+            // animations the app draws itself (the user's own
+            // words in an animated style, or one of the drawn
+            // shelf graphics), placed on the timeline at a
+            // moment each, as many as the video wants. The
+            // studio opens as a sheet (the sheets' rule); the
+            // line under the heading says how many are placed,
+            // so the panel tells the truth at a glance.
+            const SizedBox(height: 10),
+            // The section label.
+            const Text(
+              'Animated stickers',
+              style: TextStyle(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 6),
+            // What they are, in one line.
+            const Text(
+              'Your own words, animated — or a drawn picture '
+              'from the shelf. Made by the app itself, placed '
+              'where you want, for as long as you want.',
+            ),
+            const SizedBox(height: 6),
+            // How many sit on this video right now.
+            Text(
+              _state.project.animatedStickers.isEmpty
+                  ? 'None placed yet.'
+                  : '${_state.project.animatedStickers.length} '
+                      'placed on this video.',
+              style: const TextStyle(fontSize: 12),
+            ),
+            const SizedBox(height: 6),
+            // The studio's door.
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                key: const ValueKey<String>('sticker-animated-open'),
+                onPressed: () => _openAnimatedStickers(),
+                icon: const Icon(Icons.animation, size: 18),
+                label: const Text('Open the sticker studio'),
               ),
             ),
             // My logo — the brand kit's logo, placed on this
@@ -10654,6 +12008,38 @@ class _HomeScreenState extends State<HomeScreen> {
             // The section's live part: the gate messages, the
             // Find button, the found list and the outcome line.
             _buildCutSilencesBody(),
+            // Perfect Cuts (wave 75): the review that reads
+            // the SELECTED clip whole — its pauses (the scan
+            // above, at a threshold the user picks), its
+            // repeated lines and its unfinished tries (both
+            // from the clip's captions) — and suggests the
+            // cuts in one list, in its own sheet. Like every
+            // auto feature here, it only proposes: nothing is
+            // cut until the user checks the list and taps
+            // Apply in the sheet, and the cuts land as
+            // ignored pieces (one undo step), never deletes.
+            const SizedBox(height: 12),
+            const Text(
+              'Perfect Cuts',
+              style: TextStyle(fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            // The scope in plain words: what it reads, what
+            // it suggests, and the promise that the review
+            // alone changes nothing.
+            const Text(
+              'Reviews the clip as trimmed, at plain speed: '
+              'long pauses, lines said twice, and tries '
+              'given up halfway (the last two are found from '
+              'the clip\u2019s captions). The review only '
+              'suggests — nothing is cut until you confirm '
+              'the list.',
+            ),
+            const SizedBox(height: 8),
+            // The section's live part: the gate messages,
+            // the Review button that opens the sheet, and
+            // the last outcome line.
+            _buildPerfectCutsBody(),
             // Loud moments (wave 64): Cut Silences' mirror
             // image. Where that section hunts the QUIET
             // stretches, this one hunts the LOUD ones — the
@@ -10737,6 +12123,33 @@ class _HomeScreenState extends State<HomeScreen> {
               icon: const Icon(Icons.library_music),
               label: const Text('Browse sound effects'),
             ),
+            const SizedBox(height: 8),
+            // Auto-place (wave 76): the review that reads
+            // the whole project — its cuts, its captions,
+            // its loud moments — and suggests sounds for
+            // the moments that earn them, placed only on
+            // the user's Apply, all in one undo step. It
+            // needs a timeline to read: with no clip
+            // standing, a plain line says so instead of a
+            // button that would open an empty review.
+            if (_state.project.clips.any((clip) => !clip.ignored))
+              OutlinedButton.icon(
+                key: const ValueKey<String>('audio-auto-sfx-open'),
+                onPressed: _openAutoSfx,
+                icon: const Icon(Icons.auto_awesome),
+                label: const Text('Auto-place sounds'),
+              )
+            else
+              const Text(
+                'Add a clip first — auto-placement reads '
+                'your timeline to suggest sounds.',
+              ),
+            // The last placement's outcome line, when one
+            // has landed.
+            if (_autoSfxMessage.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(_autoSfxMessage),
+            ],
             // The section's live part: the placed list.
             _buildSfxBody(),
           ],
@@ -11342,6 +12755,82 @@ class _HomeScreenState extends State<HomeScreen> {
     ];
   }
 
+  // The Perfect Cuts section's live part (see the section
+  // header in the Audio panel): which clip it works on, why
+  // it cannot run when it cannot (the Cut Silences gates,
+  // worded for this section, plus the backwards gate the
+  // Auto Captions sheet keeps — the review's word evidence
+  // assumes speech running forwards), the Review button
+  // that opens the sheet, and the last outcome line.
+  Widget _buildPerfectCutsBody() {
+    // The clip the section would work on.
+    final selected = _state.selectedClip;
+    // No selection: say so instead of showing a dead button.
+    if (selected == null) {
+      return const Text('Select a clip on the timeline first.');
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // Which clip the review belongs to.
+        Text(
+          'Selected clip: ${selected.fileName}',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        const SizedBox(height: 4),
+        // The gates, in the order a user would meet them —
+        // the Cut Silences family, for the same reasons:
+        // an ignored clip is out of the export already, a
+        // silent clip has nothing to hear, a backwards
+        // clip's speech runs the wrong way for the word
+        // checks, a sped-up clip is refused because the
+        // review's ranges are source-time positions mapped
+        // only at plain 1x speed, and a frozen ending
+        // stands outside the window the review reads
+        // (EditorState.applyPerfectCuts backstops it).
+        if (selected.ignored)
+          const Text(
+            'This clip is ignored — restore it in the Trim panel '
+            'before reviewing it.',
+          )
+        else if (!selected.hasAudio)
+          const Text('This clip has no sound to review.')
+        else if (selected.reversed)
+          const Text(
+            'This clip plays backwards — turn Play backwards '
+            'off in the Trim panel before reviewing it.',
+          )
+        else if (selected.speed != 1.0 ||
+            selected.speedCurve != SpeedCurve.none)
+          // Worded for this section, like Loud Moments'
+          // gates: the panel's sections never share a
+          // gate line, so each refusal names its own door.
+          const Text('Set the clip to plain 1x speed to review it.')
+        else if (selected.freezeDuration > Duration.zero)
+          const Text(
+            'This clip\u2019s ending is frozen — take the '
+            'freeze off in the Trim panel before reviewing '
+            'it.',
+          )
+        else
+          // Review: open the sheet (the review itself —
+          // scan, list, ticks, Apply — lives there).
+          OutlinedButton.icon(
+            key: const ValueKey<String>('perfect-cuts-open'),
+            onPressed: _openPerfectCuts,
+            icon: const Icon(Icons.auto_fix_high),
+            label: const Text('Review this clip'),
+          ),
+        // The last outcome line, when an apply has landed.
+        if (_perfectCutsMessage.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(_perfectCutsMessage),
+        ],
+      ],
+    );
+  }
+
   // The Loud moments section's live part (see the section
   // header in the Audio panel): which clip it works on, why it
   // cannot run when it cannot (no selection / an ignored clip
@@ -11872,6 +13361,29 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
               ],
+              const SizedBox(height: 12),
+              // Post Generator (wave 74): the Post to TikTok
+              // button's companion — a ready-to-post pack
+              // (picture card, post words, hashtags) built
+              // from this video's own title and captions,
+              // edited and saved/shared from its sheet (see
+              // _openPostGenerator). It stands whenever an
+              // export does, captions or not: without
+              // captions the pack works from the title alone
+              // and says so.
+              SizedBox(
+                height: 56,
+                child: ElevatedButton.icon(
+                  // A key so tests can address this button.
+                  key: const ValueKey<String>('post-generator-open'),
+                  onPressed: _openPostGenerator,
+                  icon: const Icon(Icons.post_add_outlined, size: 28),
+                  label: const Text(
+                    'Post Generator',
+                    style: TextStyle(fontSize: 20),
+                  ),
+                ),
+              ),
             ],
             // The Presets row (wave 27): named export presets —
             // the three built-ins first, then the user's own,
