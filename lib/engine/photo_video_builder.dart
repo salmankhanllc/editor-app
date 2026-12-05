@@ -25,7 +25,10 @@
 // (ffmpeg_command_builder.dart's _effectChain), applied here
 // to the canvas-sized still; Zoom out is that growth run
 // backwards (the still starts at 130% and settles to 100%
-// behind the same fixed crop, so the window over the picture
+// behind the same centred crop — its corner spelled from
+// t and the canvas alone, never crop's setup-latched
+// defaults, so the window stays centred at every moment
+// (see _centredZoomCrop) — and the window over the picture
 // widens — the crop window growing, composed through the
 // scale because ffmpeg's crop filter fixes its w/h when the
 // graph is configured: 't' is refused in those expressions,
@@ -130,6 +133,50 @@ class PhotoVideoCommandBuilder {
   static String _seconds(Duration d) =>
       (d.inMilliseconds / 1000).toStringAsFixed(3);
 
+  // Formats a plain number for an ffmpeg expression: at
+  // most six decimals, padding zeros stripped, never "-0"
+  // — the scene builder's sceneNumber habit, so float dust
+  // never reaches a command.
+  static String _plain(double value) {
+    // The fixed-decimal text.
+    var text = value.toStringAsFixed(6);
+    if (text.contains('.')) {
+      text = text.replaceAll(RegExp(r'0+$'), '');
+      if (text.endsWith('.')) text = text.substring(0, text.length - 1);
+    }
+    // A value that rounded to zero prints "0".
+    if (text == '-0') return '0';
+    return text;
+  }
+
+  // The centred window over one of the animated zoom
+  // scales: the crop that brings the grown (Zoom in) or
+  // shrinking (Zoom out) still back to exactly the canvas,
+  // centred on the picture's middle at every moment.
+  // [zoom] is the scale's growth expression over t. The
+  // corner is spelled from t and the canvas alone —
+  // centre*(canvas*zoom) - canvas/2 — never left to crop's
+  // defaults: those read crop's iw/ih ONCE when the graph
+  // is configured (with the canvas size itself), so a
+  // default corner froze at the first frame's geometry
+  // and Zoom in anchored at the scaled frame's top-left,
+  // the picture drifting toward the bottom-right as it
+  // grew (measured on the real binary: a centre marker
+  // wandered +46/+26 px over a 320x180 render). This is
+  // the wave-79 scene camera's proven spelling, shared by
+  // both zoom directions here.
+  String _centredZoomCrop(
+    String zoom,
+    ({int width, int height}) canvasSize,
+  ) {
+    // The canvas size as the graph speaks it.
+    final w = canvasSize.width;
+    final h = canvasSize.height;
+    return 'crop=$w:$h'
+        ":x='0.5*$w*($zoom)-${_plain(w / 2)}'"
+        ":y='0.5*$h*($zoom)-${_plain(h / 2)}',setsar=1";
+  }
+
   // Builds the full ffmpeg argument list for rendering the
   // photo at [photoPath] as a silent MP4 of [length] at
   // [outputPath], on the [canvasSize] frame, with [movement].
@@ -146,9 +193,10 @@ class PhotoVideoCommandBuilder {
     // The video chain: the photo first fitted to the canvas
     // whole-frame (cover-scale + centre-crop, square pixels) —
     // then, for Slow Zoom, the animated growth over the span
-    // and the fixed centre crop back to the canvas (the clip
-    // Slow Zoom's exact maths) — then the shared frame rate and
-    // pixel format every export in the app ends with.
+    // and the centred crop back to the canvas (the clip
+    // Slow Zoom's exact maths; the crop's corner spelled
+    // from t — see _centredZoomCrop) — then the shared frame
+    // rate and pixel format every export in the app ends with.
     final chain = StringBuffer(
       '[0:v]scale=${canvasSize.width}:${canvasSize.height}'
       ':force_original_aspect_ratio=increase'
@@ -158,18 +206,19 @@ class PhotoVideoCommandBuilder {
       chain.write(
         ",scale=w='iw*(1+0.3*t/$span)':h='ih*(1+0.3*t/$span)'"
         ':eval=frame'
-        ',crop=${canvasSize.width}:${canvasSize.height},setsar=1',
+        ',${_centredZoomCrop('1+0.3*t/$span', canvasSize)}',
       );
     } else if (movement == PhotoVideoMovement.zoomOut) {
       // Zoom out: Zoom in's growth run backwards — the scale
       // factor starts at 1.3 and falls to 1.0 over the span,
-      // behind the same fixed centre crop, so the window the
+      // behind the same centred crop (its corner spelled
+      // from t — see _centredZoomCrop), so the window the
       // crop cuts out of the picture grows from 1/1.3 of the
       // photo to the whole photo.
       chain.write(
         ",scale=w='iw*(1.3-0.3*t/$span)':h='ih*(1.3-0.3*t/$span)'"
         ':eval=frame'
-        ',crop=${canvasSize.width}:${canvasSize.height},setsar=1',
+        ',${_centredZoomCrop('1.3-0.3*t/$span', canvasSize)}',
       );
     } else if (movement != PhotoVideoMovement.still) {
       // A pan: the still is first grown to 130% (the same
