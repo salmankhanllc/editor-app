@@ -92,6 +92,8 @@ import '../engine/frame_save_service.dart';
 import '../engine/cutout_service.dart';
 import '../engine/scene_service.dart';
 import '../engine/direct_clip_service.dart';
+import '../engine/direct_clip_session.dart';
+import '../models/direct_clip.dart';
 import '../models/scene_settings.dart';
 import '../engine/layout_service.dart';
 import '../engine/media_probe.dart';
@@ -284,6 +286,7 @@ class HomeScreen extends StatefulWidget {
     this.cutoutImagePicker,
     this.sceneService,
     this.directClipService,
+    this.directClipSessionStore,
     this.scopeService,
     this.lutStore,
     this.runner,
@@ -405,6 +408,11 @@ class HomeScreen extends StatefulWidget {
   // without a real render. Null = the real service is
   // created.
   final DirectClipService? directClipService;
+
+  // Optional Direct Clips session store (wave 82): the
+  // Make Clips sheet's on-disk memory. Null = the real
+  // app-files store is created.
+  final DirectClipSessionStore? directClipSessionStore;
 
   // Optional scope renderer for the Filters panel's Scopes section
   // (wave 22). The app uses the platform default (built over the
@@ -858,6 +866,12 @@ class _HomeScreenState extends State<HomeScreen> {
             recognizer: _captionRecognizer,
             layoutService: _layoutService,
           );
+
+  // The Make Clips sheet's session store (wave 82): the
+  // one handed in, or the real app-files store.
+  late final DirectClipSessionStore _directClipSessionStore =
+      widget.directClipSessionStore ??
+          createDefaultDirectClipSessionStore();
 
   // Scope renderer for the Filters panel's Scopes section: the one
   // handed in (tests) when there is one, otherwise the platform
@@ -4245,6 +4259,28 @@ class _HomeScreenState extends State<HomeScreen> {
     // How many clips this visit added — the outcome
     // line's count when the sheet closes.
     var added = 0;
+    // The made files already landed by THIS visit
+    // (wave 82): a clip lands the moment it is made,
+    // and its later "Add to project" tap must not land
+    // a second copy of the same file.
+    final landed = <String>{};
+    // Lands one made clip in the timeline: a fresh clip
+    // over the made file — its whole file IS its used
+    // window — inserted right after the original, one
+    // undo step (the Scene bake's landing).
+    void landMade(MadeClip made) {
+      if (!landed.add(made.filePath)) return;
+      final newClip = _state.makeClip(
+        sourcePath: made.filePath,
+        fileName: made.filePath.split('/').last,
+        sourceDuration: made.duration,
+        sourceWidth: made.width,
+        sourceHeight: made.height,
+      );
+      _state.insertClipAfter(selected.id, newClip);
+      added++;
+    }
+
     try {
       // Drag-to-dismiss is OFF, like the Scene sheet: a
       // render in flight must not be dismissible by
@@ -4268,22 +4304,20 @@ class _HomeScreenState extends State<HomeScreen> {
               'new clip right after this one; this clip '
               'is not changed.',
           service: _directClipService,
+          sessionStore: _directClipSessionStore,
+          // Each finished clip lands in the timeline the
+          // moment it is made (wave 82), not only when
+          // its row is used: an interruption after the
+          // render cannot take a finished clip away.
+          onClipMade: landMade,
           useLabel: 'Add to project',
           closeOnUse: false,
           onUseClip: (made) async {
-            // The landing: a fresh clip over the made
-            // file — its whole file IS its used window —
-            // inserted right after the original, one
-            // undo step (the Scene bake's landing).
-            final newClip = _state.makeClip(
-              sourcePath: made.filePath,
-              fileName: made.filePath.split('/').last,
-              sourceDuration: made.duration,
-              sourceWidth: made.width,
-              sourceHeight: made.height,
-            );
-            _state.insertClipAfter(selected.id, newClip);
-            added++;
+            // Already landed by onClipMade above; this
+            // guard keeps the row's tap from inserting a
+            // duplicate (landMade ignores a file it has
+            // already landed in this visit).
+            landMade(made);
           },
         ),
       );
