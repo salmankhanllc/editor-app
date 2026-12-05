@@ -132,6 +132,7 @@ import 'package:editor/engine/sfx_preview.dart';
 import 'package:editor/engine/animated_sticker_service.dart';
 import 'package:editor/engine/scene_service.dart';
 import 'package:editor/engine/direct_clip_service.dart';
+import 'package:editor/engine/direct_clip_session.dart';
 import 'package:editor/engine/face_finder.dart';
 import 'package:editor/models/direct_clip.dart';
 import 'package:editor/models/scene_settings.dart';
@@ -1050,6 +1051,8 @@ class FakeDirectClipService implements DirectClipService {
     this.hangAnalyse = false,
     this.hangAnalyseCalls = const {},
     this.hangRender = false,
+    this.hangRenderCalls = const {},
+    this.faceCheckFailedStarts = const {},
   }) : _analysisQueue = List.of(analyses ?? const []);
 
   // The folder the dummy grabs and renders are written into.
@@ -1086,6 +1089,17 @@ class FakeDirectClipService implements DirectClipService {
   // is called and then throws DirectClipCancelled.
   final bool hangRender;
 
+  // The 1-based render() call numbers that hang until
+  // cancelCurrentRun(), like [hangRender] but for one
+  // chosen call (wave 82: a batch interrupted AFTER an
+  // earlier clip already landed — the phone-crash shape).
+  final Set<int> hangRenderCalls;
+
+  // The starts of the moments whose made clips report
+  // that their face reading could not run (wave 82: the
+  // sheet's one-line face note stands on this flag).
+  final Set<Duration> faceCheckFailedStarts;
+
   // Every analyse ask, in order: the path, the length
   // and the language.
   final List<(String, Duration, CaptionLanguage)> analyseAsks = [];
@@ -1093,6 +1107,11 @@ class FakeDirectClipService implements DirectClipService {
   // Every frame grab ask, in order: the source path and
   // the moment asked for.
   final List<(String, Duration)> grabAsks = [];
+
+  // Every frame grab's asked long-side cap, in order
+  // (null = no cap asked — the sheet's thumbnail grabs;
+  // the face reading's grabs ask 480, wave 82).
+  final List<int?> grabMaxLongSides = [];
 
   // Every render ask, in order: the moment and the
   // title it was made with.
@@ -1147,9 +1166,11 @@ class FakeDirectClipService implements DirectClipService {
   Future<String> grabFrame({
     required String videoPath,
     required Duration at,
+    int? maxLongSide,
   }) async {
     // Remember the ask for the test's assertions.
     grabAsks.add((videoPath, at));
+    grabMaxLongSides.add(maxLongSide);
     // The dummy frame: a real file holding a real 1x1
     // PNG's bytes — the sheet DECODES the grabbed frame
     // for its rows, so junk bytes would surface as an
@@ -1173,8 +1194,11 @@ class FakeDirectClipService implements DirectClipService {
     // Remember the ask for the test's assertions.
     renderAsks.add((moment, title));
     // The hanging render: completes only through
-    // cancelCurrentRun().
-    if (hangRender) {
+    // cancelCurrentRun() — every ask when [hangRender]
+    // stands, or the numbered asks in [hangRenderCalls]
+    // (wave 82: the second render hanging is how a test
+    // stands where the phone died — after clip 1 landed).
+    if (hangRender || hangRenderCalls.contains(renderAsks.length)) {
       final pending = Completer<MadeClip>();
       _pendingRender = pending;
       return pending.future;
@@ -1186,13 +1210,21 @@ class FakeDirectClipService implements DirectClipService {
         'This moment could not be made (fake).',
       );
     }
-    // Progress completes, like a real render's does.
+    // The real render's stage words, in its order (wave
+    // 82: the sheet's step log is written from these, so
+    // the fake speaks the same stages or the log tests
+    // would prove nothing).
+    onProgress(0.03, 'Looking for a face…');
+    onProgress(0.48, 'Drawing the title and captions…');
+    onProgress(0.58, 'Making the clip…');
     onProgress(1, 'Done');
     // The dummy render: a real file with a few bytes.
     final file = File('${dir.path}/dc_fake_${renderAsks.length}.mp4');
     await file.writeAsBytes(const [1, 2, 3]);
     // The canned facts: the tall frame, the moment's
-    // own length, sound present, the full-frame framing.
+    // own length, sound present, the full-frame framing
+    // — and the face-reader flag for the moments the
+    // test planted it on.
     return MadeClip(
       filePath: file.path,
       title: title,
@@ -1201,6 +1233,7 @@ class FakeDirectClipService implements DirectClipService {
       height: 1920,
       hasAudio: true,
       faceLayout: false,
+      faceCheckFailed: faceCheckFailedStarts.contains(moment.start),
     );
   }
 
@@ -1227,6 +1260,51 @@ class FakeDirectClipService implements DirectClipService {
       pending.completeError(const DirectClipCancelled());
     }
   }
+}
+
+// A DirectClipSessionStore that keeps everything in
+// memory (wave 82): the saved session and the step log
+// stand on the fake where a test can read them back,
+// and a test can SEED either one — a saved session plus
+// a dangling log is exactly the state a reopened sheet
+// must recover from. Every call is recorded.
+class FakeDirectClipSessionStore implements DirectClipSessionStore {
+  FakeDirectClipSessionStore({this.session, List<String>? logLines})
+      : logLines = List.of(logLines ?? const []);
+
+  // The session load() answers (save() replaces it).
+  DirectClipSession? session;
+
+  // The step log's lines, oldest first (startLog()
+  // clears them; appendLog() adds one).
+  final List<String> logLines;
+
+  // How many times each write was asked for.
+  int saveCalls = 0;
+  int startLogCalls = 0;
+
+  @override
+  Future<DirectClipSession?> load() async => session;
+
+  @override
+  Future<void> save(DirectClipSession session) async {
+    saveCalls++;
+    this.session = session;
+  }
+
+  @override
+  Future<void> startLog() async {
+    startLogCalls++;
+    logLines.clear();
+  }
+
+  @override
+  Future<void> appendLog(String line) async {
+    logLines.add(line);
+  }
+
+  @override
+  Future<List<String>> readLog() async => List.of(logLines);
 }
 
 // A FaceFinder that never runs a model (wave 80): it
