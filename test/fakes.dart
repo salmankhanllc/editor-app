@@ -90,16 +90,28 @@
 // sound. FakeMySoundsStore keeps the My Sounds shelf in
 // memory, and FakeSfxPreviewPlayer only records the sheet's
 // play/stop asks on a notifier — no test ever makes a sound.
+//
+// FakePrompterCamera (wave 72) stands in for the phone's
+// camera behind the Teleprompter's seam: its preview is a
+// stand-in panel, its stopRecording answers a canned path
+// (no file is written — the flows that consume it probe
+// through FakeMediaProbe), and open() can be planted to
+// fail with the seam's named reason, so the record flow's
+// every outcome runs without a phone.
 
 import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'package:editor/account/key_value_store.dart';
 import 'package:editor/clipper/clipper_source.dart';
 import 'package:editor/engine/caption_recognizer.dart';
 import 'package:editor/engine/collage_preview_service.dart';
+import 'package:editor/engine/cutout_service.dart';
+import 'package:editor/engine/person_segmenter.dart';
+import 'package:editor/models/cutout_settings.dart';
 import 'package:editor/engine/ffmpeg_runner.dart';
 import 'package:editor/engine/filter_preview_service.dart';
 import 'package:editor/engine/frame_save_service.dart';
@@ -113,8 +125,13 @@ import 'package:editor/engine/noise_floor.dart';
 import 'package:editor/engine/noise_residual.dart';
 import 'package:editor/engine/photo_video_builder.dart';
 import 'package:editor/engine/photo_video_service.dart';
+import 'package:editor/engine/post_image_renderer.dart';
+import 'package:editor/engine/prompter_camera.dart';
 import 'package:editor/engine/sfx_catalogue.dart';
 import 'package:editor/engine/sfx_preview.dart';
+import 'package:editor/engine/animated_sticker_service.dart';
+import 'package:editor/engine/scene_service.dart';
+import 'package:editor/models/scene_settings.dart';
 import 'package:editor/engine/sfx_service.dart';
 import 'package:editor/engine/silence_finder.dart';
 import 'package:editor/engine/sound_analyser.dart';
@@ -122,6 +139,8 @@ import 'package:editor/engine/thumbnail_service.dart';
 import 'package:editor/models/clip.dart';
 import 'package:editor/models/collage.dart';
 import 'package:editor/models/photo_edit.dart';
+import 'package:editor/models/placed_sticker.dart';
+import 'package:editor/models/post_pack.dart';
 import 'package:editor/storage/logo_store.dart';
 import 'package:editor/storage/my_sounds_store.dart';
 import 'package:editor/storage/my_stickers_store.dart';
@@ -321,6 +340,55 @@ class FakeFrameSaveService implements FrameSaveService {
     final file = File(outputPath);
     await file.writeAsBytes(const [1, 2, 3]);
     return file;
+  }
+}
+
+// A PostImageRenderer that never draws (wave 74): it
+// records every card ask and answers the stand-in file it
+// was given — a real file on disk, so the sheet's preview
+// paints it the way it would paint a render — so a widget
+// test can drive the Post Generator's choose → edit →
+// save flow without a real draw. Pass [error] to make the
+// ask fail with that error instead (the sheet's failure
+// path).
+class FakePostImageRenderer implements PostImageRenderer {
+  FakePostImageRenderer(this.standIn, {this.error});
+
+  // The file every successful ask answers with.
+  final File standIn;
+
+  // When set, renderCard() throws this instead of answering.
+  final Object? error;
+
+  // Every (frameFile, template, platform, title) this
+  // renderer was asked to draw, in order.
+  final List<
+      ({
+        File? frameFile,
+        PostTemplate template,
+        PostPlatform platform,
+        String title
+      })> asks = [];
+
+  @override
+  Future<File> renderCard({
+    required File? frameFile,
+    required PostTemplate template,
+    required PostPlatform platform,
+    required String title,
+  }) async {
+    // Remember the ask for the test's assertions.
+    asks.add((
+      frameFile: frameFile,
+      template: template,
+      platform: platform,
+      title: title,
+    ));
+    // The canned failure, when the test asked for one.
+    final failure = error;
+    if (failure != null) throw failure;
+    // The stand-in, as a finished render would answer.
+    return standIn;
   }
 }
 
@@ -795,6 +863,324 @@ class FakeClipLayoutService implements ClipLayoutService {
       duration: sourceDuration,
       hasAudio: true,
     );
+  }
+}
+
+// A PersonSegmenter that never reads anything real (wave
+// 73): it writes a small dummy mask file at the asked path
+// and answers the person share the test scripted — the
+// [fractions] list is consumed one per ask (the last one
+// repeats), or [failure] is thrown for the ask indexes in
+// [failAt]. Every ask is recorded for assertions.
+class FakePersonSegmenter implements PersonSegmenter {
+  FakePersonSegmenter({
+    this.fractions = const [0.4],
+    this.failAt = const {},
+    this.failureCode = 'segmenterFailed',
+    this.failureMessage = 'The person reader failed.',
+  });
+
+  // The person shares answered, one per ask (the last
+  // repeats when the asks run past the list).
+  final List<double> fractions;
+
+  // Ask indexes (0-based) that throw instead of answering.
+  final Set<int> failAt;
+
+  // The thrown failure's code and words.
+  final String failureCode;
+  final String failureMessage;
+
+  // Every (imagePath, maskPath) this segmenter was asked
+  // to read, in order.
+  final List<(String, String)> asks = [];
+
+  @override
+  Future<SegmentMaskInfo> segment({
+    required String imagePath,
+    required String maskPath,
+  }) async {
+    // This ask's index, for the script and the record.
+    final index = asks.length;
+    // Remember the ask for the test's assertions.
+    asks.add((imagePath, maskPath));
+    // A scripted failure throws, like a real refusal.
+    if (failAt.contains(index)) {
+      throw SegmenterException(failureCode, failureMessage);
+    }
+    // The dummy mask: a real file with a few bytes, where
+    // the composite would read it.
+    await File(maskPath).writeAsBytes(const [7, 7, 7]);
+    // The scripted share for this ask (the last repeats).
+    final fraction =
+        fractions[index < fractions.length ? index : fractions.length - 1];
+    return SegmentMaskInfo(width: 720, height: 404, personFraction: fraction);
+  }
+}
+
+// A PersonCutoutService that never bakes anything real
+// (wave 73): it writes a small dummy file into [dir] and
+// answers the canned facts and frame counts — or, when
+// [failure] is set, throws it (a CutoutException or a
+// CutoutCancelled). Every ask is recorded, and
+// cancelCurrentRun calls are counted.
+class FakePersonCutoutService implements PersonCutoutService {
+  FakePersonCutoutService(this.dir, {this.failure, this.cancelSelf = false});
+
+  // The folder the dummy bakes are written into.
+  final Directory dir;
+
+  // When set, every bake throws this object instead of
+  // baking (a named refusal, or a CutoutCancelled).
+  final Object? failure;
+
+  // When true, every bake cancels its own token and then
+  // throws CutoutCancelled — the shape a bake takes when
+  // the user presses the sheet's Cancel mid-bake, so the
+  // flow's cancelled path can be exercised end to end.
+  final bool cancelSelf;
+
+  // Every video ask, in order: the source path and the
+  // settings it was baked with.
+  final List<(String, CutoutSettings)> videoAsks = [];
+
+  // Every still ask, in order: the photo path and the
+  // settings it was baked with.
+  final List<(String, CutoutSettings)> stillAsks = [];
+
+  // How many times a running stage was told to stop.
+  int cancelRunCalls = 0;
+
+  @override
+  Future<CutoutResult> cutoutVideo({
+    required String sourcePath,
+    required int sourceWidth,
+    required int sourceHeight,
+    required Duration trimStart,
+    required Duration trimEnd,
+    required CutoutSettings settings,
+    required CutoutCancelToken token,
+    required CutoutProgress onProgress,
+  }) async {
+    // Remember the ask for the test's assertions.
+    videoAsks.add((sourcePath, settings));
+    // The self-cancel, when armed (see the field).
+    if (cancelSelf) {
+      token.cancel();
+      throw const CutoutCancelled();
+    }
+    // The planted failure, when one is set.
+    if (failure != null) throw failure!;
+    // Progress completes, like a real bake's does.
+    onProgress(1, 'Done');
+    // The dummy bake: a real file with a few bytes.
+    final file = File('${dir.path}/cutout_fake_${videoAsks.length}.mp4');
+    await file.writeAsBytes(const [1, 2, 3]);
+    // The canned facts: the source's own shape and window,
+    // and counts in which every frame held the person.
+    return CutoutResult(
+      filePath: file.path,
+      width: sourceWidth,
+      height: sourceHeight,
+      duration: trimEnd - trimStart,
+      hasAudio: true,
+      framesTotal: 20,
+      framesWithPerson: 20,
+      framesKeptOriginal: 0,
+      framesFailed: 0,
+    );
+  }
+
+  @override
+  Future<CutoutStillResult> cutoutStill({
+    required String photoPath,
+    required int photoWidth,
+    required int photoHeight,
+    required CutoutSettings settings,
+    required CutoutCancelToken token,
+    required CutoutProgress onProgress,
+  }) async {
+    // Remember the ask for the test's assertions.
+    stillAsks.add((photoPath, settings));
+    // The planted failure, when one is set.
+    if (failure != null) throw failure!;
+    // Progress completes, like a real bake's does.
+    onProgress(1, 'Done');
+    // The dummy bake: a real file with a few bytes.
+    final file = File('${dir.path}/cutout_still_fake_${stillAsks.length}.png');
+    await file.writeAsBytes(const [1, 2, 3]);
+    // The canned facts: the photo's own size.
+    return CutoutStillResult(
+      filePath: file.path,
+      width: photoWidth,
+      height: photoHeight,
+    );
+  }
+
+  @override
+  void cancelCurrentRun() {
+    // Counted, so a test can prove the sheet's Cancel
+    // reached the service.
+    cancelRunCalls++;
+  }
+}
+
+// A real 1x1 PNG's bytes: the smallest honest picture,
+// for fakes whose file gets decoded by a sheet's stage
+// (the scene flow's grabbed frame).
+const List<int> _onePixelPng = [
+  0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00,
+  0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01,
+  0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+  0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+  0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00,
+  0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+  0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+// A PhotoSceneService that never renders anything real
+// (wave 79): its probe answers the scripted person (or
+// none), its frame grab writes a small dummy file, and
+// its render writes a small dummy file into [dir] and
+// answers the canned facts — or, when [failure] is set,
+// throws it (a SceneException or a SceneCancelled).
+// Every ask is recorded, discarded probe masks are
+// recorded, and cancelCurrentRun calls are counted.
+class FakePhotoSceneService implements PhotoSceneService {
+  FakePhotoSceneService(
+    this.dir, {
+    this.personFound = true,
+    this.probeNote,
+    this.failure,
+    this.cancelSelf = false,
+  });
+
+  // The folder the dummy grabs and renders are written into.
+  final Directory dir;
+
+  // The probe's scripted answer: whether a person stands.
+  final bool personFound;
+
+  // The probe's scripted note (the reader's words when it
+  // could not answer), or null for the plain answers.
+  final String? probeNote;
+
+  // When set, every render throws this object instead of
+  // rendering (a named refusal, or a SceneCancelled).
+  final Object? failure;
+
+  // When true, every render cancels its own token and then
+  // throws SceneCancelled — the shape a bake takes when
+  // the user presses the sheet's Cancel mid-bake.
+  final bool cancelSelf;
+
+  // Every probe ask, in order: the image path probed.
+  final List<String> probeAsks = [];
+
+  // Every frame grab ask, in order: the source path and
+  // the moment asked for.
+  final List<(String, Duration)> grabAsks = [];
+
+  // Every render ask, in order: the photo path, the
+  // settings it was baked with, and whether a person
+  // layer was handed in (a mask path stood).
+  final List<(String, SceneSettings, bool)> renderAsks = [];
+
+  // Every probe mask the sheet discarded (a null entry =
+  // a discard with no mask — a not-found probe).
+  final List<String?> discardedMasks = [];
+
+  // How many times a running stage was told to stop.
+  int cancelRunCalls = 0;
+
+  @override
+  Future<ScenePersonProbe> probePerson({
+    required String imagePath,
+    required int imageWidth,
+    required int imageHeight,
+  }) async {
+    // Remember the ask for the test's assertions.
+    probeAsks.add(imagePath);
+    // The scripted answer: a person (with a dummy mask
+    // path — the flow tests only check it was handed on),
+    // or nobody, carrying the scripted note when one was
+    // set.
+    return ScenePersonProbe(
+      found: personFound,
+      personFraction: personFound ? 0.4 : 0,
+      maskPath: personFound ? '${dir.path}/probe_mask.png' : null,
+      note: personFound ? null : probeNote,
+    );
+  }
+
+  @override
+  Future<void> discardProbe(String? maskPath) async {
+    // Recorded, so a test can prove the sheet threw an
+    // unconsumed mask away.
+    discardedMasks.add(maskPath);
+  }
+
+  @override
+  Future<String> grabFrame({
+    required String videoPath,
+    required Duration at,
+  }) async {
+    // Remember the ask for the test's assertions.
+    grabAsks.add((videoPath, at));
+    // The dummy frame: a real file holding a real 1x1
+    // PNG's bytes — the sheet's stage DECODES the grabbed
+    // frame, so junk bytes would surface as an image
+    // error in the flow tests.
+    final file = File('${dir.path}/grab_fake_${grabAsks.length}.jpg');
+    await file.writeAsBytes(_onePixelPng);
+    return file.path;
+  }
+
+  @override
+  Future<SceneResult> renderScene({
+    required String photoPath,
+    required int photoWidth,
+    required int photoHeight,
+    required int canvasWidth,
+    required int canvasHeight,
+    required Duration duration,
+    required SceneSettings settings,
+    required String? maskPath,
+    required SceneCancelToken token,
+    required SceneProgress onProgress,
+  }) async {
+    // Remember the ask for the test's assertions.
+    renderAsks.add((photoPath, settings, maskPath != null));
+    // The self-cancel, when armed (see the field).
+    if (cancelSelf) {
+      token.cancel();
+      throw const SceneCancelled();
+    }
+    // The planted failure, when one is set.
+    if (failure != null) throw failure!;
+    // Progress completes, like a real bake's does.
+    onProgress(1, 'Done');
+    // The dummy render: a real file with a few bytes.
+    final file = File('${dir.path}/scene_fake_${renderAsks.length}.mp4');
+    await file.writeAsBytes(const [1, 2, 3]);
+    // The canned facts: the asked canvas and length, the
+    // silent track a scene always carries, and layered
+    // exactly when a mask was handed in.
+    return SceneResult(
+      filePath: file.path,
+      width: canvasWidth,
+      height: canvasHeight,
+      duration: duration,
+      hasAudio: true,
+      layered: maskPath != null,
+    );
+  }
+
+  @override
+  void cancelCurrentRun() {
+    // Counted, so a test can prove the sheet's Cancel
+    // reached the service.
+    cancelRunCalls++;
   }
 }
 
@@ -1408,6 +1794,71 @@ class FakeSfxService implements SfxService {
   }
 }
 
+// An AnimatedStickerService that never renders (wave 78):
+// ensureRendered records the spec it was asked for and
+// writes a small dummy file under the spec's cache name
+// (the real service's cache shape), and copyForProject
+// copies it into a placed subfolder under a placed name —
+// so the sticker studio's compose → place flow runs in a
+// widget test with no drawing and no encode. A planted
+// [failure] makes every call throw an
+// AnimatedStickerException with that message instead, so
+// the sheet's real-reason line can be exercised.
+class FakeAnimatedStickerService implements AnimatedStickerService {
+  FakeAnimatedStickerService(this.dir, {this.failure});
+
+  // The folder the dummy renders and placed copies land in.
+  final Directory dir;
+
+  // When set, every call throws an AnimatedStickerException
+  // with this message instead of working (a named failure).
+  final String? failure;
+
+  // Every spec this service was asked to render, in order.
+  final List<AnimatedStickerSpec> renderAsks = [];
+
+  // Every source path this service was asked to copy for a
+  // project, in order.
+  final List<String> copyAsks = [];
+
+  @override
+  Future<String> ensureRendered(AnimatedStickerSpec spec) async {
+    // Remember the ask for the test's assertions.
+    renderAsks.add(spec);
+    // The planted failure, when one is set.
+    if (failure != null) throw AnimatedStickerException(failure!);
+    // The dummy render: a real file with a few bytes, under
+    // the spec's cache name, like the real service's cache.
+    // Written synchronously on purpose: widget tests run in
+    // a fake-async zone where real file IO never lands
+    // between pumps, so an awaited write would hang the
+    // sheet's flows (the FakeSfxService rule).
+    final folder = Directory(dir.path)..createSync(recursive: true);
+    final file = File('${folder.path}/${spec.cacheKey}.apng');
+    file.writeAsBytesSync(const [1, 2, 3]);
+    return file.path;
+  }
+
+  @override
+  Future<String> copyForProject(String sourcePath) async {
+    // Remember the ask for the test's assertions.
+    copyAsks.add(sourcePath);
+    // The planted failure, when one is set.
+    if (failure != null) throw AnimatedStickerException(failure!);
+    // The placed copy: the source's bytes under a placed
+    // name in a placed subfolder — a different file from the
+    // library's, like the real service's copies. Synchronous
+    // for the fake-async reason given in ensureRendered.
+    final placedDir = Directory('${dir.path}/placed');
+    placedDir.createSync(recursive: true);
+    final copy = File(
+        '${placedDir.path}/placed_fake_${copyAsks.length}_'
+        '${sourcePath.split('/').last}');
+    File(sourcePath).copySync(copy.path);
+    return copy.path;
+  }
+}
+
 // A MySoundsStore kept in memory (wave 70): the shelf is a
 // plain list the test seeds and inspects; add() answers a
 // stored path under [dir] and writes a real dummy file
@@ -1516,5 +1967,113 @@ class FakeSfxPreviewPlayer implements SfxPreviewPlayer {
   void dispose() {
     disposed = true;
     _playing.value = null;
+  }
+}
+
+// A Teleprompter camera that never touches a phone
+// (wave 72): open() stands it up (or throws the planted
+// [openError], so the unavailable flow runs), the preview
+// is a stand-in panel in a camera's colours — a dusk
+// gradient with the reader's silhouette — and
+// stopRecording() answers [recordedPath] without a file
+// ever being written. Every call is recorded, so a test
+// can prove the screen's flow drove the seam in order.
+class FakePrompterCamera implements PrompterCamera {
+  FakePrompterCamera({
+    this.openError,
+    this.recordedPath = '/fake/prompter/recording-1.mp4',
+    this.flipStands = true,
+  });
+
+  // When set, open() throws this instead of standing up
+  // (the seam's named-reason shape).
+  final PrompterCameraException? openError;
+
+  // The path stopRecording() answers.
+  final String recordedPath;
+
+  // Whether a second camera stands the other way
+  // (canFlip's answer).
+  final bool flipStands;
+
+  // True once open() has stood the camera up.
+  bool opened = false;
+
+  // True while a recording is in flight.
+  bool recording = false;
+
+  // True once close() has let the camera go.
+  bool closed = false;
+
+  // How many times flip() was called.
+  int flipCalls = 0;
+
+  // How many recordings were started, in total.
+  int startCalls = 0;
+
+  @override
+  Future<void> open() async {
+    // The planted failure, when one is set.
+    final failure = openError;
+    if (failure != null) throw failure;
+    opened = true;
+  }
+
+  @override
+  Widget buildPreview() {
+    // The stand-in preview: a dusk-gradient panel with
+    // the reader's silhouette standing centre — in a
+    // capture it reads as a camera waiting for its
+    // reader, and it never pretends to be a real frame.
+    return const DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF33506E), Color(0xFF0D1420)],
+        ),
+      ),
+      child: Center(
+        child: Icon(
+          // Sized to stand inside the preview's own box
+          // (the screen scales the box to cover its view;
+          // an icon wider than the box would paint outside
+          // it and clip to a sliver — the wave-72 capture
+          // caught exactly that at size 150).
+          Icons.person,
+          size: 40,
+          color: Color(0x3DFFFFFF),
+        ),
+      ),
+    );
+  }
+
+  @override
+  double get aspectRatio => 9 / 16;
+
+  @override
+  bool get canFlip => flipStands;
+
+  @override
+  Future<void> flip() async {
+    flipCalls++;
+  }
+
+  @override
+  Future<void> startRecording() async {
+    startCalls++;
+    recording = true;
+  }
+
+  @override
+  Future<String> stopRecording() async {
+    recording = false;
+    return recordedPath;
+  }
+
+  @override
+  Future<void> close() async {
+    closed = true;
+    opened = false;
   }
 }
