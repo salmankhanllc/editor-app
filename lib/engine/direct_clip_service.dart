@@ -38,6 +38,20 @@
 //   target — so a direct clip is framed, captioned and
 //   levelled exactly the way the app's own exports are.
 //
+//   The captions reach that export as ONE pre-rendered
+//   strip (wave 83): the caption states are drawn by
+//   the export's own renderer exactly as they always
+//   were, then composited into a single animated PNG
+//   whose frames are the states at 10 frames a second —
+//   the band's own height, not the frame's — and the
+//   export overlays that one file. The spelling it
+//   replaces (one looped full-length input per caption
+//   state, in the shared builder) measured 4.8 GB of
+//   memory on a 90-word clip in the wave 82 audit and
+//   died on sal's phone mid-render; the strip's graph
+//   holds one small stream instead, however many words
+//   the moment carries.
+//
 // Everything runs on the phone: no upload, no account,
 // no API key, no AI. The original video is never
 // touched — renders are new files in the files folder's
@@ -140,9 +154,16 @@ abstract class DirectClipService {
   /// stand on. The caller owns the file and deletes it
   /// when done. Throws a DirectClipException with the
   /// real reason when the frame cannot be grabbed.
+  /// When [maxLongSide] is given, the frame is scaled
+  /// down (never up) so its long side is at most that
+  /// many pixels — the face reading's grabs ask for
+  /// this (wave 82): the model only ever needs a small
+  /// frame, and a full-size one is memory pressure the
+  /// reading never asked for.
   Future<String> grabFrame({
     required String videoPath,
     required Duration at,
+    int? maxLongSide,
   });
 
   /// Renders ONE [moment] of the video at [sourcePath]
@@ -239,6 +260,20 @@ class AppDirectClipService implements DirectClipService {
   /// renderer — a clip's overlays are drawn by the same
   /// hand as every export's).
   final TitlePngRenderer titleRenderer;
+
+  /// Whether the face reader has failed in this
+  /// service's lifetime (wave 82): once the reader
+  /// errors — the grab, the channel, the model — it is
+  /// not asked again. A reader that cannot run does not
+  /// heal mid-batch, and every later render asking it
+  /// would pay a frame grab and a model run for the
+  /// same failure; worse, on the feature's first phone
+  /// run this step is where the app died, so a reader
+  /// that has failed once is treated as a reader this
+  /// phone does not have. Every render it is skipped
+  /// for reports MadeClip.faceCheckFailed, so the sheet
+  /// can say why the clips are framed full-frame.
+  bool _faceReaderBroken = false;
 
   /// The files-folder answer, injected by tests (null =
   /// ask the platform).
@@ -405,6 +440,7 @@ class AppDirectClipService implements DirectClipService {
   Future<String> grabFrame({
     required String videoPath,
     required Duration at,
+    int? maxLongSide,
   }) async {
     // The frame's home: the direct-clips folder.
     final folder = await _clipsFolder();
@@ -418,13 +454,22 @@ class AppDirectClipService implements DirectClipService {
     // be standing when the render grabs its own).
     final outputPath = '${folder.path}/frame_'
         '${DateTime.now().millisecondsSinceEpoch}.jpg';
-    // The grab: seek to the moment, take one frame.
+    // The grab: seek to the moment, take one frame —
+    // scaled down to the asked cap when one is given
+    // (the scale keeps the frame's shape and never
+    // grows it: the long side is capped, the short side
+    // follows).
     final result = await runner.run(
       [
         '-ss', FfmpegCommandBuilder.seconds(at),
         '-i', videoPath,
         '-frames:v', '1',
         '-q:v', '3',
+        if (maxLongSide != null) ...[
+          '-vf',
+          "scale=w='if(gt(iw,ih),min($maxLongSide,iw),-2)'"
+              ":h='if(gt(iw,ih),-2,min($maxLongSide,ih))'",
+        ],
         outputPath,
       ],
       outputPath: outputPath,
@@ -510,52 +555,75 @@ class AppDirectClipService implements DirectClipService {
     onProgress(0.03, 'Looking for a face…');
     FacecamBox? faceBox;
     LayoutGeometry? geometry;
+    // Whether THIS render's face reading could not run
+    // (wave 82): the reader errored here, or it had
+    // already broken earlier in the batch and was not
+    // asked again. It rides out on the MadeClip so the
+    // sheet can print its one-line note — a clip framed
+    // full-frame because the reader FAILED must not
+    // look the same as one where no face stood.
+    var faceCheckFailed = false;
     if (sourceWidth > 0 &&
         sourceHeight > 0 &&
         !layoutIsAlreadyTall(sourceWidth, sourceHeight)) {
-      // The frame at the moment's peak: the face, if
-      // one stands in this moment, stands there.
-      String? framePath;
-      try {
-        framePath = await grabFrame(
-          videoPath: sourcePath,
-          at: moment.peakAt,
-        );
-        // The reading itself. A reader that cannot
-        // answer (no detector on this device, an
-        // unreadable frame) is NOT a failure: the clip
-        // takes the full-frame framing, the honest
-        // fallback — never a guessed face box.
-        final face = await faceFinder.findFace(imagePath: framePath);
-        if (face != null) {
-          // The crop the face asks for, and the layout
-          // it makes (the seam's place is read off the
-          // geometry below).
-          faceBox = face.toFacecamBox();
-          geometry = computeLayoutGeometry(
-            sourceWidth: sourceWidth,
-            sourceHeight: sourceHeight,
-            box: faceBox,
+      if (_faceReaderBroken) {
+        // The reader already failed in this batch: it
+        // is not asked again (see the field's note).
+        // This clip is framed full-frame, and the flag
+        // says the reader is why.
+        faceCheckFailed = true;
+      } else {
+        // The frame at the moment's peak: the face, if
+        // one stands in this moment, stands there. The
+        // grab is asked SMALL (wave 82): the model only
+        // ever needs a small frame — a full-size one is
+        // memory pressure the reading never asked for.
+        String? framePath;
+        try {
+          framePath = await grabFrame(
+            videoPath: sourcePath,
+            at: moment.peakAt,
+            maxLongSide: 480,
           );
-        }
-      } on FaceFinderException {
-        // No reading: full frame (see above).
-        faceBox = null;
-        geometry = null;
-      } on DirectClipException {
-        // The grab itself failed: also full frame —
-        // the render below will meet the same file and
-        // report its own real error if it is truly
-        // unreadable.
-        faceBox = null;
-        geometry = null;
-      } finally {
-        // The grabbed frame is spent either way.
-        if (framePath != null) {
-          try {
-            await File(framePath).delete();
-          } catch (_) {
-            // Already gone: nothing to clean.
+          // The reading itself. A reader that cannot
+          // answer (no detector on this device, an
+          // unreadable frame) is NOT a failure: the clip
+          // takes the full-frame framing, the honest
+          // fallback — never a guessed face box.
+          final face = await faceFinder.findFace(imagePath: framePath);
+          if (face != null) {
+            // The crop the face asks for, and the layout
+            // it makes (the seam's place is read off the
+            // geometry below).
+            faceBox = face.toFacecamBox();
+            geometry = computeLayoutGeometry(
+              sourceWidth: sourceWidth,
+              sourceHeight: sourceHeight,
+              box: faceBox,
+            );
+          }
+        } catch (_) {
+          // ANY failure in the face reading — the grab
+          // (a DirectClipException), the reader (a
+          // FaceFinderException), or a surprise neither
+          // name covers — lands here (wave 82: this
+          // catch used to name only the two known kinds,
+          // and anything else escaped and failed the
+          // whole clip). The clip is framed full-frame,
+          // the flag is set, and the reader is not
+          // trusted again in this batch.
+          faceBox = null;
+          geometry = null;
+          faceCheckFailed = true;
+          _faceReaderBroken = true;
+        } finally {
+          // The grabbed frame is spent either way.
+          if (framePath != null) {
+            try {
+              await File(framePath).delete();
+            } catch (_) {
+              // Already gone: nothing to clean.
+            }
           }
         }
       }
@@ -665,7 +733,11 @@ class AppDirectClipService implements DirectClipService {
     // Clipper look — drawn by the export's own caption
     // renderer, one PNG per highlight window so the
     // spoken word lights as it is spoken (the editor's
-    // _renderCaptions clipper branch, mirrored).
+    // _renderCaptions clipper branch, mirrored), then
+    // composited into ONE timed strip for the export
+    // (wave 83 — see _captionStrip: the per-window PNGs
+    // as separate export inputs were the memory bomb
+    // the wave 82 audit measured).
     final shifted = [
       for (final segment in moment.segments)
         segment.shifted(-moment.start),
@@ -679,11 +751,12 @@ class AppDirectClipService implements DirectClipService {
         size: CaptionSize.large,
       ),
     );
-    final captionOverlays = await _captionOverlays(
-      captionSettings,
-      moment.length,
-      work.path,
-      captionsTopFraction,
+    final captionStrip = await _captionStrip(
+      captions: captionSettings,
+      momentLength: moment.length,
+      timelineLength: trimEnd - trimStart,
+      workDir: work.path,
+      topFraction: captionsTopFraction,
     );
     if (token.isCancelled) throw const DirectClipCancelled();
 
@@ -723,7 +796,7 @@ class AppDirectClipService implements DirectClipService {
       project: project,
       outputPath: outputPath,
       title: titleOverlay,
-      captions: captionOverlays,
+      captionStrip: captionStrip,
     );
     onProgress(0.58, 'Making the clip…');
     final result = await runner.run(
@@ -756,34 +829,53 @@ class AppDirectClipService implements DirectClipService {
       height: info.height,
       hasAudio: info.hasAudio,
       faceLayout: faceLayout,
+      faceCheckFailed: faceCheckFailed,
     );
   }
 
-  // The export's caption PNGs for one clip: one per
-  // caption line the clip will show, drawn through the
-  // TITLE renderer in the Clipper caption look — one
-  // PNG per highlight window when the line carries word
-  // timings (each window's PNG lights its own word), one
-  // whole-line PNG when it does not. The lines used are
-  // the settings' own export set (linesForDuration), so
-  // the drawn captions are exactly the heard cues. Every
-  // overlay names [topFraction] — the captions stand
-  // just under the clip's title (see _renderInner).
-  Future<List<CaptionOverlay>> _captionOverlays(
-    CaptionSettings captions,
-    Duration clipLength,
-    String workDir,
-    double topFraction,
-  ) async {
+  // The clip's captions as ONE pre-rendered strip
+  // (wave 83): the states are drawn exactly as the
+  // per-line export always drew them — one PNG per
+  // caption line the clip will show, through the TITLE
+  // renderer in the Clipper caption look, one PNG per
+  // highlight window when the line carries word timings
+  // (each window's PNG lights its own word), one
+  // whole-line PNG when it does not — and then ONE
+  // ffmpeg pass composites the states, at their own
+  // times, into a single animated PNG at the band's own
+  // size (see captionStripArgs / captionStripSegments).
+  // The export then overlays that one file through the
+  // builder's strip spelling instead of reading every
+  // state as its own full-length looped input — the
+  // graph the wave 82 audit measured at 4.8 GB on a
+  // 90-word clip. The lines used are the settings' own
+  // export set (linesForDuration over the MOMENT's
+  // length), so the strip's words are exactly the heard
+  // cues; the strip's total length covers the export's
+  // own timeline ([timelineLength] — the baked file's
+  // length on the face path, the moment's on the full
+  // frame path). Null when the clip has no captions to
+  // show: the export then names no captions at all, the
+  // way it always has.
+  Future<CaptionStripOverlay?> _captionStrip({
+    required CaptionSettings captions,
+    required Duration momentLength,
+    required Duration timelineLength,
+    required String workDir,
+    required double topFraction,
+  }) async {
     // Nothing to draw: no captions at all.
-    if (!captions.hasCaptions) return const [];
-    // The clip's length in fractional seconds.
-    final totalSeconds = clipLength.inMilliseconds / 1000;
+    if (!captions.hasCaptions) return null;
     // The lines that will show, in order, windows
-    // pinned to the clip.
-    final lines = captions.linesForDuration(totalSeconds);
-    // One drawn overlay per window, in order.
-    final overlays = <CaptionOverlay>[];
+    // pinned to the moment.
+    final lines = captions.linesForDuration(
+      momentLength.inMilliseconds / 1000,
+    );
+    if (lines.isEmpty) return null;
+
+    // The states, in the lines' order: each line's
+    // drawn PNG(s) with the window each stands for.
+    final states = <CaptionStripState>[];
     for (var k = 0; k < lines.length; k++) {
       // This line and its highlight windows (empty when
       // the line has no word timings).
@@ -797,12 +889,11 @@ class AppDirectClipService implements DirectClipService {
           exportWidth: layoutOutWidth,
           outputPath: '$workDir/caption_$k.png',
         );
-        overlays.add(
-          CaptionOverlay(
+        states.add(
+          CaptionStripState(
             pngPath: pngPath,
-            startSeconds: line.startSeconds,
-            endSeconds: line.endSeconds,
-            topFraction: topFraction,
+            startMs: (line.startSeconds * 1000).round(),
+            endMs: (line.endSeconds * 1000).round(),
           ),
         );
       } else {
@@ -815,18 +906,103 @@ class AppDirectClipService implements DirectClipService {
             highlightWord: w,
             outputPath: '$workDir/caption_${k}_$w.png',
           );
-          overlays.add(
-            CaptionOverlay(
+          states.add(
+            CaptionStripState(
               pngPath: pngPath,
-              startSeconds: windows[w].$1,
-              endSeconds: windows[w].$2,
-              topFraction: topFraction,
+              startMs: (windows[w].$1 * 1000).round(),
+              endMs: (windows[w].$2 * 1000).round(),
             ),
           );
         }
       }
     }
-    return overlays;
+    if (states.isEmpty) return null;
+
+    // The strip's canvas: as wide and as tall as the
+    // largest state (the renderer draws every state at
+    // the export width; heights vary with the words).
+    // Shorter states are padded UNDER their words by
+    // the encode, so every state's top — where its
+    // letters stand — stays the strip's top, and the
+    // export's one placement puts every word exactly
+    // where the per-state overlays put it.
+    var stripWidth = 0;
+    var stripHeight = 0;
+    for (final state in states) {
+      final size = await pngSizeOf(state.pngPath);
+      if (size == null) {
+        // A state that cannot be read back cannot be
+        // composited: name it and stop, the render's
+        // honesty rule.
+        throw DirectClipException(
+          'A drawn caption could not be read back: ${state.pngPath}',
+        );
+      }
+      if (size.$1 > stripWidth) stripWidth = size.$1;
+      if (size.$2 > stripHeight) stripHeight = size.$2;
+    }
+
+    // The blank the strip's quiet stretches show,
+    // drawn by the renderer like every other state.
+    final gapPath = await titleRenderer.renderBlank(
+      width: stripWidth,
+      height: stripHeight,
+      outputPath: '$workDir/caption_gap.png',
+    );
+
+    // The strip's timeline: the states and the blanks
+    // between them, covering the export's timeline.
+    final segments = captionStripSegments(
+      states: states,
+      gapPath: gapPath,
+      coverMs: timelineLength.inMilliseconds,
+    );
+    if (segments.isEmpty) return null;
+
+    // The concat list the encode reads: each segment's
+    // file and its length, then the last file named
+    // once more with no length — the concat demuxer
+    // only honours the final entry's length when the
+    // file is listed again after it (measured on the
+    // real ffmpeg; the encode's own -t cap keeps the
+    // repeated tail from stretching the strip).
+    final listPath = '$workDir/captions.txt';
+    final list = StringBuffer();
+    for (final segment in segments) {
+      list
+        ..writeln("file '${segment.$1}'")
+        ..writeln(
+          'duration '
+          '${FfmpegCommandBuilder.seconds(
+            Duration(milliseconds: segment.$2),
+          )}',
+        );
+    }
+    list.writeln("file '${segments.last.$1}'");
+    await File(listPath).writeAsString(list.toString());
+
+    // The encode: one pass, the states composited at
+    // the strip's own size and rate.
+    final stripPath = '$workDir/captions.apng';
+    final totalMs = segments.fold<int>(0, (sum, s) => sum + s.$2);
+    final result = await runner.run(
+      captionStripArgs(
+        listPath: listPath,
+        width: stripWidth,
+        height: stripHeight,
+        total: Duration(milliseconds: totalMs),
+        outputPath: stripPath,
+      ),
+      outputPath: stripPath,
+      totalDuration: Duration(milliseconds: totalMs),
+    );
+    if (!result.success) {
+      throw DirectClipException(result.errorMessage);
+    }
+    return CaptionStripOverlay(
+      filePath: stripPath,
+      topFraction: topFraction,
+    );
   }
 }
 
@@ -859,4 +1035,207 @@ List<String> windowCutArgs(
     '-movflags', '+faststart',
     outputPath,
   ];
+}
+
+/// The caption strip's frame rate (wave 83): ten frames
+/// a second — a word boundary lands within one 100 ms
+/// tick of its true moment, finer than a word's own
+/// shortest stand, and the strip stays a tenth the size
+/// of a full-rate copy of the band.
+const int captionStripFps = 10;
+
+/// One drawn caption state for the strip (wave 83): the
+/// PNG the renderer drew (a line, or a line with one
+/// word lit) and the stretch of the clip it stands for,
+/// in milliseconds from the clip's start.
+class CaptionStripState {
+  /// The drawn state's file.
+  final String pngPath;
+
+  /// When the state appears, milliseconds from the
+  /// clip's start.
+  final int startMs;
+
+  /// When the state leaves, the same clock.
+  final int endMs;
+
+  const CaptionStripState({
+    required this.pngPath,
+    required this.startMs,
+    required this.endMs,
+  });
+}
+
+/// The caption strip's timeline (wave 83): [states] in
+/// time order, with the blank ([gapPath]) filling every
+/// stretch no state covers, as (file, length in
+/// milliseconds) segments covering [0, total) with no
+/// gaps and no overlaps. The total is the longest of
+/// [coverMs] (the export timeline the strip must span)
+/// and the last state's end, rounded UP to the strip's
+/// 100 ms frame tick — a strip a hair SHORTER than the
+/// video would let the export's :shortest=1 cut the
+/// video's own tail, so the strip always covers.
+///
+/// Overlaps resolve the model's own way (a later line
+/// draws over an earlier one): a state is cut where the
+/// next state starts, and a state the next one fully
+/// covers never appears. A state with no stretch of its
+/// own (its end at or before its start) is dropped
+/// before the walk — it could never show, and it must
+/// not cut the state beneath it (the builder's pinning
+/// drops such lines the same way). Pure and static —
+/// the service feeds it the drawn states, the tests
+/// feed it numbers.
+List<(String, int)> captionStripSegments({
+  required List<CaptionStripState> states,
+  required String gapPath,
+  required int coverMs,
+}) {
+  // The states that can show at all (see the note
+  // above); nothing drawable: no strip.
+  final drawable = [
+    for (final state in states)
+      if (state.endMs > state.startMs) state,
+  ];
+  if (drawable.isEmpty) return const [];
+
+  // The states in time order. Dart's sort is not
+  // stable, so the sort key carries the original index:
+  // two states starting together keep the list's order,
+  // and the cut rule below then lets the LATER one win,
+  // the draw order's own rule.
+  final order = [for (var i = 0; i < drawable.length; i++) i];
+  order.sort((a, b) {
+    final byStart = drawable[a].startMs.compareTo(drawable[b].startMs);
+    return byStart != 0 ? byStart : a.compareTo(b);
+  });
+  final sorted = [for (final i in order) drawable[i]];
+
+  // The strip's total length: the longest reach it
+  // must cover, rounded up to the frame tick.
+  var reach = coverMs;
+  for (final state in sorted) {
+    if (state.endMs > reach) reach = state.endMs;
+  }
+  if (reach <= 0) return const [];
+  final tickMs = 1000 ~/ captionStripFps;
+  final total = reach % tickMs == 0
+      ? reach
+      : reach + (tickMs - reach % tickMs);
+
+  // The walk: a blank wherever no state stands, each
+  // state for its visible stretch.
+  final segments = <(String, int)>[];
+  var cursor = 0;
+  for (var i = 0; i < sorted.length; i++) {
+    final state = sorted[i];
+    // This state's visible end: its own end, cut by
+    // the next state's start, and never past the total.
+    final nextStart = i + 1 < sorted.length ? sorted[i + 1].startMs : total;
+    var end = state.endMs < nextStart ? state.endMs : nextStart;
+    if (end > total) end = total;
+    // The quiet stretch before this state, if any.
+    if (state.startMs > cursor) {
+      segments.add((gapPath, state.startMs - cursor));
+      cursor = state.startMs;
+    }
+    // The state's own stretch, if any of it shows.
+    if (end > cursor) {
+      segments.add((state.pngPath, end - cursor));
+      cursor = end;
+    }
+  }
+  // The quiet stretch after the last state, if any.
+  if (cursor < total) {
+    segments.add((gapPath, total - cursor));
+  }
+  return segments;
+}
+
+/// The caption strip encode's argument list (wave 83):
+/// the concat list at [listPath] (the states and blanks
+/// with their lengths, written by the service) read as
+/// one timed stream, every frame normalised to the
+/// strip's [width]x[height] — states are padded UNDER
+/// their words with transparency, so a shorter state's
+/// letters keep the strip's top — converted to the
+/// strip's frame rate ON THE OUTPUT side (the fps
+/// FILTER drops the demuxer's early frames, measured on
+/// the real ffmpeg; the output rate with cfr sync
+/// honours every segment's span), encoded as an
+/// animated PNG with its alpha kept whole (the sticker
+/// encode's codec, wave 78 — the app's proven alpha
+/// carrier), and capped at exactly [total] (the concat
+/// demuxer's repeated last entry would otherwise
+/// stretch the tail past it, measured the same way).
+List<String> captionStripArgs({
+  required String listPath,
+  required int width,
+  required int height,
+  required Duration total,
+  required String outputPath,
+}) {
+  return [
+    // The states' list, read as one timed stream
+    // (absolute paths inside it need the safe flag).
+    '-f', 'concat',
+    '-safe', '0',
+    '-i', listPath,
+    // Every frame the strip's own size, its words at
+    // the top: RGBA first (the pad's transparency is an
+    // alpha, not a colour), then the pad under them.
+    '-vf', 'format=rgba,pad=$width:$height:0:0:color=0x00000000',
+    // The strip's rate, set where the frames leave
+    // (see the note above), held constant.
+    '-r', '$captionStripFps',
+    '-vsync', 'cfr',
+    // The animated PNG codec, its alpha kept whole.
+    '-c:v', 'apng',
+    '-pix_fmt', 'rgba',
+    // Exactly the strip's length, no tail past it.
+    '-t', FfmpegCommandBuilder.seconds(total),
+    outputPath,
+  ];
+}
+
+/// A PNG's (width, height), read from its header
+/// (wave 83): the strip's canvas is sized from the
+/// drawn states' real sizes, and a PNG's size stands
+/// in its first 24 bytes — the signature, then the
+/// IHDR chunk's width and height, big-endian. Null
+/// when the file cannot be read or is not a PNG: the
+/// caller names that plainly instead of guessing.
+Future<(int, int)?> pngSizeOf(String path) async {
+  RandomAccessFile? raf;
+  try {
+    raf = await File(path).open();
+    final header = await raf.read(24);
+    // The signature (0x89 'PNG') and the IHDR name
+    // must stand where the format puts them.
+    if (header.length < 24 ||
+        header[0] != 0x89 ||
+        header[1] != 0x50 || // P
+        header[2] != 0x4E || // N
+        header[3] != 0x47 || // G
+        header[12] != 0x49 || // I
+        header[13] != 0x48 || // H
+        header[14] != 0x44 || // D
+        header[15] != 0x52) {
+      // R
+      return null;
+    }
+    // A big-endian 32-bit read at [at].
+    int read32(int at) =>
+        (header[at] << 24) |
+        (header[at + 1] << 16) |
+        (header[at + 2] << 8) |
+        header[at + 3];
+    return (read32(16), read32(20));
+  } catch (_) {
+    // Unreadable is an answer, like a wrong shape.
+    return null;
+  } finally {
+    await raf?.close();
+  }
 }
