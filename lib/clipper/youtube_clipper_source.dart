@@ -1,12 +1,34 @@
-// youtube_clipper_source.dart — the real ClipperSource:
-// YouTube through the youtube_explode_dart package (wave
-// 63). No account, no sign-in, no API key: the package reads
-// YouTube's public pages the way a browser would, which is
-// also why age-restricted videos honestly cannot be fetched
-// here (they need a signed-in viewer) — the error mapping
-// below says exactly that instead of failing vaguely.
+// youtube_clipper_source.dart — the real ClipperSource
+// (wave 63; the class kept its name through the engine
+// swap below — it is still the YouTube source, only the
+// engine changed). No account, no sign-in, no API key,
+// which is also why age-restricted videos honestly cannot
+// be fetched here (they need a signed-in viewer) — the
+// error mapping below says exactly that instead of failing
+// vaguely.
 //
-// Wave 66: a fetch now maps the WHOLE manifest (single-file
+// THE ENGINE (download fix #2, Dec 2026): extraction —
+// turning a video id into the video's facts and its
+// offered stream URLs — runs through NewPipeExtractor on
+// the phone itself, behind the "editor/clipper" platform
+// channel (ClipperExtractor.kt). The old engine
+// (youtube_explode_dart) read YouTube through its android
+// client, whose googlevideo URLs are single-use per range:
+// v2.3.1's download of one 1080p video died with HTTP 403
+// about two-thirds in, on a fast connection, and no retry
+// of a spent URL could heal it. NewPipeExtractor is the
+// engine inside the NewPipe app, maintained against
+// YouTube's current SABR / proof-of-origin enforcement;
+// proven before it shipped (2026-12-02): the same video
+// that failed on the phone downloaded in full through this
+// engine — 1080p, every ranged chunk answered 206, not one
+// 403. The channel answers PLAIN FACTS (a list of stream
+// maps); everything else in this file — the pairing, the
+// byte path, the errors — reads only those facts, so tests
+// drive the whole source with a fabricated payload and
+// never touch a phone or the network.
+//
+// Wave 66: a fetch maps the WHOLE stream list (single-file
 // streams, picture-only streams, sound-only streams) into
 // candidate facts and lets clipper_source.dart's pure
 // pairing build the quality options. A pair option's
@@ -28,16 +50,16 @@
 // the stalled stream's cancel before unwinding — never
 // landed either. Downloads now pour through this file's
 // own ranged downloader (_RangedDownloader): sequential
-// ~10 MB Range chunks carrying the package client's own
-// headers, per-chunk retries resuming at the byte already
-// in, a fresh-manifest URL swap when YouTube refuses a
-// chunk (403), a stall watchdog so no wait can hang
-// silently, and an abort that unwinds at once. Manifests
-// are asked from several of YouTube's clients at once
-// (clipperManifestClients): the safari/iOS answers carry
-// the range-friendly URLs desktop tools use, and the
-// android answer remains as the fallback that always
-// replies.
+// ~10 MB Range chunks carrying a browser's own headers,
+// per-chunk retries resuming at the byte already in, a
+// fresh-extraction URL swap when YouTube refuses a chunk
+// (403), a stall watchdog so no wait can hang silently,
+// and an abort that unwinds at once. Fix #2 kept that byte
+// path exactly as it was and changed only where the URLs
+// come from (the channel above) — plus the refusal's
+// wording: a download YouTube refused to the end no longer
+// blames the user's internet connection (see
+// _RangedDownloader._namedFailure).
 //
 // Downloads land in the app's private files folder, in a
 // clipper subfolder — the photo-to-video rule: a downloaded
@@ -54,7 +76,6 @@ import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
-import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 import '../engine/ffmpeg_runner.dart';
 import 'clipper_source.dart';
@@ -96,32 +117,174 @@ List<String> clipperMergeArgs({
       outputPath,
     ];
 
-// The YouTube clients a manifest is asked from, in order
-// (hotfix — see the file note): the package unions the
-// streams across clients, deduping by tag with the FIRST
-// client winning, so the safari and iOS answers — whose
-// URLs accept repeated ranged downloads — name the URLs a
-// download starts from, and the android answer stands
-// behind them as the fallback that always replies.
-final List<YoutubeApiClient> clipperManifestClients = [
-  YoutubeApiClient.safari,
-  YoutubeApiClient.ios,
-  YoutubeApiClient.androidSdkless,
-];
+// One extracted stream's download handle (fix #2): what a
+// candidate (clipper_source.dart) carries as its opaque
+// handle — the two facts the byte path needs and nothing
+// more: the stream's itag (its identity, for the fresh-URL
+// refetch) and the URL the extraction answered for it.
+// Before fix #2 the handle was the old package's stream
+// object; the channel answers plain maps, so the handle is
+// now this plain pair.
+class ClipperStreamHandle {
+  // The stream's itag: its identity across extractions (a
+  // refetch finds the SAME stream in a fresh extraction by
+  // this number).
+  final int itag;
+
+  // The download URL the extraction answered for the
+  // stream. Treated as spendable: a 403 means it is spent
+  // and a fresh extraction answers a new one (see
+  // _RangedDownloader).
+  final Uri url;
+
+  const ClipperStreamHandle({required this.itag, required this.url});
+}
+
+// Answers the extraction payload for one video: the plain
+// map the "editor/clipper" channel answers (title, author,
+// durationSeconds, thumbnailUrl, and the streams list of
+// plain stream maps — see ClipperExtractor.kt). The
+// production answer asks the platform (see
+// _channelExtract); tests inject a fabricated payload, so
+// no test ever needs a phone or the network.
+typedef ClipperExtract = Future<Map<String, dynamic>> Function(
+  String videoId,
+);
+
+// The platform channel the extraction runs through. The
+// name must match MainActivity.kt exactly.
+const MethodChannel _clipperChannel = MethodChannel('editor/clipper');
+
+// The production extraction (see [ClipperExtract]): asks
+// the platform channel to run NewPipeExtractor on the
+// video. The channel's failures arrive as PlatformException
+// with named codes, which clipperExceptionFor turns into
+// the door's plain-words failures.
+Future<Map<String, dynamic>> _channelExtract(String videoId) async {
+  // The channel's answer (null only when the platform had
+  // nothing to say at all — answered as a failed fetch
+  // below, never as an empty video).
+  final payload = await _clipperChannel.invokeMapMethod<String, dynamic>(
+    'extract',
+    {'videoId': videoId},
+  );
+  if (payload == null) {
+    throw const ClipperException(
+      ClipperErrorKind.unavailable,
+      'This video could not be fetched.',
+    );
+  }
+  return payload;
+}
+
+// Builds the confirm card's facts from one extraction
+// payload (fix #2): the payload's stream maps become
+// candidate facts (see _candidateFromStreamMap), the pure
+// pairing (clipper_source.dart) turns them into quality
+// options, and the video's facts ride along. A payload
+// whose streams pair into NO option fails with
+// [ClipperErrorKind.noPlayableStream], exactly as the old
+// manifest path did.
+ClipperVideoInfo clipperInfoFromExtractPayload(
+  String videoId,
+  Map<String, dynamic> payload,
+) {
+  // The payload's streams as candidate facts: entries that
+  // are not maps, name an unknown kind, or carry no URL
+  // are skipped — a stream that cannot be downloaded must
+  // never be offered.
+  final candidates = <ClipperStreamCandidate>[];
+  // The payload's stream list (absent = no streams).
+  final rawStreams = payload['streams'];
+  if (rawStreams is List) {
+    for (final raw in rawStreams) {
+      if (raw is! Map) continue;
+      // One stream map as a candidate (null = unusable).
+      final candidate =
+          _candidateFromStreamMap(raw.cast<String, dynamic>());
+      if (candidate != null) candidates.add(candidate);
+    }
+  }
+  // The quality options the card will offer.
+  final options = buildClipperQualityOptions(candidates);
+  if (options.isEmpty) {
+    throw const ClipperException(
+      ClipperErrorKind.noPlayableStream,
+      'YouTube did not offer a playable file for this '
+      'video, so there is nothing to download.',
+    );
+  }
+  // The length, in the seconds the extractor stated (0 =
+  // not stated; the card then shows no length rather than
+  // a wrong one).
+  final seconds = (payload['durationSeconds'] as num?)?.toInt() ?? 0;
+  return ClipperVideoInfo(
+    videoId: videoId,
+    title: payload['title'] as String? ?? '',
+    author: payload['author'] as String? ?? '',
+    duration: Duration(seconds: seconds),
+    thumbnailUrl: payload['thumbnailUrl'] as String? ?? '',
+    options: options,
+  );
+}
+
+// One stream map from the extraction payload, as a
+// candidate fact (fix #2): the kind word names the family
+// ('muxed', 'videoOnly', 'audioOnly'), the numbers and
+// codec words are the extractor's own, and the download
+// handle is the itag + URL pair (see ClipperStreamHandle).
+// Null when the map names an unknown kind or carries no
+// URL — an undownloadable stream is never offered.
+ClipperStreamCandidate? _candidateFromStreamMap(
+  Map<String, dynamic> map,
+) {
+  // The stream family, from the payload's kind word.
+  final kind = switch (map['kind'] as String? ?? '') {
+    'muxed' => ClipperStreamKind.muxed,
+    'videoOnly' => ClipperStreamKind.videoOnly,
+    'audioOnly' => ClipperStreamKind.audioOnly,
+    _ => null,
+  };
+  if (kind == null) return null;
+  // The stream's URL: no URL, no candidate.
+  final urlText = map['url'] as String? ?? '';
+  // The URL parsed (null when the text is not a URL).
+  final url = urlText.isEmpty ? null : Uri.tryParse(urlText);
+  if (url == null) return null;
+  // The stream's itag: its identity for the refetch.
+  final itag = (map['itag'] as num?)?.toInt() ?? 0;
+  return ClipperStreamCandidate(
+    kind: kind,
+    width: (map['width'] as num?)?.toInt() ?? 0,
+    height: (map['height'] as num?)?.toInt() ?? 0,
+    sizeBytes: (map['sizeBytes'] as num?)?.toInt() ?? 0,
+    container: map['container'] as String? ?? '',
+    videoCodec: map['videoCodec'] as String? ?? '',
+    audioCodec: map['audioCodec'] as String? ?? '',
+    bitrateBps: (map['bitrateBps'] as num?)?.toInt() ?? 0,
+    // An unmarked track is the video's own sound; the
+    // extractor marks the original track explicitly, and
+    // the channel folds "original or unmarked" into this
+    // one fact (see ClipperExtractor.kt).
+    isDefaultAudio: map['isDefaultAudio'] as bool? ?? false,
+    handle: ClipperStreamHandle(itag: itag, url: url),
+  );
+}
 
 // Answers a fresh download URL for one stream of one
 // video: given the video's id and the stream's tag, the
-// fresh manifest's URL for that same stream, or null when
-// the fresh manifest no longer offers it. The ranged
-// downloader's 403 recovery rides on this (see
-// _RangedDownloader); the production answer asks YouTube
-// again through the package, tests inject their own.
+// fresh extraction's URL for that same stream, or null
+// when the fresh extraction no longer offers it. The
+// ranged downloader's 403 recovery rides on this (see
+// _RangedDownloader); the production answer extracts again
+// through the channel, tests inject their own.
 typedef ClipperUrlRefetch = Future<Uri?> Function(String videoId, int tag);
 
 // The headers every ranged ask carries, copied exactly
-// from the package's own YoutubeHttpClient.defaultHeaders:
-// googlevideo refuses a bare Range ask, and these are the
-// headers its own client sends with every request.
+// from the old package client's own default headers (a
+// desktop browser's set): googlevideo refuses a bare Range
+// ask, and these are the headers a browser-like client
+// sends with every request.
 const Map<String, String> _googleVideoHeaders = {
   'user-agent':
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.18 Safari/537.36',
@@ -131,50 +294,96 @@ const Map<String, String> _googleVideoHeaders = {
   'accept-language': 'en-US,en;q=0.5',
 };
 
-// Turns an error the package (or the network beneath it)
-// threw into the door's named failures (clipper_source.dart
-// lists the kinds). The mapping reads the package's own
-// exception types first, then the words of its unplayable
-// reasons (that is where "age-restricted" and "still live"
-// are told apart), then the network's own error types.
+// Turns an error the extraction (or the network beneath
+// it) threw into the door's named failures
+// (clipper_source.dart lists the kinds). Since fix #2 the
+// extraction runs behind the platform channel, so its
+// failures arrive as PlatformExceptions whose CODE the
+// Kotlin side chose (see ClipperExtractor.kt): each code
+// gets its plain-words sentence here, so the user reads
+// one voice. The network's own error types (a socket that
+// never opened before any byte flowed) keep the one
+// connectivity sentence — the only place that sentence
+// belongs (see also _RangedDownloader._namedFailure).
 ClipperException clipperExceptionFor(Object error) {
   // One of ours already: pass it through untouched.
   if (error is ClipperException) return error;
-  // Private, deleted, or never existed.
-  if (error is VideoUnavailableException) {
-    return const ClipperException(
-      ClipperErrorKind.unavailable,
-      'This video is unavailable — it may be private or deleted.',
-    );
+  // The channel's named failures, by their codes.
+  if (error is PlatformException) {
+    switch (error.code) {
+      case 'unavailable':
+        // Private, deleted, or never existed.
+        return const ClipperException(
+          ClipperErrorKind.unavailable,
+          'This video is unavailable — it may be private or deleted.',
+        );
+      case 'ageRestricted':
+        // Age-restricted: this app cannot sign in, and
+        // says so plainly.
+        return const ClipperException(
+          ClipperErrorKind.ageRestricted,
+          'This video is age-restricted. This app cannot sign '
+          'in to YouTube, so age-restricted videos cannot be '
+          'fetched.',
+        );
+      case 'liveStream':
+        // An ongoing live stream: no finished file exists yet.
+        return const ClipperException(
+          ClipperErrorKind.liveStream,
+          'This is a live stream that has not finished yet. '
+          'Try again once it has ended and the replay is up.',
+        );
+      case 'paid':
+        // Paid or members-only: not this app's to fetch.
+        return const ClipperException(
+          ClipperErrorKind.unavailable,
+          'This video is paid or members-only content, so it '
+          'cannot be fetched.',
+        );
+      case 'geoBlocked':
+        // YouTube does not offer this video in the viewer's
+        // country.
+        return const ClipperException(
+          ClipperErrorKind.unavailable,
+          'YouTube does not offer this video in your country, '
+          'so it cannot be fetched.',
+        );
+      case 'captcha':
+        // YouTube is demanding a human check (a captcha or
+        // a not-a-bot sign-in): the app cannot complete one,
+        // and the honest advice is to wait and retry.
+        return const ClipperException(
+          ClipperErrorKind.unavailable,
+          'YouTube is asking for a human check right now, so '
+          'videos cannot be fetched. Please wait a while and '
+          'try again.',
+        );
+      case 'network':
+        // The channel's own network failure: YouTube could
+        // not be reached at all.
+        return const ClipperException(
+          ClipperErrorKind.network,
+          'Could not reach YouTube. Check your internet '
+          'connection and try again.',
+        );
+      default:
+        // Any other channel failure: keep its real message
+        // (LESSONS rule 3 — the real error, never a generic
+        // "failed").
+        return ClipperException(
+          ClipperErrorKind.unavailable,
+          'This video could not be fetched: '
+          '${error.message ?? error.code}',
+        );
+    }
   }
-  // Unplayable for a reason the message names.
-  if (error is VideoUnplayableException) {
-    // The reason's words, folded for matching.
-    final words = error.message.toLowerCase();
-    // An ongoing live stream: no finished file exists yet.
-    if (words.contains('live stream') || words.contains('livestream')) {
-      return const ClipperException(
-        ClipperErrorKind.liveStream,
-        'This is a live stream that has not finished yet. '
-        'Try again once it has ended and the replay is up.',
-      );
-    }
-    // Age-restricted (YouTube's reason speaks of signing in
-    // to confirm an age): this app cannot sign in, and says
-    // so plainly.
-    if (words.contains('age') || words.contains('sign in')) {
-      return const ClipperException(
-        ClipperErrorKind.ageRestricted,
-        'This video is age-restricted. This app cannot sign '
-        'in to YouTube, so age-restricted videos cannot be '
-        'fetched.',
-      );
-    }
-    // Any other restriction: unavailable, in plain words.
+  // No channel at all (a platform this door does not run
+  // on): named plainly, never posed as a video problem.
+  if (error is MissingPluginException) {
     return const ClipperException(
       ClipperErrorKind.unavailable,
-      'This video cannot be played outside YouTube, so it '
-      'cannot be fetched.',
+      'Fetching a YouTube video works only in the Android '
+      'app.',
     );
   }
   // The network's own failures: no connection, a socket
@@ -189,9 +398,9 @@ ClipperException clipperExceptionFor(Object error) {
       'connection and try again.',
     );
   }
-  // Anything else the package said: keep its real first
-  // line in the message (LESSONS rule 3 — the real error,
-  // never a generic "failed").
+  // Anything else the extraction said: keep its real words
+  // in the message (LESSONS rule 3 — the real error, never
+  // a generic "failed").
   return ClipperException(
     ClipperErrorKind.unavailable,
     'This video could not be fetched: $error',
@@ -218,9 +427,15 @@ class YoutubeClipperSource implements ClipperSource {
   final http.Client Function() _httpClientFactory;
 
   // The injected fresh-URL answer for the 403 recovery
-  // (null = ask YouTube again through the package — see
+  // (null = extract again through the channel — see
   // _freshStreamUrl).
   final ClipperUrlRefetch? _urlRefetchOverride;
+
+  // The injected extraction answer (null = ask the
+  // platform channel — see _extractPayload). Tests inject
+  // a fabricated payload, so the fetch path is exercised
+  // with no phone and no network.
+  final ClipperExtract? _extractOverride;
 
   // The stall watchdog's patience for downloads: how long
   // a wait with no bytes may run before the attempt is
@@ -238,12 +453,14 @@ class YoutubeClipperSource implements ClipperSource {
     FfmpegRunner? runner,
     http.Client Function()? httpClientFactory,
     ClipperUrlRefetch? urlRefetch,
+    ClipperExtract? extract,
     Duration stallTimeout = const Duration(seconds: 20),
     Duration retryBackoff = const Duration(milliseconds: 250),
   })  : _filesDirOverride = filesDirPath,
         _runner = runner ?? createDefaultRunner(),
         _httpClientFactory = httpClientFactory ?? http.Client.new,
         _urlRefetchOverride = urlRefetch,
+        _extractOverride = extract,
         _stallWatchdog = stallTimeout,
         _retryPauseUnit = retryBackoff;
 
@@ -277,137 +494,66 @@ class YoutubeClipperSource implements ClipperSource {
     return folder;
   }
 
+  // The extraction payload for [videoId] (fix #2): the
+  // injected answer wins (tests); production asks the
+  // platform channel, which runs NewPipeExtractor on the
+  // phone (see _channelExtract and ClipperExtractor.kt).
+  Future<Map<String, dynamic>> _extractPayload(String videoId) {
+    // The injected answer wins (tests).
+    final override = _extractOverride;
+    if (override != null) return override(videoId);
+    return _channelExtract(videoId);
+  }
+
   // The fresh download URL for [videoId]'s stream [tag]
   // (the 403 recovery's refetch — see _RangedDownloader):
-  // asks YouTube again with the manifest client list and
-  // finds the same stream in the fresh manifest. The
-  // injected answer wins (tests); production reads it
-  // through the package. Null when the fresh manifest no
-  // longer offers the stream; a fetch failure throws, and
-  // the downloader names it — never a hang, never a guess.
+  // extracts again and finds the same stream — by its
+  // itag — in the fresh payload. The injected answer wins
+  // (tests); production extracts through the channel.
+  // Null when the fresh extraction no longer offers the
+  // stream; an extraction failure throws, and the
+  // downloader names it — never a hang, never a guess.
   Future<Uri?> _freshStreamUrl(String videoId, int tag) async {
     // The injected answer wins (tests).
     final override = _urlRefetchOverride;
     if (override != null) return override(videoId, tag);
-    // A fresh client for this lookup, closed on every way
-    // out (the download's byte path makes its own).
-    final yt = YoutubeExplode();
-    try {
-      // The fresh manifest, from the same client list the
-      // fetch used (see clipperManifestClients).
-      final manifest = await yt.videos.streamsClient.getManifest(
-        videoId,
-        ytClients: clipperManifestClients,
-      );
-      // The same stream in the fresh manifest, or none.
-      for (final stream in manifest.streams) {
-        if (stream.tag == tag) return stream.url;
+    // The fresh extraction's payload.
+    final payload = await _extractPayload(videoId);
+    // Its stream list (absent = no streams).
+    final rawStreams = payload['streams'];
+    if (rawStreams is List) {
+      for (final raw in rawStreams) {
+        if (raw is! Map) continue;
+        // The same stream, by its itag: its fresh URL.
+        if ((raw['itag'] as num?)?.toInt() == tag) {
+          // The fresh URL's text (absent = unusable).
+          final urlText = raw['url'] as String? ?? '';
+          if (urlText.isNotEmpty) return Uri.tryParse(urlText);
+        }
       }
-      return null;
-    } finally {
-      // The lookup is over either way.
-      yt.close();
     }
+    return null;
   }
 
   @override
   Future<ClipperVideoInfo> fetchInfo(String videoId) async {
-    // A fresh client for this lookup, closed on every way
-    // out (the client is a thin HTTP wrapper; the download
-    // makes its own).
-    final yt = YoutubeExplode();
     try {
-      // The video's facts: title, channel, length, picture.
-      final video = await yt.videos.get(videoId);
-      // The streams YouTube offers for it, asked from the
-      // manifest client list (hotfix — see
-      // clipperManifestClients: the first clients' URLs are
-      // the range-friendly ones a download can pour). This
-      // is the call that refuses the unplayable ones
-      // (private, age-restricted, still live) — its
-      // exceptions are mapped below.
-      final manifest = await yt.videos.streamsClient.getManifest(
-        videoId,
-        ytClients: clipperManifestClients,
-      );
-      // The whole manifest as plain candidate facts (wave
-      // 66): single-file streams, picture-only streams and
-      // sound-only streams alike, each keeping the
-      // package's stream object as its opaque handle. The
-      // pure pairing (clipper_source.dart) turns these
-      // into the card's quality options.
-      final candidates = <ClipperStreamCandidate>[
-        // Single-file streams: picture and sound together.
-        for (final stream in manifest.muxed)
-          ClipperStreamCandidate(
-            kind: ClipperStreamKind.muxed,
-            width: stream.videoResolution.width,
-            height: stream.videoResolution.height,
-            sizeBytes: stream.size.totalBytes,
-            container: stream.container.name,
-            videoCodec: stream.videoCodec,
-            audioCodec: stream.audioCodec,
-            bitrateBps: stream.bitrate.bitsPerSecond,
-            // An unmarked track is the video's own sound.
-            isDefaultAudio: stream.audioTrack?.audioIsDefault ?? true,
-            handle: stream,
-          ),
-        // Picture-only streams: the tall frames live here.
-        for (final stream in manifest.videoOnly)
-          ClipperStreamCandidate(
-            kind: ClipperStreamKind.videoOnly,
-            width: stream.videoResolution.width,
-            height: stream.videoResolution.height,
-            sizeBytes: stream.size.totalBytes,
-            container: stream.container.name,
-            videoCodec: stream.videoCodec,
-            bitrateBps: stream.bitrate.bitsPerSecond,
-            handle: stream,
-          ),
-        // Sound-only streams: the pairs' other half.
-        for (final stream in manifest.audioOnly)
-          ClipperStreamCandidate(
-            kind: ClipperStreamKind.audioOnly,
-            width: 0,
-            height: 0,
-            sizeBytes: stream.size.totalBytes,
-            container: stream.container.name,
-            audioCodec: stream.audioCodec,
-            bitrateBps: stream.bitrate.bitsPerSecond,
-            // An unmarked track is the video's own sound.
-            isDefaultAudio: stream.audioTrack?.audioIsDefault ?? true,
-            handle: stream,
-          ),
-      ];
-      // The quality options the card will offer.
-      final options = buildClipperQualityOptions(candidates);
-      if (options.isEmpty) {
-        throw const ClipperException(
-          ClipperErrorKind.noPlayableStream,
-          'YouTube did not offer a playable file for this '
-          'video, so there is nothing to download.',
-        );
-      }
-      return ClipperVideoInfo(
-        videoId: videoId,
-        title: video.title,
-        author: video.author,
-        // A live or premiere listing may carry no length;
-        // zero then means "not stated", and the card shows
-        // no length rather than a wrong one.
-        duration: video.duration ?? Duration.zero,
-        thumbnailUrl: video.thumbnails.highResUrl,
-        options: options,
-      );
+      // The extraction: this is the step that refuses the
+      // unplayable ones (private, age-restricted, paid,
+      // still live) — its failures arrive as the channel's
+      // named codes and are mapped below.
+      final payload = await _extractPayload(videoId);
+      // The payload as the card's facts: stream maps to
+      // candidates, candidates to quality options (a
+      // payload with no pairable stream refuses here with
+      // noPlayableStream — see clipperInfoFromExtractPayload).
+      return clipperInfoFromExtractPayload(videoId, payload);
     } on ClipperException {
       // One of ours (the no-stream refusal): untouched.
       rethrow;
     } catch (error) {
-      // The package's or the network's words, named.
+      // The channel's or the network's words, named.
       throw clipperExceptionFor(error);
-    } finally {
-      // The lookup is over either way.
-      yt.close();
     }
   }
 
@@ -670,7 +816,7 @@ class _ExplodeDownload implements ClipperDownload {
     if (_cancelled) return;
     // The part's stream, back from its opaque handle.
     final handle = part.handle;
-    if (handle is! StreamInfo) {
+    if (handle is! ClipperStreamHandle) {
       throw const ClipperException(
         ClipperErrorKind.storage,
         'The download could not be started.',
@@ -693,7 +839,7 @@ class _ExplodeDownload implements ClipperDownload {
         url: handle.url,
         total: part.sizeBytes,
         videoId: _info.videoId,
-        tag: handle.tag,
+        tag: handle.itag,
         sink: _sink!,
         report: (received, total) {
           // A cancelled (or ended) download reports nothing
@@ -814,7 +960,7 @@ class _ExplodeDownload implements ClipperDownload {
 // refetch path (and the final named failure) tells apart.
 enum _FailureCause {
   // YouTube refused the ask (HTTP 403): the URL has spent
-  // its allowance — a fresh manifest URL is the cure.
+  // its allowance — a fresh extraction URL is the cure.
   refused,
 
   // The bytes stopped: the stall watchdog fired, waiting
@@ -860,7 +1006,7 @@ class _PourAborted implements Exception {
 // the injected HTTP client factory, each chunk position
 // retried up to 3 times resuming at the byte already in
 // (never restarting a part from zero), a position YouTube
-// refuses (403) healed by swapping in a fresh manifest URL
+// refuses (403) healed by swapping in a fresh extraction URL
 // (up to 6 refetches per part), and a stall watchdog that
 // aborts any wait — for headers or for bytes — that runs
 // past its patience. Every wait races the abort signal, so
@@ -876,7 +1022,7 @@ class _RangedDownloader {
   final http.Client Function() _makeClient;
 
   // Answers a fresh download URL for a refused stream
-  // (the source's manifest refetch).
+  // (the source's extraction refetch).
   final ClipperUrlRefetch _freshUrl;
 
   // How long a wait with no bytes may run before the
@@ -912,7 +1058,7 @@ class _RangedDownloader {
   })  : _makeClient = clientFactory,
         _freshUrl = refetchUrl;
 
-  // One chunk's span: the size the package itself aims for
+  // One chunk's span: the size the old package aimed for
   // (~10 MB) — small enough that a refused chunk wastes
   // little, large enough that a big file is a handful of
   // requests.
@@ -923,7 +1069,7 @@ class _RangedDownloader {
   // named failure).
   static const int _maxAttempts = 3;
 
-  // Fresh manifest URLs one part may burn through before
+  // Fresh extraction URLs one part may burn through before
   // the download admits defeat in plain words.
   static const int _maxRefetches = 6;
 
@@ -1032,10 +1178,10 @@ class _RangedDownloader {
               continue;
             }
             // The position's attempts are spent: heal it
-            // with a fresh manifest URL while refetches
+            // with a fresh extraction URL while refetches
             // remain.
             if (refetches >= _maxRefetches) {
-              throw _namedFailure(lastFailure);
+              throw _namedFailure(lastFailure, receivedBytes: received);
             }
             refetches++;
             // The fresh URL for the same stream. A refetch
@@ -1048,9 +1194,11 @@ class _RangedDownloader {
               // abort() landed during the refetch: stop.
               return;
             } catch (_) {
-              throw _namedFailure(lastFailure);
+              throw _namedFailure(lastFailure, receivedBytes: received);
             }
-            if (fresh == null) throw _namedFailure(lastFailure);
+            if (fresh == null) {
+              throw _namedFailure(lastFailure, receivedBytes: received);
+            }
             currentUrl = fresh;
             attempts = 0;
           }
@@ -1095,7 +1243,7 @@ class _RangedDownloader {
       onBytes(landed);
     }
 
-    // The ranged ask, carrying the package client's own
+    // The ranged ask, carrying the browser client's own
     // headers (see _googleVideoHeaders): without them
     // googlevideo refuses the range outright. An unstated
     // total asks open-endedly, from the byte in hand.
@@ -1340,29 +1488,69 @@ class _RangedDownloader {
   }
 
   // The plain-words failure a spent download ends with,
-  // shaped by what actually went wrong. The kind is
-  // network throughout: from the user's seat every one of
-  // these is the connection or YouTube's answer failing —
-  // and the words say which.
-  ClipperException _namedFailure(_AttemptFailure? failure) {
+  // shaped by what actually went wrong — and honest about
+  // whose fault it was (fix #2's wording rule): a refusal
+  // YouTube repeated to the very end is named as YouTube's
+  // refusal, NEVER as the user's connection (the v2.3.1
+  // failure blamed a fast, working connection, which sent
+  // the user checking a healthy Wi-Fi). The connectivity
+  // sentence survives in exactly one place here: a network
+  // failure before ANY byte flowed, which is a genuine
+  // could-not-reach-it failure. The kind is network
+  // throughout: from the user's seat every one of these is
+  // the transfer failing, and the words say how.
+  ClipperException _namedFailure(
+    _AttemptFailure? failure, {
+    required int receivedBytes,
+  }) {
     switch (failure?.cause) {
       case _FailureCause.refused:
+        // YouTube refused, again and again, fresh URLs
+        // included: the refusal is YouTube's, stated as
+        // such — the connection demonstrably worked (the
+        // refusals ARRIVED through it).
         return const ClipperException(
           ClipperErrorKind.network,
-          'YouTube kept refusing the download. Check your '
-          'internet connection and try again.',
+          'YouTube kept refusing this download, even with '
+          'fresh links fetched again and again — the refusal '
+          'came from YouTube, not from your connection. '
+          'Please try again later.',
         );
       case _FailureCause.stalled:
+        // The bytes stopped and no restart revived them:
+        // named as a stall, with no blame assigned either
+        // way — a stall alone cannot prove whose side
+        // stopped.
         return const ClipperException(
           ClipperErrorKind.network,
           'The download stalled and could not be restarted. '
-          'Check your internet connection and try again.',
+          'Please try again.',
         );
-      default:
+      case _FailureCause.network:
+        // A network failure before any byte flowed is the
+        // one genuine connectivity failure: YouTube was
+        // never reached at all.
+        if (receivedBytes == 0) {
+          return const ClipperException(
+            ClipperErrorKind.network,
+            'Could not reach YouTube. Check your internet '
+            'connection and try again.',
+          );
+        }
+        // Bytes had flowed before the break: a broken
+        // transfer, stated without blame.
         return const ClipperException(
           ClipperErrorKind.network,
-          'The download could not be finished. Check your '
-          'internet connection and try again.',
+          'The download broke partway and could not be '
+          'finished. Please try again.',
+        );
+      default:
+        // An early-ended answer (or no recorded cause):
+        // the download simply did not finish.
+        return const ClipperException(
+          ClipperErrorKind.network,
+          'The download could not be finished. Please try '
+          'again.',
         );
     }
   }
