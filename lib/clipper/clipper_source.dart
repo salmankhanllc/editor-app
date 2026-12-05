@@ -20,7 +20,7 @@
 //
 // The YouTube access sits behind the [ClipperSource]
 // interface: the real source (youtube_clipper_source.dart)
-// talks to YouTube through the youtube_explode_dart package,
+// runs NewPipeExtractor behind the platform channel,
 // and tests drive a fake (test/fakes.dart), so no test ever
 // touches the network. The two pure decisions of the door —
 // which video id a pasted link names, and how the offered
