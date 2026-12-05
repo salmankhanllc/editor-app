@@ -35,6 +35,12 @@
 //     PNG written to the asked path plus the share of the
 //     frame the person covers (see PersonSegmenter.kt and
 //     lib/engine/person_segmenter.dart).
+//   - "editor/faces" (Direct Clips, wave 80): Dart hands
+//     over one still frame's path and asks here to read the
+//     largest face in it with ML Kit's on-device face
+//     detection (never an upload), answering with the
+//     face's box as fractions of the frame (see
+//     FaceFinder.kt and lib/engine/face_finder.dart).
 
 package com.sal.editor
 
@@ -224,6 +230,24 @@ class MainActivity : FlutterActivity() {
                     "segment" -> PersonSegmenter.segment(
                         call.argument<String>("imagePath"),
                         call.argument<String>("maskPath"),
+                        result
+                    )
+                    else -> result.notImplemented()
+                }
+            }
+        // The channel name must match face_finder.dart
+        // exactly. The work itself lives in FaceFinder.kt:
+        // the model run is phone work, so it runs on that
+        // object's background lane and answers when it
+        // lands.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "editor/faces")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    // Read one frame's largest face box (see
+                    // FaceFinder.kt for the payload shape
+                    // and the error codes).
+                    "findFace" -> FaceFinder.findFace(
+                        call.argument<String>("imagePath"),
                         result
                     )
                     else -> result.notImplemented()
