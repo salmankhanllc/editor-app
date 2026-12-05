@@ -82,6 +82,16 @@ android {
             } else {
                 signingConfigs.getByName("debug")
             }
+            // R8 rule files for the release build: AGP's optimized
+            // defaults first, then this app's own proguard-rules.pro —
+            // the file that silences Rhino's desktop-only java.beans
+            // references (pulled in by NewPipeExtractor) so R8 does
+            // not abort the release build. Without this wiring R8
+            // never reads that file.
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
 }
