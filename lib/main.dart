@@ -28,7 +28,9 @@ import 'clipper/clipper_source.dart';
 import 'engine/filter_preview_service.dart';
 import 'engine/photo_preview_service.dart';
 import 'engine/photo_video_service.dart';
+import 'engine/scene_service.dart';
 import 'engine/project_package.dart';
+import 'engine/prompter_camera.dart';
 import 'engine/thumbnail_service.dart';
 import 'settings/editor_defaults.dart';
 import 'ui/app_shell.dart';
@@ -71,7 +73,9 @@ class EditorApp extends StatefulWidget {
     this.packagePicker,
     this.photoVideoService,
     this.photoVideoPicker,
+    this.sceneService,
     this.clipperSource,
+    this.prompterCamera,
   });
 
   // The string store behind accounts + defaults + the project
@@ -124,11 +128,22 @@ class EditorApp extends StatefulWidget {
   // Null = the real file picker.
   final Future<String?> Function()? photoVideoPicker;
 
+  // Optional 3D Photo Scene baker for the shell's Photo to
+  // Video door (wave 79), handed on to the shell (tests pass
+  // a fake). Null = the real platform one.
+  final PhotoSceneService? sceneService;
+
   // Optional YouTube source for the shell's Clipper door,
   // handed on to the shell (tests pass a fake, so the door's
   // flow runs without the network). Null = the real YouTube
   // source.
   final ClipperSource? clipperSource;
+
+  // Optional camera for the shell's Teleprompter door,
+  // handed on to the shell (tests pass a fake, so the door's
+  // record flow runs without a phone). Null = the real
+  // plugin camera.
+  final PrompterCamera? prompterCamera;
 
   @override
   State<EditorApp> createState() => _EditorAppState();
@@ -185,7 +200,9 @@ class _EditorAppState extends State<EditorApp> {
         packagePicker: widget.packagePicker,
         photoVideoService: widget.photoVideoService,
         photoVideoPicker: widget.photoVideoPicker,
+        sceneService: widget.sceneService,
         clipperSource: widget.clipperSource,
+        prompterCamera: widget.prompterCamera,
         onAccentChanged: _onAccentChanged,
       ),
     );
