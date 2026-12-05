@@ -83,6 +83,7 @@ import '../engine/photo_video_builder.dart';
 import '../engine/photo_video_service.dart';
 import '../engine/scene_service.dart';
 import '../engine/direct_clip_service.dart';
+import '../engine/direct_clip_session.dart';
 import 'scene_sheet.dart';
 import '../engine/project_package.dart';
 import '../engine/thumbnail_service.dart';
@@ -285,6 +286,7 @@ class AppShell extends StatefulWidget {
     this.sceneService,
     this.clipperSource,
     this.directClipService,
+    this.directClipSessionStore,
     this.prompterCamera,
     this.onAccentChanged,
   });
@@ -352,6 +354,11 @@ class AppShell extends StatefulWidget {
   // run without a real render.
   final DirectClipService? directClipService;
 
+  // Optional Direct Clips session store (wave 82): the
+  // sheet's on-disk memory, handed on to both homes with
+  // the service. Null = the real app-files store.
+  final DirectClipSessionStore? directClipSessionStore;
+
   // Optional camera for the Teleprompter door (Home's
   // Teleprompter card): the phone's camera behind its seam.
   // Null = the real plugin camera; tests pass a fake, so the
@@ -416,6 +423,13 @@ class _AppShellState extends State<AppShell> {
   // serves the Clipper door.)
   late final DirectClipService _directClips =
       widget.directClipService ?? createDefaultDirectClipService();
+
+  // The Direct Clips session store (wave 82) both homes
+  // hand the sheet: the one handed in, or the real
+  // app-files store.
+  late final DirectClipSessionStore _directClipSession =
+      widget.directClipSessionStore ??
+          createDefaultDirectClipSessionStore();
 
   // The camera behind the Teleprompter door (Home's
   // Teleprompter card): the one handed in, or the real one.
@@ -807,6 +821,8 @@ class _AppShellState extends State<AppShell> {
             // one handed in, or the editor's own over its
             // engine pieces.
             directClipService: widget.directClipService,
+            // The session store rides with it (wave 82).
+            directClipSessionStore: _directClipSession,
           ),
         ),
       ),
@@ -1276,7 +1292,9 @@ class _AppShellState extends State<AppShell> {
     final result = await Navigator.of(context).push<ClipperResult>(
       MaterialPageRoute<ClipperResult>(
         builder: (_) => ClipperScreen(
-            source: _clipper, directClipService: _directClips),
+            source: _clipper,
+            directClipService: _directClips,
+            directClipSessionStore: _directClipSession),
       ),
     );
     if (result == null || !mounted) return;
