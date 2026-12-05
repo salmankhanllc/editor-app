@@ -1,0 +1,403 @@
+// direct_clip_moments.dart — PlayCut Direct Clips' moment
+// hunting (wave 80): the PURE half of the finder. From a
+// video's per-second loudness series (measured by the
+// Wave 76 route — engine/moment_finder.dart's measure)
+// and its heard speech (the caption recogniser's timed
+// segments) it shapes and scores the moments the Make
+// Clips sheet proposes.
+//
+// The phone's own way, stated plainly (the limit sal
+// agreed on 2026-12-01): NO AI picks these moments. The
+// score is two honest signals and nothing else —
+//   * LOUDNESS: how far the moment's peak stands above
+//     the video's own usual loudness (its median), the
+//     Loud Moments yardstick (findLoudMoments).
+//   * SPEECH: how much talking the window holds. A loud
+//     stretch with no words in it (a crash, a cheer over
+//     music) scores low on purpose — it is capped well
+//     under what the same loudness earns with speech.
+// The window is shaped around the peak and SNAPPED to
+// speech boundaries, so a clip never starts or ends in
+// the middle of a sentence the recogniser heard, and its
+// length is held to the 15–60 seconds a short clip wants.
+//
+// Everything here is pure Dart — no ffmpeg, no phone —
+// so the whole rule is unit-tested exactly, and the
+// service (engine/direct_clip_service.dart) only ever
+// feeds it measurements and carries its answers.
+
+import '../models/direct_clip.dart';
+import 'caption_recognizer.dart';
+import 'moment_finder.dart';
+
+// The most moments one analysis proposes. The sheet's
+// count choice picks from these (default 3, up to this
+// cap), so a longer list would only bury the strong
+// ones under the weak.
+const int maxClipMoments = 10;
+
+// The count the sheet starts on: the GTA6 Clipper's own
+// default — three clips from one video.
+const int defaultClipCount = 3;
+
+// The shortest window a moment may take: under this a
+// clip is a fragment, not a moment. (A video shorter
+// than this is itself the only moment it can offer —
+// the shaping below then takes the whole video.)
+const Duration clipMomentMinLength = Duration(seconds: 15);
+
+// The longest window a moment may take: a short clip's
+// ceiling. A shaped window running past it is pulled
+// back — to a sentence end when one stands inside the
+// cap, so the cut still lands between sentences.
+const Duration clipMomentMaxLength = Duration(seconds: 60);
+
+// The room two PICKED moments must keep between them
+// (see pickTopMoments): clips carved from neighbouring
+// peaks would repeat each other's best seconds.
+const Duration clipMomentMinGap = Duration(seconds: 5);
+
+// The window's first shape around its peak: a run-up
+// before it and the longer tail after it — thirty
+// seconds in all, the Loud Moments shape widened a
+// little at the front so the peak's own sentence
+// usually starts inside the window.
+const Duration _peakBefore = Duration(seconds: 10);
+const Duration _peakAfter = Duration(seconds: 20);
+
+// The loudness a peak must stand over the usual level
+// to earn full loudness marks: 15 dB over the median is
+// a shout over speech, well past the 6 dB candidacy
+// line (MomentFinder.thresholdDb).
+const double _fullLoudDb = 15;
+
+// The speech rate that earns full speech marks, in
+// words per second: 2.5 is fast, excited talking (150
+// words a minute); ordinary speech earns its share.
+const double _fullSpeechWps = 2.5;
+
+// The score's two weights when speech stands in the
+// window: loudness a little ahead of speech (a clip is
+// first of all a MOMENT — the shout is the hook, the
+// words are what make it more than a noise).
+const double _loudWeight = 0.55;
+const double _speechWeight = 0.45;
+
+// The share of its loudness marks a wordless window
+// keeps: a loud silent stretch is a real moment, but
+// it must rank under speech — 40% of the loudness half
+// alone can never beat a spoken peak's combined score.
+const double _wordlessFactor = 0.4;
+
+// How many words a proposed title takes at most: a
+// hook is a glance (the GTA6 title's own measure).
+const int _titleMaxWords = 6;
+
+// THE FINDER — pure: from the loudness series (value i
+// is second i of the video) and the heard segments to
+// the ranked candidate moments, strongest first, capped
+// at [maxClipMoments]. [duration] is the video's own
+// length (the windows' clamp). An empty series, or one
+// where nothing clears the loudness line, gives the
+// honest empty list — a quiet video has no loud
+// moments, and the sheet says so.
+List<ClipMoment> findClipMoments({
+  required List<double> seriesDb,
+  required List<RecognizedSegment> segments,
+  required Duration duration,
+  int maxCount = maxClipMoments,
+}) {
+  // No seconds measured, or no video to speak of: no
+  // moments.
+  if (seriesDb.isEmpty || duration <= Duration.zero) return const [];
+  // The video's usual loudness: the series' median (for
+  // an even count, the average of the two middle values)
+  // — findLoudMoments' own yardstick, kept identical so
+  // the two features never disagree about "usual".
+  final sorted = [...seriesDb]..sort();
+  final middle = sorted.length ~/ 2;
+  final median = sorted.length.isOdd
+      ? sorted[middle]
+      : (sorted[middle - 1] + sorted[middle]) / 2;
+  // The candidate seconds: at or over the threshold
+  // line above the median, in time order.
+  final candidates = <int>[
+    for (var i = 0; i < seriesDb.length; i++)
+      if (seriesDb[i] - median >= MomentFinder.thresholdDb) i,
+  ];
+  // Nothing clears the line: the honest empty answer.
+  if (candidates.isEmpty) return const [];
+  // Group the candidates (findLoudMoments' rule): a
+  // candidate joins the group before it when it follows
+  // that group's last candidate by less than the merge
+  // gap — one shouting spell is one moment.
+  final groups = <List<int>>[];
+  for (final index in candidates) {
+    final last = groups.isEmpty ? null : groups.last;
+    if (last != null && index - last.last < MomentFinder.mergeGap.inSeconds) {
+      last.add(index);
+    } else {
+      groups.add([index]);
+    }
+  }
+  // The video's length in seconds (the windows' clamp).
+  final totalSeconds = duration.inMicroseconds / 1e6;
+  // One shaped, scored moment per group.
+  final moments = <ClipMoment>[
+    for (final group in groups)
+      _shapeMoment(
+        seriesDb: seriesDb,
+        median: median,
+        group: group,
+        segments: segments,
+        totalSeconds: totalSeconds,
+      ),
+  ];
+  // Strongest first (an earlier peak wins a tie), then
+  // the cap.
+  moments.sort((a, b) {
+    final byScore = b.score.compareTo(a.score);
+    if (byScore != 0) return byScore;
+    return a.peakAt.compareTo(b.peakAt);
+  });
+  return moments.length <= maxCount ? moments : moments.sublist(0, maxCount);
+}
+
+// Shapes ONE group's moment: its peak, its window
+// (snapped to speech, held to the length band), its
+// window's own segments, its score and its title.
+ClipMoment _shapeMoment({
+  required List<double> seriesDb,
+  required double median,
+  required List<int> group,
+  required List<RecognizedSegment> segments,
+  required double totalSeconds,
+}) {
+  // The group's peak: its loudest second (the FIRST
+  // one, on a tie — findLoudMoments' rule).
+  var peak = group.first;
+  for (final index in group) {
+    if (seriesDb[index] > seriesDb[peak]) peak = index;
+  }
+  // The peak's height over the usual loudness.
+  final louderDb = seriesDb[peak] - median;
+  // The peak's own moment: the middle of its second.
+  final peakAt = Duration(milliseconds: peak * 1000 + 500);
+
+  // The window's first shape: the run-up before the
+  // peak and the tail after it, clamped into the video.
+  var start = (peak - _peakBefore.inSeconds).toDouble();
+  if (start < 0) start = 0;
+  var end = (peak + _peakAfter.inSeconds).toDouble();
+  if (end > totalSeconds) end = totalSeconds;
+
+  // SPEECH SNAPPING: a boundary standing inside a heard
+  // sentence moves to that sentence's own edge, so the
+  // clip neither starts nor ends mid-sentence. (Only
+  // when speech exists at all — a wordless video keeps
+  // the plain shape.)
+  if (segments.isNotEmpty) {
+    // The sentence covering the start, if one does.
+    for (final segment in segments) {
+      final segStart = segment.start.inMicroseconds / 1e6;
+      final segEnd = segment.end.inMicroseconds / 1e6;
+      if (segStart < start && start < segEnd) {
+        start = segStart;
+        break;
+      }
+    }
+    // The sentence covering the end, if one does.
+    for (final segment in segments) {
+      final segStart = segment.start.inMicroseconds / 1e6;
+      final segEnd = segment.end.inMicroseconds / 1e6;
+      if (segStart < end && end < segEnd) {
+        end = segEnd;
+        break;
+      }
+    }
+  }
+
+  // THE LENGTH BAND: over the cap, pull the end back —
+  // to the last sentence end inside the cap when one
+  // stands there (and still leaves a legal length), so
+  // the cut lands between sentences; under the floor,
+  // grow the end first, then the start (a moment at the
+  // video's very end grows backwards).
+  final maxLen = clipMomentMaxLength.inMicroseconds / 1e6;
+  final minLen = clipMomentMinLength.inMicroseconds / 1e6;
+  if (end - start > maxLen) {
+    // The friendliest sentence end inside the cap: the
+    // LARGEST sentence end that keeps the length legal
+    // (walked for the max explicitly, so unordered
+    // segments cannot pick a worse one). None standing:
+    // the plain cap.
+    var best = 0.0;
+    for (final segment in segments) {
+      final segEnd = segment.end.inMicroseconds / 1e6;
+      if (segEnd >= start + minLen && segEnd <= start + maxLen) {
+        if (segEnd > best) best = segEnd;
+      }
+    }
+    end = best > 0 ? best : start + maxLen;
+  }
+  if (end - start < minLen) {
+    // Grow the end as far as the video allows…
+    end = start + minLen;
+    if (end > totalSeconds) end = totalSeconds;
+    // …then the start, for a moment at the video's end.
+    if (end - start < minLen) {
+      start = end - minLen;
+      if (start < 0) start = 0;
+    }
+  }
+
+  // The window as Durations (whole milliseconds — the
+  // series and the recogniser both speak no finer).
+  final startDuration =
+      Duration(milliseconds: (start * 1000).round());
+  final endDuration = Duration(milliseconds: (end * 1000).round());
+
+  // The window's own speech: the heard words inside it,
+  // regrouped by their own segments (see
+  // segmentsInWindow) — the score's speech half, the
+  // title and the render's captions all read these.
+  final windowSegments = segmentsInWindow(segments, startDuration, endDuration);
+  // The window's words, in order.
+  final words = [
+    for (final segment in windowSegments) ...timedWordsForSegment(segment),
+  ];
+
+  // THE SCORE (see the file header): loudness and
+  // speech combined when words stand in the window;
+  // loudness alone, cut down, when they do not.
+  final loudScore = (louderDb / _fullLoudDb).clamp(0.0, 1.0).toDouble();
+  final int score;
+  if (words.isNotEmpty) {
+    // Speech density: words per second of window.
+    final wps = words.length / (end - start);
+    final speechScore = (wps / _fullSpeechWps).clamp(0.0, 1.0).toDouble();
+    score = (100 * (_loudWeight * loudScore + _speechWeight * speechScore))
+        .round();
+  } else {
+    score = (100 * _wordlessFactor * loudScore).round();
+  }
+
+  return ClipMoment(
+    start: startDuration,
+    end: endDuration,
+    peakAt: peakAt,
+    peakDb: seriesDb[peak],
+    louderDb: louderDb,
+    score: score,
+    segments: windowSegments,
+    title: titleForMoment(windowSegments, peakAt),
+  );
+}
+
+// The heard segments clipped to one window: for each
+// segment, the words standing inside [start, end] —
+// kept whole (a word is never cut in half; one
+// straddling an edge belongs to the side its START
+// stands on) — regrouped as a segment spanning its
+// kept words, with the words as its timings. A segment
+// with no word inside contributes nothing. The result
+// speaks SOURCE time, like its input.
+List<RecognizedSegment> segmentsInWindow(
+  List<RecognizedSegment> segments,
+  Duration start,
+  Duration end,
+) {
+  // The window's segments, in the input's order.
+  final kept = <RecognizedSegment>[];
+  for (final segment in segments) {
+    // This segment's words with their timings.
+    final words = [
+      for (final word in timedWordsForSegment(segment))
+        if (word.start >= start && word.start < end) word,
+    ];
+    // No word inside: not this window's speech.
+    if (words.isEmpty) continue;
+    kept.add(
+      RecognizedSegment(
+        text: [for (final word in words) word.word].join(' '),
+        start: words.first.start,
+        end: words.last.end,
+        words: words,
+      ),
+    );
+  }
+  return kept;
+}
+
+// A moment's proposed title: a short hook phrase from
+// its OWN spoken words — the words of the sentence
+// covering the peak (or the first sentence starting
+// after it, when the peak stands in a pause), from
+// that sentence's first word, up to [_titleMaxWords]
+// words, running into the following sentences when the
+// first runs out. No words: no title ('' — the sheet
+// leaves the field for the user; the app never invents
+// words the video does not say).
+String titleForMoment(List<RecognizedSegment> windowSegments, Duration peakAt) {
+  // No speech: no title.
+  if (windowSegments.isEmpty) return '';
+  // The sentence the hook starts in: the one covering
+  // the peak; failing that, the first starting after
+  // it; failing that, the last one in the window.
+  var startIndex = windowSegments.length - 1;
+  for (var i = 0; i < windowSegments.length; i++) {
+    final segment = windowSegments[i];
+    if (segment.start <= peakAt && peakAt < segment.end) {
+      startIndex = i;
+      break;
+    }
+    if (segment.start > peakAt) {
+      startIndex = i;
+      break;
+    }
+  }
+  // The hook's words: from that sentence's first word,
+  // up to the cap, running on into later sentences.
+  final hook = <String>[];
+  for (var i = startIndex; i < windowSegments.length; i++) {
+    for (final word in timedWordsForSegment(windowSegments[i])) {
+      if (hook.length >= _titleMaxWords) break;
+      hook.add(word.word);
+    }
+    if (hook.length >= _titleMaxWords) break;
+  }
+  return hook.join(' ');
+}
+
+// THE PICK — from the ranked candidates to the [count]
+// the sheet will list: greedy in ranked order, skipping
+// any candidate that would stand within
+// [clipMomentMinGap] of an already-picked moment (their
+// windows, each widened by the gap, must not touch), so
+// the picked clips never repeat each other's seconds.
+// The answer keeps the ranked order — strongest first,
+// the way the sheet lists them.
+List<ClipMoment> pickTopMoments(List<ClipMoment> ranked, int count) {
+  // Nothing asked, nothing picked.
+  if (count <= 0) return const [];
+  // The picked, in ranked order.
+  final picked = <ClipMoment>[];
+  for (final candidate in ranked) {
+    if (picked.length >= count) break;
+    // Too close to a picked moment: its best seconds
+    // are already spoken for.
+    var tooClose = false;
+    for (final kept in picked) {
+      // The candidate's widened window against the
+      // kept one's: any overlap is too close.
+      final candidateStart = candidate.start - clipMomentMinGap;
+      final candidateEnd = candidate.end + clipMomentMinGap;
+      if (candidateStart < kept.end && kept.start < candidateEnd) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (!tooClose) picked.add(candidate);
+  }
+  return picked;
+}
