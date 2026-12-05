@@ -137,6 +137,13 @@ dependencies {
     // the latest published version (verified against
     // Google's Maven repo, 2026-12-02).
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    // Direct Clips' eyes (wave 80 — see FaceFinder.kt):
+    // ML Kit's face detection, the standalone artifact,
+    // whose model is BUNDLED in the app — the reading
+    // happens entirely on the phone, with no download,
+    // account or key. 16.1.7 is the latest published
+    // version of the bundled-model artifact.
+    implementation("com.google.mlkit:face-detection:16.1.7")
     // The desugar backport the compileOptions block above
     // switches on (see its note).
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
