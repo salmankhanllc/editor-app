@@ -248,13 +248,20 @@ void main() {
       tester,
       () => found(find.byKey(const ValueKey<String>('direct-clips-use-0'))),
     );
+    // Wave 82: the clip has ALREADY landed — the sheet
+    // tells the home the moment a clip is made, so a
+    // finished clip stands in the project even if the
+    // visit is interrupted before any Use tap.
+    expect(state.project.clips, hasLength(2));
+    expect(state.project.clips[1].sourcePath, contains('dc_fake_'));
     await tester.ensureVisible(
         find.byKey(const ValueKey<String>('direct-clips-use-0')));
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey<String>('direct-clips-use-0')));
     await pumpFrames(tester);
     // The landing: a NEW clip right after the original,
-    // over the made file; the original untouched.
+    // over the made file; the original untouched — and
+    // the Use tap did NOT land a second copy.
     expect(state.project.clips, hasLength(2));
     expect(state.project.clips.first.sourcePath, '/tmp/test_video.mp4');
     expect(state.project.clips[1].sourcePath, contains('dc_fake_'));
