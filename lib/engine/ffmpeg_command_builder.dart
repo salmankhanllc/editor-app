@@ -60,6 +60,15 @@
 //      frame of the track, each placed at its sampled centre for
 //      its slice of the window — and a title's track replaces its
 //      entrance animation outright.
+//   4b. Placed ANIMATED STICKERS (wave 78) ride the same step:
+//      each placement's animated PNG file (drawn and encoded by
+//      engine/animated_sticker_service.dart) is added as a looped,
+//      window-capped input AFTER the placed sounds' files — last,
+//      so no earlier input's index moves — and overlaid after the
+//      picture-in-picture overlay and before the captions, at its
+//      placement's centre and size, enabled only inside its
+//      window. A project with none builds byte-identically to one
+//      made before they existed.
 //   5. When the project has background music (or its own sound is
 //      muted), the joined audio is finished AFTER the join: the clips'
 //      sound is set to its level (zero when muted) and, with music,
@@ -465,6 +474,79 @@ class CaptionOverlay {
     required this.startSeconds,
     required this.endSeconds,
   });
+}
+
+// Everything the builder needs to overlay ONE placed
+// animated sticker (wave 78): the placement's rendered
+// animated PNG file (an APNG the sticker service drew —
+// its frames, colours and loop are already baked into the
+// file), plus the placement facts from the project's
+// PlacedSticker (models/placed_sticker.dart): its window
+// on the timeline, its centre on the frame, and its width
+// as a share of the frame. One of these per placed
+// sticker — the editor builds the list from the project's
+// placements whose files are still on the phone, in the
+// placements' sorted order, and the builder lays them
+// down in that order, so when two stickers overlap the
+// LATER placement draws on top (the captions' rule).
+class AnimatedStickerOverlay {
+  // Path of the APNG file holding the drawn animation.
+  final String filePath;
+
+  // When the sticker appears, in seconds from the start
+  // of the project's timeline.
+  final double startSeconds;
+
+  // How long the sticker stays, in seconds from
+  // [startSeconds]. The builder pins the window to the
+  // video's own length (see build()), so a placement may
+  // name a length past the last frame and still draw for
+  // its covered part.
+  final double durationSeconds;
+
+  // The sticker's centre across the frame, as a fraction
+  // (0 = the left edge, 1 = the right edge) — the
+  // placement's preset centre, or its dragged free centre
+  // (the model's centerX, already resolved).
+  final double centerX;
+
+  // The sticker's centre down the frame, as a fraction.
+  final double centerY;
+
+  // How wide the sticker is drawn, as a percentage of the
+  // frame's width (the placement's own range, 10–60; the
+  // builder trusts it, like the other overlays' sizes).
+  final int sizePercent;
+
+  const AnimatedStickerOverlay({
+    required this.filePath,
+    required this.startSeconds,
+    required this.durationSeconds,
+    required this.centerX,
+    required this.centerY,
+    required this.sizePercent,
+  });
+
+  // The moment the sticker leaves, in seconds on a
+  // timeline [totalDuration] long: start + length, pinned
+  // to the timeline's own end (the media overlay's
+  // endSeconds rule, restated for this value).
+  double endSeconds(Duration totalDuration) {
+    // The timeline's length in fractional seconds.
+    final total = totalDuration.inMilliseconds / 1000;
+    // Start + length, pinned to the timeline's own end.
+    var end = startSeconds + durationSeconds;
+    if (end > total) end = total;
+    if (end < startSeconds) end = startSeconds;
+    return end;
+  }
+
+  // How much of the file the export reads, in seconds: the
+  // window from the sticker's start to its pinned end. The
+  // input is capped at exactly this much, looped to fill
+  // it (the file's loop is shorter than most windows).
+  double windowSeconds(Duration totalDuration) =>
+      endSeconds(totalDuration) - startSeconds;
 }
 
 class FfmpegCommandBuilder {
@@ -1448,6 +1530,89 @@ class FfmpegCommandBuilder {
     ];
   }
 
+  // The overlay steps for the placed animated stickers
+  // (wave 78): ONE step per sticker, in the placements'
+  // sorted order (a later placement draws over an earlier
+  // one). Each step is the picture-in-picture overlay's
+  // plain shape, restated for an image stream: the
+  // sticker's stream is scaled to its share of the frame
+  // width (the height follows the drawing's own shape),
+  // normalised to RGBA, and its timestamps SHIFTED so the
+  // animation's first frame lands at the placement's start
+  // (setpts rebases the file to zero, then adds the start
+  // back) — then overlaid with its CENTRE on the
+  // placement's centre point (the free-place spelling:
+  // fraction of the frame, minus half the drawn size),
+  // enabled only inside its window.
+  //
+  // The statement carries NO :shortest=1, for the media
+  // overlay's measured reason: a shortest overlay input
+  // would END THE WHOLE VIDEO at the sticker's end. The
+  // input is capped at its window on the input side (see
+  // build()), the enable window hides its repeated last
+  // frame after the window, and the joined video runs its
+  // full length.
+  List<String Function(String inLabel, String outLabel)>
+      _animatedStickerSteps({
+    required int firstIndex,
+    required List<AnimatedStickerOverlay> stickers,
+    required ({int width, int height}) size,
+    required Duration totalDuration,
+  }) {
+    return [
+      for (var k = 0; k < stickers.length; k++)
+        (inLabel, outLabel) {
+          // This sticker (the loop's own, so the closure
+          // captures this iteration's value).
+          final sticker = stickers[k];
+          // The sticker's drawn width in pixels: its
+          // percentage of the frame width, at least 2 so a
+          // tiny percentage of a small (draft) frame can
+          // never ask for a zero-width picture (the media
+          // overlay's guard).
+          var stickerWidth = (size.width * sticker.sizePercent / 100)
+              .round();
+          if (stickerWidth < 2) stickerWidth = 2;
+          // The window's two ends as ffmpeg time text (the
+          // seconds() three-decimal shape), computed once:
+          // the shift and the enable window must name the
+          // SAME moments.
+          final startText = seconds(
+            Duration(
+              milliseconds: (sticker.startSeconds * 1000).round(),
+            ),
+          );
+          final endText = seconds(
+            Duration(
+              milliseconds:
+                  (sticker.endSeconds(totalDuration) * 1000).round(),
+            ),
+          );
+          // The placement expressions: the sticker's centre
+          // lands on its centre point of the frame (w/h are
+          // the sticker's own drawn size inside the overlay
+          // filter — the motion overlays' centre spelling).
+          final x = '${_fractionText(sticker.centerX)}*W-w/2';
+          final y = '${_fractionText(sticker.centerY)}*H-h/2';
+          return // The sticker's stream, prepared: scaled to
+              // its share of the frame, RGBA, shifted onto
+              // its place on the timeline (its label carries
+              // its own number — several stickers may ride
+              // one export, and a filter label is consumed
+              // once)...
+              '[${firstIndex + k}:v]scale=$stickerWidth:-2,'
+              'format=rgba,setpts=PTS-STARTPTS+$startText/TB'
+              '[astk$k];'
+              // ...then overlaid at its centre point, inside
+              // its window only (no :shortest=1 — see the
+              // note above).
+              '[$inLabel][astk$k]overlay=x=$x:y=$y'
+              ":enable='between(t,$startText,$endText)'"
+              '[$outLabel]';
+        },
+    ];
+  }
+
   // The opening of one segment's video chain: fit clip [i] into the
   // canvas per the project's Background choice, then the tail every
   // path continues from (setsar, the clip's backwards stage when it
@@ -1579,8 +1744,19 @@ class FfmpegCommandBuilder {
   // expressions per frame — crop's size expressions, by contrast,
   // are read once at setup and cannot animate; verified against
   // the real ffmpeg), growing to about 130% over the clip, and a
-  // fixed centre crop then brings every frame back to exactly the
+  // centre crop then brings every frame back to exactly the
   // canvas size, so the joined video's dimensions never move.
+  // The crop's corner is spelled from t and the canvas alone —
+  // centre*(canvas*zoom) - canvas/2 — never left to crop's
+  // defaults: those read crop's iw/ih ONCE at setup (with the
+  // canvas size itself, the geometry of the scale's first
+  // frame), so a default corner froze at 0/0 and the zoom
+  // anchored at the scaled frame's top-left, the picture
+  // drifting toward the bottom-right as it grew (measured on
+  // the real binary: a centre marker wandered +46/+26 px over
+  // a 320x180 render). The spelled corner keeps the window
+  // centred at every moment — the wave-79 scene camera's
+  // proven spelling (scene_command.dart).
   String _effectChain(Clip clip, ({int width, int height}) size) {
     // The clip's chosen effect.
     final effect = clip.effect;
@@ -1609,9 +1785,18 @@ class FfmpegCommandBuilder {
       // byte-identical to the chain this builder has always
       // emitted), scaled linearly by the dose below it.
       final growth = _fractionText(0.3 * amount / 100);
-      return ",scale=w='iw*(1+$growth*t/$span)':h='ih*(1+$growth*t/$span)'"
-          ':eval=frame'
-          ',crop=${size.width}:${size.height},setsar=1';
+      // The growth expression over t, shared by the scale
+      // and the crop's corner below.
+      final zoom = '(1+$growth*t/$span)';
+      // The centred window over the growth (see the header
+      // comment): its corner at centre*(canvas*zoom) -
+      // canvas/2 on each axis, spelled from t and the canvas
+      // alone — never from crop's iw/ih.
+      return ",scale=w='iw*$zoom':h='ih*$zoom':eval=frame"
+          ',crop=${size.width}:${size.height}'
+          ":x='0.5*${size.width}*$zoom-${_fractionText(size.width / 2)}'"
+          ":y='0.5*${size.height}*$zoom-${_fractionText(size.height / 2)}'"
+          ',setsar=1';
     }
     // Every other effect: the model's chain at this clip's dose
     // ('' when a doseable effect is dialled to zero, so the
@@ -1795,6 +1980,7 @@ class FfmpegCommandBuilder {
     LogoOverlay? logo,
     MediaOverlay? overlay,
     List<CaptionOverlay>? captions,
+    List<AnimatedStickerOverlay> animatedStickers = const [],
     ({int width, int height})? canvasSizeOverride,
     String? presetOverride,
   }) {
@@ -2062,10 +2248,11 @@ class FfmpegCommandBuilder {
     ];
 
     // Each effective sound's file becomes an input AFTER the
-    // caption PNGs — LAST, so no earlier input's index moves
-    // (the title's and logo's rule). Read once, plainly: the
-    // audio finishing delays it to its moment and trims it to
-    // the video's end.
+    // caption PNGs — after every picture input, so no earlier
+    // input's index moves (the title's and logo's rule; the
+    // animated stickers' files follow them, see below). Read
+    // once, plainly: the audio finishing delays it to its
+    // moment and trims it to the video's end.
     for (final sound in effectiveSounds) {
       args.addAll(['-i', sound.path]);
     }
@@ -2075,6 +2262,71 @@ class FfmpegCommandBuilder {
     // plus however many inputs the captions occupy.
     final soundIndex = captionIndex + effectiveCaptions.length;
 
+    // The placed animated stickers that will actually draw
+    // (wave 78), with their windows pinned to this project's
+    // length the captions' way: a start at or past the end
+    // covers no frame and is dropped, an end past the end
+    // is pulled back to it. An empty effective list — the
+    // default for every project made before they existed —
+    // leaves NO trace in the arguments: the build stays
+    // byte-identical to one made before animated stickers
+    // existed (a builder test pins that).
+    final effectiveAnimatedStickers = <AnimatedStickerOverlay>[];
+    {
+      // The video's length in fractional seconds.
+      final totalSeconds = project.totalDuration.inMilliseconds / 1000;
+      for (final sticker in animatedStickers) {
+        // The window's start, pinned into the video.
+        final start =
+            sticker.startSeconds < 0 ? 0.0 : sticker.startSeconds;
+        // The window's end, pinned the same way (the value's
+        // own rule, read against the raw start, then the
+        // pinned start applied below).
+        var end = sticker.endSeconds(project.totalDuration);
+        if (end > totalSeconds) end = totalSeconds;
+        // A window that still covers something survives.
+        if (start < totalSeconds && end > start) {
+          effectiveAnimatedStickers.add(
+            AnimatedStickerOverlay(
+              filePath: sticker.filePath,
+              startSeconds: start,
+              durationSeconds: end - start,
+              centerX: sticker.centerX,
+              centerY: sticker.centerY,
+              sizePercent: sticker.sizePercent,
+            ),
+          );
+        }
+      }
+    }
+
+    // Each effective sticker's animated file becomes an
+    // input AFTER the placed sounds' — LAST, so no earlier
+    // input's index moves (the title's and logo's rule).
+    // The read is capped at the sticker's window and looped
+    // to fill it: the file's own loop is a second or two,
+    // the window usually longer (the picture-in-picture
+    // input's -stream_loop habit, on an image stream).
+    for (final sticker in effectiveAnimatedStickers) {
+      // The window's length as ffmpeg time text.
+      final windowText = seconds(
+        Duration(
+          milliseconds: (sticker.windowSeconds(project.totalDuration) * 1000)
+              .round(),
+        ),
+      );
+      args
+        ..addAll(['-stream_loop', '-1'])
+        ..addAll(['-t', windowText])
+        ..addAll(['-i', sticker.filePath]);
+    }
+
+    // The first animated sticker input's index in the
+    // command, used by the sticker steps below: the sound
+    // block's index, plus however many inputs the sounds
+    // occupy.
+    final animatedStickerIndex = soundIndex + effectiveSounds.length;
+
     // True when any overlay still has to be laid over the joined
     // video: the joins then hand their video out as [vjoined] and
     // step 4's overlay chain produces the final [vout].
@@ -2082,7 +2334,8 @@ class FfmpegCommandBuilder {
         sticker != null ||
         logo != null ||
         overlay != null ||
-        effectiveCaptions.isNotEmpty;
+        effectiveCaptions.isNotEmpty ||
+        effectiveAnimatedStickers.isNotEmpty;
 
     // The finished video's exact length: the clips' total, minus one
     // transition length per join when transitions apply. The music
@@ -2438,10 +2691,12 @@ class FfmpegCommandBuilder {
 
     // Step 4: the overlays, on the joined video, when the project
     // has a title, a sticker, a logo, a picture-in-picture
-    // overlay and/or captions. Their input indexes are the ones
-    // right after the clips, in the order the inputs were added
-    // in step 1 (title first, sticker second, logo after the
-    // music, the overlay next, the caption PNGs last), and the
+    // overlay, captions and/or placed animated stickers. Their
+    // input indexes are the ones right after the clips, in the
+    // order the inputs were added in step 1 (title first, sticker
+    // second, logo after the music, the overlay next, the caption
+    // PNGs, the placed sounds' files, the animated stickers'
+    // files last), and the
     // statements chain: the first consumes
     // [vjoined], each later one consumes the previous overlay's
     // output, and the last one names the final [vout]. The title
@@ -2489,6 +2744,22 @@ class FfmpegCommandBuilder {
           ..._mediaOverlaySteps(
             firstIndex: overlayIndex,
             overlay: overlay,
+            size: size,
+            totalDuration: project.totalDuration,
+          ),
+        // The placed animated stickers' steps (wave 78),
+        // after the picture-in-picture overlay and before
+        // the captions: a sticker is a piece of the
+        // picture's decoration, laid over the content like
+        // the overlay is, and the captions still draw over
+        // IT (the words being said never hide). One step
+        // per sticker, in the placements' sorted order (a
+        // later placement draws over an earlier one). Their
+        // inputs are the last ones (see step 1).
+        if (effectiveAnimatedStickers.isNotEmpty)
+          ..._animatedStickerSteps(
+            firstIndex: animatedStickerIndex,
+            stickers: effectiveAnimatedStickers,
             size: size,
             totalDuration: project.totalDuration,
           ),
@@ -2675,6 +2946,7 @@ class FfmpegCommandBuilder {
     LogoOverlay? logo,
     MediaOverlay? overlay,
     List<CaptionOverlay>? captions,
+    List<AnimatedStickerOverlay> animatedStickers = const [],
     ({int width, int height})? canvasSizeOverride,
   }) {
     return build(
@@ -2694,6 +2966,11 @@ class FfmpegCommandBuilder {
       // The caller draws their PNGs at the DRAFT width, the
       // title's rule.
       captions: captions,
+      // The placed animated stickers ride the draft too —
+      // they are part of the picture being checked, and
+      // their sizes are frame shares, so build() draws them
+      // at the same share of the smaller frame.
+      animatedStickers: animatedStickers,
       // Half the canvas, each side rounded to even: the
       // OVERRIDE canvas when one rides in (an export preset's
       // frame — the draft halves the frame the final export
@@ -2733,6 +3010,7 @@ class FfmpegCommandBuilder {
     LogoOverlay? logo,
     MediaOverlay? overlay,
     List<CaptionOverlay>? captions,
+    List<AnimatedStickerOverlay> animatedStickers = const [],
     ({int width, int height})? canvasSizeOverride,
   }) {
     // The full export command for this project (its output path
@@ -2753,6 +3031,10 @@ class FfmpegCommandBuilder {
       // The captions ride along for the same reason: they are
       // part of the picture too.
       captions: captions,
+      // The placed animated stickers ride along for the same
+      // reason — and a GIF is exactly where an animated
+      // sticker belongs.
+      animatedStickers: animatedStickers,
       canvasSizeOverride: canvasSizeOverride,
     );
     // Where the filter graph starts: everything before it is the
