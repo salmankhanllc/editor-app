@@ -36,7 +36,23 @@
 // cleared the standing loudness line), the sheet says
 // the video is evenly loud and these are simply its
 // loudest parts.
+//
+// Wave 82 adds the sheet's MEMORY (engine/
+// direct_clip_session.dart): the visit persists itself
+// to disk as it happens — the analysis the moment it
+// lands, every tick and title edit, and each finished
+// clip the moment it completes — and a step log records
+// the batch's stages as they start. On the feature's
+// first phone run the app closed mid-batch and the
+// whole visit vanished with the sheet's memory; now
+// the sheet opens by restoring whatever stands in the
+// store for this video, and an unfinished batch in the
+// log becomes a plain recovery line saying exactly
+// where it stopped. The store is best-effort: with no
+// store handed in (older tests) or a store that cannot
+// write, the sheet behaves exactly as it did before.
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
@@ -44,6 +60,7 @@ import 'package:material_ui/material_ui.dart';
 import '../engine/caption_recognizer.dart';
 import '../engine/direct_clip_moments.dart';
 import '../engine/direct_clip_service.dart';
+import '../engine/direct_clip_session.dart';
 import '../models/direct_clip.dart';
 
 /// The Make Clips sheet. See the header for what is
@@ -58,6 +75,8 @@ class DirectClipsSheet extends StatefulWidget {
     required this.sourceHeight,
     required this.introText,
     required this.service,
+    this.sessionStore,
+    this.onClipMade,
     required this.useLabel,
     required this.onUseClip,
     required this.closeOnUse,
@@ -89,6 +108,23 @@ class DirectClipsSheet extends StatefulWidget {
   /// The working half, behind its seam (a fake in
   /// tests, the platform service in the app).
   final DirectClipService service;
+
+  /// The visit's on-disk memory (wave 82): the store
+  /// the analysis, ticks, titles and finished clips
+  /// are written to as they happen, and read back when
+  /// the sheet opens. Null = no memory (the sheet then
+  /// behaves exactly as it did before wave 82); both
+  /// real homes hand in the app-files store.
+  final DirectClipSessionStore? sessionStore;
+
+  /// Told about every clip the moment it lands (wave
+  /// 82): the editor home lands each finished clip in
+  /// the timeline THERE AND THEN, so a clip made before
+  /// an interruption stands in the project even if its
+  /// row was never "used". The PlayCut home leaves this
+  /// null — its clips stand in the sheet's own results,
+  /// written into the session the moment they land.
+  final void Function(MadeClip clip)? onClipMade;
 
   /// The words on a finished clip's button, in this
   /// home ('Open in editor' / 'Add to project').
@@ -196,6 +232,188 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
   // The results' thumbnails, by file path.
   final Map<String, String> _resultThumbs = {};
 
+  // Which moment each finished clip was made from, by
+  // the clip's file path (wave 82): the session store
+  // keys a made clip to its moment by the moment's
+  // start, so the restore can match them back — and a
+  // clip whose moment is already made is not ticked
+  // again.
+  final Map<String, int> _madeMoments = {};
+
+  // The recovery line (wave 82): what an interrupted
+  // previous visit's step log says, in plain words,
+  // standing at the top of the sheet ('' = the log
+  // showed no unfinished batch).
+  String _recoveryLine = '';
+
+  // The face reader's note (wave 82): printed once when
+  // a made clip reports its face reading could not run
+  // ('' = not printed / nothing to say).
+  String _faceNote = '';
+
+  // The step log's write chain (wave 82): appends are
+  // async, so each one queues behind the last — the
+  // log's lines land in the order they were written.
+  Future<void> _logChain = Future<void>.value();
+
+  @override
+  void initState() {
+    super.initState();
+    // Wave 82: restore whatever a previous visit over
+    // this same video left in the store (see the file
+    // header). Fire and forget: the sheet stands at
+    // once, and the restore lands when it lands.
+    unawaited(_restoreSession());
+  }
+
+  // ---- the memory (wave 82) ---------------------------
+
+  // Adds one line to the step log, behind the writes
+  // already queued (see _logChain). A store that
+  // cannot write simply does not — the log is a safety
+  // net, never a gate.
+  void _log(String line) {
+    // The store in force (none = no memory).
+    final store = widget.sessionStore;
+    if (store == null) return;
+    _logChain = _logChain
+        .then((_) => store.appendLog(line))
+        .catchError((_) {});
+  }
+
+  // Writes the visit as it now stands into the store
+  // (wave 82): the analysis, the count, the ticks, the
+  // title fields' words and the finished clips with
+  // their used marks. Called the moment anything worth
+  // keeping changes. Fire and forget, like the log.
+  void _persistSession() {
+    final store = widget.sessionStore;
+    final analysis = _analysis;
+    if (store == null || analysis == null) return;
+    final session = DirectClipSession(
+      sourcePath: widget.sourcePath,
+      sourceDurationMs: widget.sourceDuration.inMilliseconds,
+      sourceWidth: widget.sourceWidth,
+      sourceHeight: widget.sourceHeight,
+      languageTag: _language.tag,
+      analysis: analysis,
+      count: _count,
+      tickedStartsMs: {
+        for (final moment in _ticked) moment.start.inMilliseconds,
+      },
+      titles: {
+        for (final entry in _titles.entries)
+          entry.key.start.inMilliseconds: entry.value.text,
+      },
+      made: [
+        for (final clip in _results)
+          DirectClipMadeEntry(
+            momentStartMs: _madeMoments[clip.filePath] ?? 0,
+            clip: clip,
+            used: _used.contains(clip.filePath),
+          ),
+      ],
+    );
+    unawaited(store.save(session).catchError((_) {}));
+  }
+
+  // The step key a render stage's words map to (wave
+  // 82): the log speaks in these short keys, and the
+  // recovery line turns the last one back into plain
+  // words (see direct_clip_session.dart).
+  String _stepKeyFor(String stage) {
+    if (stage.contains('face')) return 'face';
+    if (stage.contains('Cutting')) return 'cut';
+    if (stage.contains('Stacking')) return 'layout';
+    if (stage.contains('Drawing')) return 'draw';
+    if (stage.contains('Making the clip')) return 'make';
+    // The render's last word is its own step (wave 82):
+    // a death after the export, before the sheet could
+    // write "saved", reads as stopped while finishing —
+    // never as a fresh "preparing".
+    if (stage == 'Done') return 'finishing';
+    return 'working';
+  }
+
+  // Restores a previous visit over THIS video from the
+  // store (wave 82): its analysis stands the list up
+  // again, its ticks and title edits come back, its
+  // finished clips stand in the results (the ones whose
+  // files still exist), and an unfinished batch in its
+  // step log becomes the recovery line. A session for
+  // another video, or none, leaves the sheet as it was.
+  Future<void> _restoreSession() async {
+    final store = widget.sessionStore;
+    if (store == null) return;
+    final session = await store.load();
+    if (!mounted || session == null) return;
+    if (session.sourcePath != widget.sourcePath) return;
+    // The finished clips that still stand on disk, and
+    // the moments they were made from.
+    final made = <MadeClip>[];
+    final usedPaths = <String>{};
+    final madeStarts = <int>{};
+    for (final entry in session.made) {
+      if (await File(entry.clip.filePath).exists()) {
+        made.add(entry.clip);
+        madeStarts.add(entry.momentStartMs);
+        _madeMoments[entry.clip.filePath] = entry.momentStartMs;
+        if (entry.used) usedPaths.add(entry.clip.filePath);
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _language = CaptionLanguage.values.firstWhere(
+        (language) => language.tag == session.languageTag,
+        orElse: () => CaptionLanguage.english,
+      );
+      _analysis = session.analysis;
+      _count = session.count;
+      _standList();
+      // The ticks come back as they were left, minus
+      // the moments already made (their clips stand in
+      // the results; making them again would duplicate).
+      _ticked
+        ..clear()
+        ..addAll(_picked.where(
+          (moment) =>
+              session.tickedStartsMs.contains(
+                moment.start.inMilliseconds,
+              ) &&
+              !madeStarts.contains(moment.start.inMilliseconds),
+        ));
+      // The title edits come back into their fields.
+      for (final moment in _picked) {
+        final saved = session.titles[moment.start.inMilliseconds];
+        if (saved != null) _titles[moment]?.text = saved;
+      }
+      _results.addAll(made);
+      _used.addAll(usedPaths);
+      // A restored clip whose face reading had failed
+      // brings the reader's note back with it.
+      if (made.any((clip) => clip.faceCheckFailed)) {
+        _faceNote = _faceReaderNote;
+      }
+    });
+    // The restored rows' and results' pictures.
+    _grabThumbs();
+    for (final clip in made) {
+      _grabResultThumb(clip);
+    }
+    // The recovery line: the previous visit's log,
+    // read for an unfinished batch.
+    final lines = await store.readLog();
+    if (!mounted) return;
+    final line = directClipRecoveryLine(
+      lines,
+      finishedCount: made.length,
+      remainingCount: _tickedMoments.length,
+    );
+    if (line != null) {
+      setState(() => _recoveryLine = line);
+    }
+  }
+
   @override
   void dispose() {
     // Close every title field ever created.
@@ -215,8 +433,6 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
     super.dispose();
   }
 
-  // ---- the analysis -----------------------------------
-
   // The Find flow: listen to the whole video (loudness,
   // then words), then stand the list up. Nothing is
   // made here — the list waits for ticks and the Make
@@ -228,6 +444,16 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
     // — wave 81's phone lesson: repeated taps must never
     // pile analyses up on top of each other.
     if (_analysing) return;
+    // A new analysis begins a new story in the step
+    // log (wave 82): the old visit's log is retired,
+    // and this run's first line is written.
+    final store = widget.sessionStore;
+    if (store != null) {
+      _logChain = _logChain
+          .then((_) => store.startLog())
+          .catchError((_) {});
+      _log('analysis started');
+    }
     // A fresh attempt retires the old list and lines AT
     // ONCE (wave 81): the previous analysis, its picked
     // list, its ticks, titles, thumbnails and failures
@@ -252,6 +478,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       _error = '';
       _message = '';
       _analysis = null;
+      _recoveryLine = '';
       _picked = const [];
       _ticked.clear();
       _titles.clear();
@@ -281,10 +508,17 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
         _analysis = analysis;
         _standList();
       });
+      // The visit writes itself down the moment the
+      // analysis lands (wave 82): if anything closes
+      // the app from here on, this list is what the
+      // next opening restores.
+      _log('analysis done');
+      _persistSession();
       // The rows' pictures, grabbed one by one.
       _grabThumbs();
     } on DirectClipCancelled {
       // The user's own stop: said plainly, no error.
+      _log('analysis stopped');
       if (!mounted) return;
       setState(() {
         _analysing = false;
@@ -293,6 +527,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
     } on DirectClipException catch (e) {
       // A named failure: its own words (LESSONS.md
       // rule 3) — never a generic "failed".
+      _log('analysis stopped');
       if (!mounted) return;
       setState(() {
         _analysing = false;
@@ -300,6 +535,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       });
     } catch (e) {
       // Anything else: still named, never silent.
+      _log('analysis stopped');
       if (!mounted) return;
       setState(() {
         _analysing = false;
@@ -411,6 +647,12 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       _progress = 0;
       _stage = '';
     });
+    // The batch writes itself into the step log and
+    // the session (wave 82): if the app dies mid-batch,
+    // the log's last line says where it stopped, and
+    // the session holds every clip finished by then.
+    _log('batch started: ${ticked.length}');
+    _persistSession();
     // One render at a time, in list order.
     for (var i = 0; i < ticked.length; i++) {
       // A cancel asked between renders ends the batch.
@@ -423,6 +665,11 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
         _stage = 'Clip ${i + 1} of ${ticked.length}';
         _progress = 0;
       });
+      // This clip's first step-log line (wave 82), and
+      // the step the render last reported (its changes
+      // are logged as they come).
+      _log('clip ${i + 1} of ${ticked.length}: working');
+      var lastStep = 'working';
       try {
         final made = await widget.service.render(
           sourcePath: widget.sourcePath,
@@ -433,6 +680,14 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
           title: title,
           token: token,
           onProgress: (fraction, stage) {
+            // The step log hears each new stage as it
+            // starts (wave 82): the log's last line is
+            // where a sudden death stopped.
+            final step = _stepKeyFor(stage);
+            if (step != lastStep) {
+              lastStep = step;
+              _log('clip ${i + 1} of ${ticked.length}: $step');
+            }
             if (mounted) {
               setState(() {
                 _progress = fraction;
@@ -443,10 +698,28 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
         );
         // The sheet may be gone by now.
         if (!mounted) return;
+        // The clip is written down THE MOMENT it lands
+        // (wave 82): its moment is remembered, the step
+        // log hears it saved, and the session is saved
+        // with it standing in the results — a finished
+        // clip can never vanish with the sheet again.
+        _madeMoments[made.filePath] = moment.start.inMilliseconds;
         setState(() {
           _results.add(made);
           _failures.remove(moment);
+          // The face reader's note, the first time a
+          // clip reports its reading could not run.
+          if (made.faceCheckFailed && _faceNote.isEmpty) {
+            _faceNote = _faceReaderNote;
+          }
         });
+        _log('clip ${i + 1} of ${ticked.length}: saved');
+        _persistSession();
+        // The host hears about the clip the moment it
+        // lands (wave 82): the editor home lands it in
+        // the timeline at once, so it stands in the
+        // project from this second on.
+        widget.onClipMade?.call(made);
         // The result's own picture, for its row.
         _grabResultThumb(made);
       } on DirectClipCancelled {
@@ -455,15 +728,24 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       } on DirectClipException catch (e) {
         // This render failed: its real reason stands
         // on its row, and the batch moves on.
+        _log('clip ${i + 1} of ${ticked.length}: failed');
+        _persistSession();
         if (!mounted) return;
         setState(() => _failures[moment] = e.message);
       } catch (e) {
         // Anything else: still named, on the row.
+        _log('clip ${i + 1} of ${ticked.length}: failed');
+        _persistSession();
         if (!mounted) return;
         setState(() => _failures[moment] = '$e');
       }
     }
-    // The batch is over, however it ended.
+    // The batch is over, however it ended: its end is
+    // written into the log (wave 82) — a batch whose
+    // end line stands was NOT interrupted, and the
+    // next opening knows it.
+    _log(token.isCancelled ? 'batch stopped' : 'batch finished');
+    _persistSession();
     if (!mounted) return;
     setState(() {
       _making = false;
@@ -511,9 +793,15 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
     await widget.onUseClip(made);
     if (!mounted) return;
     if (widget.closeOnUse) {
+      // The used mark is written down before the sheet
+      // goes (wave 82): a restored visit must not offer
+      // to use the same clip twice.
+      _used.add(made.filePath);
+      _persistSession();
       Navigator.of(context).pop();
     } else {
       setState(() => _used.add(made.filePath));
+      _persistSession();
     }
   }
 
@@ -559,6 +847,17 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 style: TextStyle(fontSize: 12),
               ),
               const SizedBox(height: 12),
+              // The recovery line (wave 82): a previous
+              // visit's unfinished batch, in plain words,
+              // standing where the user cannot miss it.
+              if (_recoveryLine.isNotEmpty) ...[
+                Text(
+                  _recoveryLine,
+                  key: const ValueKey<String>('direct-clips-recovery'),
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 12),
+              ],
               // The language the listener is asked for:
               // exactly this language (the caption seam's
               // honest-language rule), so a video in
@@ -582,7 +881,10 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                       selected: _language == language,
                       onSelected: _analysing
                           ? null
-                          : (_) => setState(() => _language = language),
+                          : (_) {
+                              setState(() => _language = language);
+                              _persistSession();
+                            },
                     ),
                 ],
               ),
@@ -699,10 +1001,15 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                           selected: _count == choice,
                           onSelected: _making
                               ? null
-                              : (_) => setState(() {
+                              : (_) {
+                                  setState(() {
                                     _count = choice;
                                     _standList();
-                                  }),
+                                  });
+                                  // The count is written down
+                                  // at once (wave 82).
+                                  _persistSession();
+                                },
                         ),
                     ],
                   ),
@@ -745,6 +1052,18 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                       ),
                     ),
                 ],
+              ],
+              // The face reader's note (wave 82): printed
+              // once, when a made clip's face reading
+              // could not run — the user is told why the
+              // clips wear the full-frame framing.
+              if (_faceNote.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Text(
+                  _faceNote,
+                  key: const ValueKey<String>('direct-clips-face-note'),
+                  style: const TextStyle(fontSize: 12),
+                ),
               ],
               // The finished clips, once any stand.
               if (_results.isNotEmpty) ...[
@@ -819,7 +1138,8 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                   value: _ticked.contains(moment),
                   onChanged: _making
                       ? null
-                      : (ticked) => setState(() {
+                      : (ticked) {
+                          setState(() {
                             if (ticked ?? false) {
                               _ticked.add(moment);
                             } else {
@@ -828,7 +1148,11 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                             // A fresh choice retires the
                             // nothing-ticked line.
                             _message = '';
-                          }),
+                          });
+                          // The tick is written down at
+                          // once (wave 82).
+                          _persistSession();
+                        },
                 ),
               ),
               // The moment's picture: the grabbed frame,
@@ -872,6 +1196,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                       key: ValueKey<String>('direct-clips-title-$index'),
                       controller: _titles[moment],
                       enabled: !_making,
+                      onChanged: (_) => _persistSession(),
                       decoration: InputDecoration(
                         isDense: true,
                         hintText: moment.hasSpeech
@@ -1020,3 +1345,12 @@ String _lengthText(Duration d) {
   final seconds = totalSeconds % 60;
   return '$minutes:${seconds.toString().padLeft(2, '0')}';
 }
+
+// The face reader's note (wave 82): the words the sheet
+// prints, once, when a made clip reports its face
+// reading could not run — the clips are then framed on
+// the full picture, and the user is told that the
+// reader, not the video, is the reason.
+const String _faceReaderNote =
+    'The face reader could not run on this phone, so '
+    'these clips are framed on the full picture.';
