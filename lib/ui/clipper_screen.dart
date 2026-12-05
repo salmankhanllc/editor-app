@@ -65,6 +65,7 @@ import 'package:material_ui/material_ui.dart';
 import '../clipper/clipper_source.dart';
 import '../clipper/youtube_clipper_source.dart';
 import '../engine/direct_clip_service.dart';
+import '../engine/direct_clip_session.dart';
 import '../models/direct_clip.dart';
 import '../storage/cache_store.dart';
 import 'app_theme.dart';
@@ -134,7 +135,12 @@ enum _ClipperPhase {
 }
 
 class ClipperScreen extends StatefulWidget {
-  const ClipperScreen({super.key, this.source, this.directClipService});
+  const ClipperScreen({
+    super.key,
+    this.source,
+    this.directClipService,
+    this.directClipSessionStore,
+  });
 
   // Optional YouTube source. The app leaves this null and
   // the real source is created; widget tests pass a fake,
@@ -150,6 +156,12 @@ class ClipperScreen extends StatefulWidget {
   // the plain download flow only (older tests, and any
   // embedder that does not wire the service).
   final DirectClipService? directClipService;
+
+  // Optional Direct Clips session store (wave 82): the
+  // Make Clips sheet's on-disk memory, handed to the
+  // sheet with the service. Null = the sheet creates
+  // the real app-files store itself.
+  final DirectClipSessionStore? directClipSessionStore;
 
   @override
   State<ClipperScreen> createState() => _ClipperScreenState();
@@ -511,6 +523,8 @@ class _ClipperScreenState extends State<ClipperScreen> {
             'phone \u2014 nothing is uploaded. The '
             'downloaded video is not changed.',
         service: service,
+        sessionStore: widget.directClipSessionStore ??
+            createDefaultDirectClipSessionStore(),
         useLabel: 'Open in editor',
         closeOnUse: true,
         onUseClip: (made) async {
