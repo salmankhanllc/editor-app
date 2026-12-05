@@ -25,11 +25,6 @@ import 'package:editor/clipper/clipper_source.dart';
 import 'package:editor/clipper/youtube_clipper_source.dart';
 import 'package:editor/engine/ffmpeg_runner.dart';
 import 'package:flutter_test/flutter_test.dart';
-// MediaType names the fabricated stream's codec below; the
-// package rides in with http / youtube_explode_dart.
-// ignore: depend_on_referenced_packages
-import 'package:http_parser/http_parser.dart';
-import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 // A runner that is never reached: the options exercised
 // here are single-file, which never merges. (The source
@@ -151,23 +146,13 @@ class _StreamServer {
 
 // The video facts the confirm card would hold, with the
 // one quality option pointing at the local server through
-// a fabricated package stream handle (the shape fetchInfo
-// builds from a real manifest).
+// a fabricated stream handle (the shape fetchInfo builds
+// from a real extraction payload since fix #2: the itag +
+// URL pair, see ClipperStreamHandle).
 ClipperVideoInfo _fakeInfo(int port) {
-  final handle = MuxedStreamInfo(
-    VideoId('dQw4w9WgXcQ'),
-    18,
-    Uri.parse('http://127.0.0.1:$port/video'),
-    StreamContainer.mp4,
-    FileSize(_totalBytes),
-    Bitrate(1000000),
-    'mp4a.40.2',
-    'avc1.64001F',
-    '360p',
-    VideoQuality.medium360,
-    const VideoResolution(640, 360),
-    const Framerate(30),
-    MediaType('video', 'mp4'),
+  final handle = ClipperStreamHandle(
+    itag: 18,
+    url: Uri.parse('http://127.0.0.1:$port/video'),
   );
   const candidate = ClipperStreamCandidate(
     kind: ClipperStreamKind.muxed,
