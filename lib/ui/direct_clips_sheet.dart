@@ -31,7 +31,11 @@
 // phone could not listen — the language-pack wording
 // rides in the service's note), the moments are
 // labelled loudness-only, with the reason standing in
-// the open.
+// the open. Wave 81 adds the tier line: when the list
+// came from the loudest-parts fallback (no second
+// cleared the standing loudness line), the sheet says
+// the video is evenly loud and these are simply its
+// loudest parts.
 
 import 'dart:io';
 
@@ -218,7 +222,27 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
   // made here — the list waits for ticks and the Make
   // tap (the feature's design law).
   Future<void> _find() async {
-    // A fresh attempt retires the old list and lines.
+    // One analysis at a time: a second Find while one
+    // is running starts NOTHING. The button sleeps
+    // while analysing too, but the flow itself refuses
+    // — wave 81's phone lesson: repeated taps must never
+    // pile analyses up on top of each other.
+    if (_analysing) return;
+    // A fresh attempt retires the old list and lines AT
+    // ONCE (wave 81): the previous analysis, its picked
+    // list, its ticks, titles, thumbnails and failures
+    // all go before the new listening starts, so nothing
+    // stale — an old list, an old "no moments" verdict —
+    // stands on screen under the running progress. (The
+    // clips already MADE stay: they are finished files,
+    // not an old answer.)
+    for (final path in _thumbs.values) {
+      try {
+        File(path).deleteSync();
+      } catch (_) {
+        // Already gone: nothing to clean.
+      }
+    }
     final token = DirectClipToken();
     setState(() {
       _analyseToken = token;
@@ -227,6 +251,12 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       _stage = '';
       _error = '';
       _message = '';
+      _analysis = null;
+      _picked = const [];
+      _ticked.clear();
+      _titles.clear();
+      _thumbs.clear();
+      _failures.clear();
     });
     try {
       // The analysis itself, through the seam.
@@ -623,6 +653,22 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                   key: const ValueKey<String>('direct-clips-speech-note'),
                   style: const TextStyle(fontSize: 12),
                 ),
+                // The tier story, also in the open (wave
+                // 81): when no second of the video stood
+                // the standing loudness line and the list
+                // is the loudest-parts fallback, the sheet
+                // says so plainly — the user must know
+                // these moments were picked the gentler
+                // way.
+                if (analysis.evenlyLoud) ...[
+                  const SizedBox(height: 6),
+                  const Text(
+                    'This video is evenly loud, so these '
+                    'are simply its loudest parts.',
+                    key: ValueKey<String>('direct-clips-tier-note'),
+                    style: TextStyle(fontSize: 12),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 if (analysis.moments.isEmpty)
                   // An empty analysis is an outcome too,
