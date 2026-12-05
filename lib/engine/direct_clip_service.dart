@@ -8,8 +8,10 @@
 //   second (the Wave 76 route — MomentFinder.measure)
 //   and its speech is heard by the phone's own
 //   recogniser (the caption seam — CaptionRecognizer),
-//   then the pure finder (engine/direct_clip_moments
-//   .dart) shapes and scores the moments. Speech that
+//   then the pure tiered search (engine/direct_clip_
+//   moments.dart — the standing loudness line, then the
+//   loudest-parts fallback, wave 81) shapes and scores
+//   the moments. Speech that
 //   cannot be heard — no words in the video, or a phone
 //   that cannot listen (no on-device service, a language
 //   pack the phone does not hold) — never fails the
@@ -379,18 +381,23 @@ class AppDirectClipService implements DirectClipService {
     }
     // A cancel asked during the listening lands here.
     if (token.isCancelled) throw const DirectClipCancelled();
-    // The picking itself: pure, over the two signals.
+    // The picking itself: pure, over the two signals —
+    // the tiered search (wave 81): the standing loudness
+    // line first, the loudest-parts fallback when no
+    // second clears it, with the tier it used carried
+    // into the answer so the sheet can say so.
     onProgress(0.97, 'Picking the moments…');
-    final moments = findClipMoments(
+    final search = searchClipMoments(
       seriesDb: series,
       segments: segments,
       duration: duration,
     );
     onProgress(1, 'Done');
     return DirectClipAnalysis(
-      moments: moments,
+      moments: search.moments,
       speechFound: speechFound,
       speechNote: speechNote,
+      evenlyLoud: search.usedTier2,
     );
   }
 
