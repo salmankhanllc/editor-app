@@ -524,6 +524,19 @@ List<SfxEffect> sfxInCategory(SfxCategory category) => [
         if (effect.category == category) effect,
     ];
 
+// The built-in effect with this catalogue id, or null
+// when no effect carries it. The Auto SFX review
+// (wave 76) names its suggestions by id (see
+// models/auto_sfx.dart), and the sheet and the apply
+// step resolve the id back to the effect through here
+// — one lookup, so an id can never resolve two ways.
+SfxEffect? sfxEffectById(String id) {
+  for (final effect in sfxCatalogue) {
+    if (effect.id == id) return effect;
+  }
+  return null;
+}
+
 // The ffmpeg argument list that renders [effect] into
 // [outputPath]: each source becomes one lavfi input, the
 // graph runs once, and the [out] stream is written as 48 kHz
