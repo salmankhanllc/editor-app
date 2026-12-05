@@ -893,13 +893,19 @@ void main() {
         ),
       );
       // The verified chain: per-frame scale growth over the clip's
-      // 5 export seconds, centre crop back to exactly 1280x720,
-      // aspect reset — so the output size never changes.
+      // 5 export seconds, centre crop back to exactly the canvas
+      // (its corner spelled from t and the canvas alone, so the
+      // window stays centred as the picture grows — crop's own
+      // iw/ih latch at setup and a default corner would freeze
+      // the zoom at the top-left), aspect reset — so the output
+      // size never changes.
       expect(
         g,
         contains(
           ",scale=w='iw*(1+0.3*t/5.000)':h='ih*(1+0.3*t/5.000)'"
-          ':eval=frame,crop=1080:1920,setsar=1[v0];',
+          ':eval=frame,crop=1080:1920'
+          ":x='0.5*1080*(1+0.3*t/5.000)-540'"
+          ":y='0.5*1920*(1+0.3*t/5.000)-960',setsar=1[v0];",
         ),
       );
     });
@@ -975,7 +981,9 @@ void main() {
         g,
         contains(
           ",scale=w='iw*(1+0.15*t/5.000)':h='ih*(1+0.15*t/5.000)'"
-          ':eval=frame,crop=1080:1920,setsar=1[v0];',
+          ':eval=frame,crop=1080:1920'
+          ":x='0.5*1080*(1+0.15*t/5.000)-540'"
+          ":y='0.5*1920*(1+0.15*t/5.000)-960',setsar=1[v0];",
         ),
       );
     });
