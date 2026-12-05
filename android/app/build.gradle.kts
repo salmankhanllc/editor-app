@@ -94,6 +94,16 @@ android {
             )
         }
     }
+
+    lint {
+        // Release lint is switched off because Lint itself crashes
+        // analysing the camera plugin (a NoSuchMethodError inside
+        // Lint's own JavaDoc parser — a Lint bug, not app code):
+        // with release checks on, :camera_android_camerax:
+        // lintVitalAnalyzeRelease kills the whole release build
+        // before the APK is packaged. Debug lint still runs.
+        checkReleaseBuilds = false
+    }
 }
 
 kotlin {
