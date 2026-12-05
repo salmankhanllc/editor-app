@@ -1097,6 +1097,32 @@ void main() {
       expect(filter, isNot(contains('enable')));
     });
 
+    test('yFraction (wave 80): the title centre sits at the named '
+        'fraction of the frame height', () {
+      final filter = filterOf(
+        builder.build(
+          project: twoClipProject(),
+          outputPath: '/out/f.mp4',
+          title: const TitleOverlay(
+            pngPath: '/tmp/title.png',
+            position: TitlePosition.top,
+            timing: TitleTiming.wholeVideo,
+            yFraction: 0.42,
+          ),
+        ),
+      );
+      // The centre-pinned spelling: the fraction of H,
+      // minus half the PNG's own height — the place a
+      // Direct Clip's title sits on its layout seam.
+      expect(
+        filter,
+        contains(
+          "[vjoined][2:v]overlay=x=(W-w)/2:y='0.42*H-h/2'"
+          ':shortest=1[vout]',
+        ),
+      );
+    });
+
     test('bottom + first 5s: bottom placement and the 5s window', () {
       final filter = filterOf(
         builder.build(
