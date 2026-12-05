@@ -171,6 +171,30 @@ void main() {
       expect(graph, contains("between(t,3.000,4.000)"));
     });
 
+    test('topFraction (wave 80): the line top sits at the named '
+        'fraction of the frame height', () {
+      final graph = graphOf(builder.build(
+        project: oneClipProject(),
+        outputPath: '/out/final.mp4',
+        captions: const [
+          CaptionOverlay(
+            pngPath: '/cap/a.png',
+            startSeconds: 1,
+            endSeconds: 3,
+            topFraction: 0.17,
+          ),
+        ],
+      ));
+      // The top-pinned spelling replaces the standing
+      // bottom placement: a Direct Clip's captions stand
+      // just under its title. The window is unchanged.
+      expect(
+        graph,
+        contains('[vjoined][1:v]overlay=x=(W-w)/2:y=\'0.17*H\''
+            ":enable='between(t,1.000,3.000)':shortest=1"),
+      );
+    });
+
     test('the captions chain AFTER a media overlay', () {
       final args = builder.build(
         project: oneClipProject(),
