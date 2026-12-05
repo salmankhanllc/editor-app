@@ -439,6 +439,105 @@ void main() {
     );
   });
 
+  testWidgets('a Tier 2 list wears the evenly-loud note', (tester) async {
+    // Wave 81: the list came from the loudest-parts
+    // fallback, and the sheet says so in the open, next
+    // to the speech story.
+    final service = FakeDirectClipService(
+      dir,
+      analysis: DirectClipAnalysis(
+        moments: [momentAt(100, speech: false)],
+        speechFound: false,
+        speechNote: 'No words could be heard in this video, '
+            'so these moments are picked from loudness alone.',
+        evenlyLoud: true,
+      ),
+    );
+    await openSheet(
+      tester,
+      service: service,
+      closeOnUse: false,
+      onUse: (_) {},
+    );
+    await findMoments(tester);
+    expect(
+      find.byKey(const ValueKey('direct-clips-tier-note')),
+      findsOneWidget,
+    );
+    expect(
+      find.text('This video is evenly loud, so these are '
+          'simply its loudest parts.'),
+      findsOneWidget,
+    );
+    // The row still stands, with its loudness-only label.
+    expect(find.byKey(const ValueKey('direct-clips-row-0')), findsOneWidget);
+  });
+
+  testWidgets('a fresh Find clears the old answer while it runs',
+      (tester) async {
+    // Wave 81's second phone failure: a re-run left the
+    // previous attempt's "No loud moments" verdict on
+    // screen under the running progress. The first Find
+    // lands an EMPTY analysis (its verdict and speech
+    // note standing); the second Find hangs in flight.
+    final service = FakeDirectClipService(
+      dir,
+      analyses: [
+        const DirectClipAnalysis(
+          moments: [],
+          speechFound: false,
+          speechNote: 'No words could be heard in this '
+              'video, so these moments are picked from '
+              'loudness alone.',
+        ),
+      ],
+      hangAnalyseCalls: {2},
+    );
+    await openSheet(
+      tester,
+      service: service,
+      closeOnUse: false,
+      onUse: (_) {},
+    );
+    // The first Find: the empty verdict lands, with its
+    // speech note above it.
+    await findMoments(tester);
+    expect(
+      find.textContaining('No loud moments stand out'),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('direct-clips-speech-note')),
+      findsOneWidget,
+    );
+    // The second Find starts — and the old answer is
+    // GONE while the new listening runs: no verdict, no
+    // note, only the progress and its stage.
+    await tester.tap(find.byKey(const ValueKey('direct-clips-find')));
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('direct-clips-progress')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('No loud moments stand out'), findsNothing);
+    expect(
+      find.byKey(const ValueKey('direct-clips-speech-note')),
+      findsNothing,
+    );
+    expect(find.byKey(const ValueKey('direct-clips-row-0')), findsNothing);
+    // A further tap while it runs starts nothing: the
+    // analyses never pile up.
+    await tester.tap(find.byKey(const ValueKey('direct-clips-find')));
+    await tester.pump();
+    expect(service.analyseAsks, hasLength(2));
+    // Cancel ends it with the stopped line — and the
+    // stale verdict does not come back.
+    await tester.tap(find.byKey(const ValueKey('direct-clips-cancel')));
+    await tester.pumpAndSettle();
+    expect(find.text('Stopped — nothing was changed.'), findsOneWidget);
+    expect(find.textContaining('No loud moments stand out'), findsNothing);
+  });
+
   testWidgets('an analysis failure shows its own words', (tester) async {
     final service = FakeDirectClipService(
       dir,
