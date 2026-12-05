@@ -107,6 +107,25 @@ class RecognizedWord {
     return RecognizedWord(word: word, start: start + by, end: end + by);
   }
 
+  // This word as plain JSON-able values (wave 82: the
+  // Direct Clips session store writes heard words to
+  // disk so an interrupted Make Clips visit can be
+  // restored whole — see engine/direct_clip_session.dart).
+  Map<String, Object?> toJson() => {
+        'word': word,
+        'startMs': start.inMilliseconds,
+        'endMs': end.inMilliseconds,
+      };
+
+  // A word read back from [toJson]'s values.
+  factory RecognizedWord.fromJson(Map<String, Object?> json) {
+    return RecognizedWord(
+      word: json['word'] as String? ?? '',
+      start: Duration(milliseconds: (json['startMs'] as num?)?.toInt() ?? 0),
+      end: Duration(milliseconds: (json['endMs'] as num?)?.toInt() ?? 0),
+    );
+  }
+
   // Two words are equal when their text and window match.
   @override
   bool operator ==(Object other) =>
@@ -155,6 +174,38 @@ class RecognizedSegment {
       words: words == null
           ? null
           : [for (final word in words!) word.shifted(by)],
+    );
+  }
+
+  // This segment as plain JSON-able values (wave 82:
+  // the Direct Clips session store — see RecognizedWord
+  // .toJson). A null [words] stays null: "the recogniser
+  // gave no timings" is a fact the restore must keep.
+  Map<String, Object?> toJson() => {
+        'text': text,
+        'startMs': start.inMilliseconds,
+        'endMs': end.inMilliseconds,
+        'words': words == null
+            ? null
+            : [for (final word in words!) word.toJson()],
+      };
+
+  // A segment read back from [toJson]'s values.
+  factory RecognizedSegment.fromJson(Map<String, Object?> json) {
+    // The stored word timings, when any were stored.
+    final storedWords = json['words'];
+    return RecognizedSegment(
+      text: json['text'] as String? ?? '',
+      start: Duration(milliseconds: (json['startMs'] as num?)?.toInt() ?? 0),
+      end: Duration(milliseconds: (json['endMs'] as num?)?.toInt() ?? 0),
+      words: storedWords == null
+          ? null
+          : [
+              for (final word in storedWords as List)
+                RecognizedWord.fromJson(
+                  (word as Map).cast<String, Object?>(),
+                ),
+            ],
     );
   }
 
