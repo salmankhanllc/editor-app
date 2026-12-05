@@ -64,8 +64,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../clipper/clipper_source.dart';
 import '../clipper/youtube_clipper_source.dart';
+import '../engine/direct_clip_service.dart';
+import '../models/direct_clip.dart';
 import '../storage/cache_store.dart';
 import 'app_theme.dart';
+import 'direct_clips_sheet.dart';
 
 // What a finished Clipper download hands back to the
 // shell: the downloaded file and the facts the new
@@ -131,13 +134,22 @@ enum _ClipperPhase {
 }
 
 class ClipperScreen extends StatefulWidget {
-  const ClipperScreen({super.key, this.source});
+  const ClipperScreen({super.key, this.source, this.directClipService});
 
   // Optional YouTube source. The app leaves this null and
   // the real source is created; widget tests pass a fake,
   // so the fetch → confirm → download flow runs without
   // the network — the app's standing seam pattern.
   final ClipperSource? source;
+
+  // Optional Direct Clips service for the "make clips"
+  // path (wave 80): when one is handed in, the confirm
+  // card offers "Download and make clips" beside plain
+  // Download — the download lands first, then the Make
+  // Clips sheet opens over the downloaded file. Null =
+  // the plain download flow only (older tests, and any
+  // embedder that does not wire the service).
+  final DirectClipService? directClipService;
 
   @override
   State<ClipperScreen> createState() => _ClipperScreenState();
@@ -375,7 +387,14 @@ class _ClipperScreenState extends State<ClipperScreen> {
   // progress, and hand the finished file back to the
   // shell (which starts the project). A cancel or failure
   // returns to the card with the outcome written on it.
-  Future<void> _startDownload() async {
+  // With [makeClips] (wave 80), the landed file then
+  // opens the Make Clips sheet instead of popping at
+  // once: the screen pops with the clip the user chose
+  // to open, or with the download itself when the sheet
+  // closes without a pick — either way a project starts
+  // from a real file, and the downloaded video stays
+  // untouched on disk.
+  Future<void> _startDownload({bool makeClips = false}) async {
     // The fetched video (the button only stands when one
     // is on the card).
     final info = _info;
@@ -411,13 +430,21 @@ class _ClipperScreenState extends State<ClipperScreen> {
       // creates the project and opens the editor. The
       // frame facts are the SELECTED option's (the file
       // IS that quality).
-      Navigator.of(context).pop(ClipperResult(
+      final result = ClipperResult(
         filePath: file.path,
         title: info.title,
         duration: info.duration,
         width: option.width,
         height: option.height,
-      ));
+      );
+      if (!makeClips) {
+        Navigator.of(context).pop(result);
+        return;
+      }
+      // The make-clips path: the sheet stands over the
+      // landed file; what the screen finally pops with
+      // is decided there.
+      await _openMakeClips(result, info.title);
     } on ClipperException catch (error) {
       // Cancelled or failed: the card stands again, the
       // outcome written on it, Download ready to retry.
@@ -441,6 +468,71 @@ class _ClipperScreenState extends State<ClipperScreen> {
       await _stageSubscription?.cancel();
       _stageSubscription = null;
     }
+  }
+
+  // The Make Clips sheet over a just-downloaded file
+  // (wave 80): the sheet analyses the video, lists its
+  // strongest moments and renders the ticked ones as
+  // 9:16 clips. When the user opens one of them, the
+  // screen pops with THAT clip's facts (the shell starts
+  // its project from the made file); when the sheet
+  // closes without a pick, the screen pops with the
+  // download's own facts — the plain flow's outcome.
+  // The downloaded video is never changed either way.
+  Future<void> _openMakeClips(
+      ClipperResult downloaded, String videoTitle) async {
+    // The service (the button only stands when one was
+    // handed in, but stay safe).
+    final service = widget.directClipService;
+    if (service == null) {
+      Navigator.of(context).pop(downloaded);
+      return;
+    }
+    // The made clip the user chose to open, if any.
+    MadeClip? chosen;
+    // Drag-to-dismiss is OFF, like the guest sheets: a
+    // render in flight must not be dismissible by
+    // accident. The sheet owns the analysis, the list,
+    // the render progress and the Cancel.
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      enableDrag: false,
+      builder: (sheetContext) => DirectClipsSheet(
+        videoName: videoTitle,
+        sourcePath: downloaded.filePath,
+        sourceDuration: downloaded.duration,
+        sourceWidth: downloaded.width,
+        sourceHeight: downloaded.height,
+        introText: 'Your download is ready. This finds '
+            'its strongest moments and turns the ones '
+            'you pick into short 9:16 clips, each with '
+            'its title and captions. It runs on this '
+            'phone \u2014 nothing is uploaded. The '
+            'downloaded video is not changed.',
+        service: service,
+        useLabel: 'Open in editor',
+        closeOnUse: true,
+        onUseClip: (made) async {
+          chosen = made;
+        },
+      ),
+    );
+    if (!mounted) return;
+    // Pop with the chosen clip's facts, or the
+    // download's own when none was chosen.
+    final made = chosen;
+    Navigator.of(context).pop(
+      made == null
+          ? downloaded
+          : ClipperResult(
+              filePath: made.filePath,
+              title: made.title.isEmpty ? videoTitle : made.title,
+              duration: made.duration,
+              width: made.width,
+              height: made.height,
+            ),
+    );
   }
 
   // The Cancel button: ask the download to stop. Its
@@ -910,7 +1002,7 @@ class _ClipperScreenState extends State<ClipperScreen> {
                       // A key so tests can press the very
                       // button.
                       key: const ValueKey<String>('clipper-download'),
-                      onPressed: _startDownload,
+                      onPressed: () => _startDownload(),
                       child: const Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -923,6 +1015,34 @@ class _ClipperScreenState extends State<ClipperScreen> {
                       ),
                     ),
                   ),
+                  // Make clips (wave 80): the same download,
+                  // then the Make Clips sheet over the
+                  // landed file — its strongest moments as
+                  // 9:16 clips. Offered only when a Direct
+                  // Clips service was handed in.
+                  if (widget.directClipService != null) ...[
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton(
+                        // A key so tests can press the very
+                        // button.
+                        key: const ValueKey<String>(
+                            'clipper-make-clips'),
+                        onPressed: () => _startDownload(makeClips: true),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            // The clips glyph.
+                            Icon(Icons.content_cut, size: 20),
+                            SizedBox(width: 8),
+                            // The button's words.
+                            Text('Download and make clips'),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 8),
                   // Back to the link field.
                   Center(
