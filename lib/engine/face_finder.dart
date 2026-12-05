@@ -143,6 +143,31 @@ class AppFaceFinder implements FaceFinder {
 
   @override
   Future<FaceBox?> findFace({required String imagePath}) async {
+    // The whole reading sits inside one guard (wave
+    // 82): whatever goes wrong — a channel surprise, a
+    // malformed answer, a cast that does not hold —
+    // leaves as a NAMED FaceFinderException, so the
+    // render's fallback always gets its chance. Before
+    // this guard, an unexpected throw escaped the
+    // render's catches entirely and failed the clip it
+    // was framing.
+    try {
+      return await _findFaceGuarded(imagePath);
+    } on FaceFinderException {
+      // Already named: straight through.
+      rethrow;
+    } catch (e) {
+      // Anything else, named after the fact.
+      throw FaceFinderException(
+        'detectorFailed',
+        'The face reader failed: $e',
+      );
+    }
+  }
+
+  // The reading itself, translated on every way out
+  // (see findFace for the guard around it).
+  Future<FaceBox?> _findFaceGuarded(String imagePath) async {
     // The ask itself, translated below on every way out.
     final Map<dynamic, dynamic> answer;
     try {
@@ -192,6 +217,16 @@ class AppFaceFinder implements FaceFinder {
       throw const FaceFinderException(
         'detectorFailed',
         'The face reader gave an incomplete answer.',
+      );
+    }
+    // A box that cannot be a box (not finite, or no
+    // size at all) is a broken answer too — the layout
+    // maths downstream trusts these fractions.
+    if (!x.isFinite || !y.isFinite || !w.isFinite || !h.isFinite ||
+        w <= 0 || h <= 0) {
+      throw const FaceFinderException(
+        'detectorFailed',
+        'The face reader gave an impossible answer.',
       );
     }
     return FaceBox(x: x, y: y, w: w, h: h);
