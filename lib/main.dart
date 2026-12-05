@@ -29,6 +29,7 @@ import 'engine/filter_preview_service.dart';
 import 'engine/photo_preview_service.dart';
 import 'engine/photo_video_service.dart';
 import 'engine/scene_service.dart';
+import 'engine/direct_clip_service.dart';
 import 'engine/project_package.dart';
 import 'engine/prompter_camera.dart';
 import 'engine/thumbnail_service.dart';
@@ -75,6 +76,7 @@ class EditorApp extends StatefulWidget {
     this.photoVideoPicker,
     this.sceneService,
     this.clipperSource,
+    this.directClipService,
     this.prompterCamera,
   });
 
@@ -139,6 +141,12 @@ class EditorApp extends StatefulWidget {
   // source.
   final ClipperSource? clipperSource;
 
+  // Optional Direct Clips service (wave 80), handed on to
+  // the shell: the Clipper door's "make clips" path and
+  // the editor's Make Clips section run over it. Null =
+  // the real platform service.
+  final DirectClipService? directClipService;
+
   // Optional camera for the shell's Teleprompter door,
   // handed on to the shell (tests pass a fake, so the door's
   // record flow runs without a phone). Null = the real
@@ -202,6 +210,7 @@ class _EditorAppState extends State<EditorApp> {
         photoVideoPicker: widget.photoVideoPicker,
         sceneService: widget.sceneService,
         clipperSource: widget.clipperSource,
+        directClipService: widget.directClipService,
         prompterCamera: widget.prompterCamera,
         onAccentChanged: _onAccentChanged,
       ),
