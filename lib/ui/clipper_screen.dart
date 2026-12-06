@@ -59,6 +59,7 @@
 
 import 'dart:async';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -66,8 +67,11 @@ import '../clipper/clipper_source.dart';
 import '../clipper/youtube_clipper_source.dart';
 import '../engine/direct_clip_service.dart';
 import '../engine/direct_clip_session.dart';
+import '../engine/media_probe.dart';
 import '../models/direct_clip.dart';
+import '../storage/brand_store.dart';
 import '../storage/cache_store.dart';
+import '../storage/media_saver.dart';
 import 'app_theme.dart';
 import 'direct_clips_sheet.dart';
 
@@ -132,6 +136,13 @@ enum _ClipperPhase {
 
   // The download is running (the card shows its progress).
   downloading,
+
+  // The download has landed and stands on the home
+  // (wave 85, embedded mode only): its next steps —
+  // make clips, save to Gallery, start over — stand
+  // under it. The pushed door never stands here: it
+  // pops its result instead.
+  downloaded,
 }
 
 class ClipperScreen extends StatefulWidget {
@@ -140,6 +151,11 @@ class ClipperScreen extends StatefulWidget {
     this.source,
     this.directClipService,
     this.directClipSessionStore,
+    this.brandStore,
+    this.embedded = false,
+    this.probe,
+    this.mediaSaver,
+    this.videoPicker,
   });
 
   // Optional YouTube source. The app leaves this null and
@@ -162,6 +178,41 @@ class ClipperScreen extends StatefulWidget {
   // sheet with the service. Null = the sheet creates
   // the real app-files store itself.
   final DirectClipSessionStore? directClipSessionStore;
+
+  // Optional My Brand kit store (wave 84): when one is
+  // handed in, the Make Clips sheet is offered the kit
+  // it loads from here, so its "Use my brand" switch can
+  // stand. Null = no kit on this door: plain clips.
+  final BrandStore? brandStore;
+
+  // True when the screen stands as the app's HOME
+  // (wave 85): the clipper-only app opens on this
+  // screen and there is no editor behind it to hand a
+  // result to, so nothing pops — a finished download
+  // stands on the screen with its next steps (make
+  // clips, save to Gallery), the "pick a video" entry
+  // stands beside the link field, and a made clip's
+  // Use button saves it to the Gallery instead of
+  // opening an editor. False (every older embedder and
+  // test) = the pushed door, popping its ClipperResult
+  // exactly as before.
+  final bool embedded;
+
+  // Optional media probe for the home's "pick a video"
+  // entry (wave 85): reads a picked file's facts for
+  // the Make Clips sheet. Null = the real platform
+  // probe.
+  final MediaProbe? probe;
+
+  // Optional Gallery saver for the home's save actions
+  // (wave 85). Null = the real platform saver.
+  final MediaSaver? mediaSaver;
+
+  // Optional video picker seam for the home's "pick a
+  // video" entry (wave 85): answers the picked file's
+  // path, or null when the user cancels. Null = the
+  // real file picker, videos only.
+  final Future<String?> Function()? videoPicker;
 
   @override
   State<ClipperScreen> createState() => _ClipperScreenState();
@@ -225,6 +276,22 @@ class _ClipperScreenState extends State<ClipperScreen> {
   // cancelled.", or the failure's plain words). '' while
   // no download has ended that way.
   String _downloadNote = '';
+
+  // The Gallery saver: the one handed in (tests), or
+  // the real platform saver. Only the home's save
+  // actions use it.
+  late final MediaSaver _saver = widget.mediaSaver ?? MediaSaver();
+
+  // The landed download the home stands on (wave 85,
+  // embedded mode): its facts feed the downloaded
+  // panel and the Make Clips sheet opened from it.
+  // Null until a download lands in this visit.
+  ClipperResult? _landed;
+
+  // The home's save outcome line (wave 85): what the
+  // last Gallery save answered, in plain words (''
+  // = nothing saved yet in this visit).
+  String _saveNote = '';
 
   @override
   void initState() {
@@ -393,6 +460,91 @@ class _ClipperScreenState extends State<ClipperScreen> {
     setState(() => _selectedQuality = index);
   }
 
+  // ---- the home's other entries (wave 85) --------------
+
+  // The home's "pick a video" entry: the file picker
+  // (the seam, or the real one), then the probe reads
+  // the picked file's facts, then the Make Clips sheet
+  // stands over it — the same sheet a download opens,
+  // over a file that was already on the phone. A file
+  // the probe cannot read is refused in plain words,
+  // with the probe's own reason — never a silent
+  // nothing.
+  Future<void> _pickVideo() async {
+    // The picker: the seam when one was handed in.
+    final picker = widget.videoPicker ?? _pickVideoFile;
+    final path = await picker();
+    if (path == null || !mounted) return;
+    // The picked file's facts, for the sheet.
+    final probe = widget.probe ?? createDefaultProbe();
+    final MediaInfo info;
+    try {
+      info = await probe.probe(path);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = 'That video could not be read: $e';
+      });
+      return;
+    }
+    if (!mounted) return;
+    // The sheet's name for the video: the file's own
+    // name, no path dressing.
+    final name = path.split('/').last;
+    await _openMakeClips(
+      ClipperResult(
+        filePath: path,
+        title: name,
+        duration: info.duration,
+        width: info.width,
+        height: info.height,
+      ),
+      name,
+    );
+  }
+
+  // The real video picker: the platform file picker,
+  // videos only, answering the picked file's path (or
+  // null when the pick was cancelled or carried no
+  // path).
+  static Future<String?> _pickVideoFile() async {
+    final files = await FilePicker.pickFiles(type: FileType.video);
+    return files.isEmpty ? null : files.first.path;
+  }
+
+  // The landed panel's Gallery save: the downloaded
+  // video itself joins the Gallery (its app-files copy
+  // stays — the Make Clips sheet reads it from there).
+  // The outcome is written on the panel either way:
+  // the saver's own location on success, its real
+  // reason on failure.
+  Future<void> _saveLandedToGallery() async {
+    // The landed download (the panel only stands on one).
+    final landed = _landed;
+    if (landed == null) return;
+    try {
+      final location =
+          await _saver.saveToGallery(landed.filePath, landed.title);
+      if (!mounted) return;
+      setState(() => _saveNote = 'Saved to your Gallery ($location).');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _saveNote = 'That save did not happen: $e');
+    }
+  }
+
+  // The landed panel's start-over: back to the link
+  // field, the landed download forgotten by the
+  // screen (its file stays on the phone — the user's
+  // download is never deleted by a navigation).
+  void _startOver() {
+    setState(() {
+      _landed = null;
+      _saveNote = '';
+    });
+    _useDifferentLink();
+  }
+
   // ---- downloading --------------------------------------------------
 
   // The Download button: start the download, watch its
@@ -450,6 +602,17 @@ class _ClipperScreenState extends State<ClipperScreen> {
         height: option.height,
       );
       if (!makeClips) {
+        if (widget.embedded) {
+          // The home (wave 85): nothing pops — the
+          // landed download stands on the screen with
+          // its next steps under it.
+          setState(() {
+            _landed = result;
+            _saveNote = '';
+            _phase = _ClipperPhase.downloaded;
+          });
+          return;
+        }
         Navigator.of(context).pop(result);
         return;
       }
@@ -497,7 +660,81 @@ class _ClipperScreenState extends State<ClipperScreen> {
     // handed in, but stay safe).
     final service = widget.directClipService;
     if (service == null) {
-      Navigator.of(context).pop(downloaded);
+      if (!widget.embedded) {
+        Navigator.of(context).pop(downloaded);
+      }
+      return;
+    }
+    // The My Brand kit (wave 84), loaded fresh for this
+    // visit: the sheet's "Use my brand" switch offers
+    // whatever the kit holds NOW, not what it held when
+    // this screen opened. A store that cannot be read
+    // hands the sheet no kit — plain clips, never a
+    // stopped flow.
+    BrandKit? kit;
+    try {
+      kit = await widget.brandStore?.load();
+    } catch (_) {
+      kit = null;
+    }
+    if (!mounted) return;
+    // The home's sheet (wave 85): a made clip's button
+    // SAVES it to the Gallery (there is no editor to
+    // open it in), and the sheet stays open for the
+    // rest of the batch. The pushed door's sheet keeps
+    // its standing shape: the chosen clip is remembered
+    // and the screen pops with it below.
+    if (widget.embedded) {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        enableDrag: false,
+        builder: (sheetContext) => DirectClipsSheet(
+          videoName: videoTitle,
+          sourcePath: downloaded.filePath,
+          sourceDuration: downloaded.duration,
+          sourceWidth: downloaded.width,
+          sourceHeight: downloaded.height,
+          introText: 'This finds the video\u2019s strongest '
+              'moments and turns the ones you pick into '
+              'short 9:16 clips, each with its title and '
+              'captions. It runs on this phone \u2014 '
+              'nothing is uploaded. The video itself is '
+              'not changed.',
+          service: service,
+          sessionStore: widget.directClipSessionStore ??
+              createDefaultDirectClipSessionStore(),
+          // The My Brand kit (wave 84), loaded above.
+          brandKit: kit,
+          useLabel: 'Save to Gallery',
+          usedLabel: 'Saved',
+          closeOnUse: false,
+          onUseClip: (made) async {
+            // The Gallery copy is the user's to keep:
+            // the saver's own words answer, and a
+            // failure throws its real reason up to the
+            // sheet's row (the sheet names it there).
+            await _saver.saveToGallery(
+              made.filePath,
+              made.title.isEmpty
+                  ? 'PlayCut clip'
+                  : made.title,
+            );
+          },
+        ),
+      );
+      if (!mounted) return;
+      // Back on the home: when the sheet stood over a
+      // fresh download, the landed panel takes the
+      // screen (the same standing the plain download
+      // leaves). Over a picked video there is no panel
+      // — the screen simply stands as it was.
+      if (_info != null) {
+        setState(() {
+          _landed = downloaded;
+          _phase = _ClipperPhase.downloaded;
+        });
+      }
       return;
     }
     // The made clip the user chose to open, if any.
@@ -525,6 +762,8 @@ class _ClipperScreenState extends State<ClipperScreen> {
         service: service,
         sessionStore: widget.directClipSessionStore ??
             createDefaultDirectClipSessionStore(),
+        // The My Brand kit (wave 84), loaded above.
+        brandKit: kit,
         useLabel: 'Open in editor',
         closeOnUse: true,
         onUseClip: (made) async {
@@ -601,8 +840,12 @@ class _ClipperScreenState extends State<ClipperScreen> {
           children: [
             // What this door does, in one tight line.
             Text(
-              'Paste a YouTube link and the video becomes a '
-              'new project.',
+              widget.embedded
+                  ? 'Paste a YouTube link, or pick a video '
+                      'from this phone, and make short clips '
+                      'from it.'
+                  : 'Paste a YouTube link and the video becomes a '
+                      'new project.',
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                     color: scheme.onSurfaceVariant,
                   ),
@@ -689,10 +932,121 @@ class _ClipperScreenState extends State<ClipperScreen> {
               ),
             ),
             // The confirm card, once a fetch has landed.
-            if (_info != null) ...[
+            // (On the home, a landed download replaces it
+            // with the landed panel below.)
+            if (_info != null &&
+                _phase != _ClipperPhase.downloaded) ...[
               const SizedBox(height: 24),
               _buildConfirmCard(context),
             ],
+            // The home's second entry (wave 85): a video
+            // already on the phone goes straight to Make
+            // Clips — no link, no download. It stands
+            // under the fetch half while the screen is
+            // not standing on a landed download.
+            if (widget.embedded &&
+                _phase != _ClipperPhase.downloaded) ...[
+              const SizedBox(height: 12),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton(
+                  // A key so tests can press the very button.
+                  key: const ValueKey<String>('clipper-pick-video'),
+                  onPressed: _phase == _ClipperPhase.fetching ||
+                          _phase == _ClipperPhase.downloading
+                      ? null
+                      : _pickVideo,
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      // The gallery glyph.
+                      Icon(Icons.video_library_outlined, size: 20),
+                      SizedBox(width: 8),
+                      // The button's words.
+                      Text('Pick a video from this phone'),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+            // The landed panel (wave 85, the home only):
+            // a finished download stands here with its
+            // next steps — make its clips, save it to
+            // the Gallery, or start over.
+            if (widget.embedded &&
+                _phase == _ClipperPhase.downloaded &&
+                _landed != null) ...[
+              const SizedBox(height: 24),
+              _buildLandedPanel(context),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  // The landed panel (wave 85): the downloaded video's
+  // title and the plain fact that it is saved on this
+  // phone, then its three next steps. The save's
+  // outcome line stands under the buttons when a save
+  // has been tried.
+  Widget _buildLandedPanel(BuildContext context) {
+    // The landed download (the panel only builds on one).
+    final landed = _landed!;
+    return Card(
+      key: const ValueKey<String>('clipper-downloaded'),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // The downloaded video's name.
+            Text(
+              landed.title,
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 4),
+            // Where it stands, in plain words.
+            const Text(
+              'Downloaded — it is saved on this phone.',
+            ),
+            const SizedBox(height: 16),
+            // The main next step: its clips.
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                key: const ValueKey<String>(
+                    'clipper-downloaded-make-clips'),
+                onPressed: () =>
+                    _openMakeClips(landed, landed.title),
+                child: const Text('Make clips from this video'),
+              ),
+            ),
+            const SizedBox(height: 8),
+            // The video itself into the Gallery.
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton(
+                key: const ValueKey<String>('clipper-downloaded-save'),
+                onPressed: _saveLandedToGallery,
+                child: const Text('Save the video to Gallery'),
+              ),
+            ),
+            // The save's outcome, when one has been tried.
+            if (_saveNote.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                _saveNote,
+                key: const ValueKey<String>('clipper-downloaded-note'),
+              ),
+            ],
+            const SizedBox(height: 8),
+            // Start over: back to the link field.
+            TextButton(
+              key: const ValueKey<String>('clipper-downloaded-again'),
+              onPressed: _startOver,
+              child: const Text('Start over'),
+            ),
           ],
         ),
       ),
