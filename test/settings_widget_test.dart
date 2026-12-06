@@ -1,12 +1,13 @@
 // settings_widget_test.dart — widget tests for the Settings screen:
-// opening it from the shell's Me tab, the six sections, the
+// opening it from the shell's Settings tab, the five sections, the
 // create-account → signed-in → sign-out flow, the rule that
-// Settings carries NO size/quality choices (they live in the
-// editor's Size / Quality tools), and the Settings-wave features
-// (edit name, change password, delete account, accent colour,
-// auto-save switch, clear cache, What's New, the help and legal
-// pages). Everything runs against the in-memory fake store, so no
-// platform storage (and no SharedPreferences mock) is involved.
+// Settings carries NO size/quality choices (they were the editor's
+// Size / Quality tools, gone with it in wave 85), and the
+// Settings-wave features (edit name, change password, delete
+// account, accent colour, clear cache, What's New, the help and
+// legal pages). Everything runs against the in-memory fake store,
+// so no platform storage (and no SharedPreferences mock) is
+// involved.
 
 import 'dart:io';
 
@@ -24,27 +25,21 @@ import 'package:material_ui/material_ui.dart';
 import 'fakes.dart';
 
 // Pumps the real app wired to [kv] and opens Settings the way a
-// user does since the shell wave: the Me tab's Settings row (the
-// editor's header gear reaches the same screen, but the app now
-// opens on the shell, so the Me tab is the front door).
+// user does since wave 85: Settings is a tab of its own in the
+// bottom navigation bar.
 Future<void> openSettings(WidgetTester tester, MemoryKeyValueStore kv) async {
   // The app, with the fake store handed in at the root. It opens
-  // on the shell's Home tab.
+  // on the shell's PlayCut tab.
   await tester.pumpWidget(EditorApp(keyValueStore: kv));
   await tester.pumpAndSettle();
 
-  // The Me destination in the bottom navigation bar.
-  final meTab = find.descendant(
+  // The Settings destination in the bottom navigation bar.
+  final settingsTab = find.descendant(
     of: find.byType(NavigationBar),
-    matching: find.text('Me'),
+    matching: find.text('Settings'),
   );
-  expect(meTab, findsOneWidget);
-  await tester.tap(meTab);
-  await tester.pumpAndSettle();
-
-  // The Me tab's Settings row.
-  expect(find.text('Settings'), findsOneWidget);
-  await tester.tap(find.text('Settings'));
+  expect(settingsTab, findsOneWidget);
+  await tester.tap(settingsTab);
   await tester.pumpAndSettle();
 }
 
@@ -59,8 +54,8 @@ Finder settingsScrollable() {
 
 void main() {
   testWidgets(
-      'Settings opens with all six sections: Account, Editing '
-      'defaults, Appearance, Storage, Help & support, About & legal',
+      'Settings opens with all five sections: Account, Appearance, '
+      'Storage, Help & support, About & legal',
       (tester) async {
     // A fresh fake: signed out, no saved defaults.
     final kv = MemoryKeyValueStore();
@@ -76,23 +71,12 @@ void main() {
       findsOneWidget,
     );
 
-    // Editing defaults: the header and the auto-save switch —
-    // and NO size/quality choices: those live in the editor's
-    // Size / Quality tools, so Settings must not repeat them
-    // (scrolled into view — a settings page may scroll, unlike
-    // the editor).
-    await tester.scrollUntilVisible(
-      find.text('Editing defaults'),
-      100,
-      scrollable: settingsScrollable(),
-    );
-    expect(find.text('Editing defaults'), findsOneWidget);
-    await tester.scrollUntilVisible(
-      find.text('Auto-save project'),
-      100,
-      scrollable: settingsScrollable(),
-    );
-    expect(find.text('Auto-save project'), findsOneWidget);
+    // No Editing defaults section any more (wave 85: the
+    // editor it served is gone) — no header, no auto-save
+    // switch, and still NO size/quality choices anywhere on
+    // the page.
+    expect(find.text('Editing defaults'), findsNothing);
+    expect(find.text('Auto-save project'), findsNothing);
     expect(find.text('Default video size'), findsNothing);
     expect(find.text('Default quality'), findsNothing);
 
@@ -232,19 +216,13 @@ void main() {
     final kv = MemoryKeyValueStore();
     await openSettings(tester, kv);
 
-    // Scroll the Editing defaults section into view: the header
-    // and the auto-save switch are there…
-    await tester.scrollUntilVisible(
-      find.text('Auto-save project'),
-      100,
-      scrollable: settingsScrollable(),
-    );
-    expect(find.text('Editing defaults'), findsOneWidget);
-    expect(find.text('Auto-save project'), findsOneWidget);
+    // The Editing defaults section is gone entirely (wave
+    // 85) — no header, no auto-save switch…
+    expect(find.text('Editing defaults'), findsNothing);
+    expect(find.text('Auto-save project'), findsNothing);
 
-    // …but neither size nor quality is chosen here any more —
-    // those choices live in the editor's Size / Quality tools,
-    // so the section carries no segmented choice control at all.
+    // …and neither size nor quality is chosen here — the
+    // page carries no segmented choice control at all.
     expect(find.text('Default video size'), findsNothing);
     expect(find.text('Default quality'), findsNothing);
     expect(
@@ -302,44 +280,6 @@ void main() {
     expect(after.colorScheme.primary, const Color(0xFF64B5F6));
   });
 
-  testWidgets('auto-save switch persists and flips the live switch',
-      (tester) async {
-    // A fresh fake, and a live switch starting ON (as at start-up).
-    final kv = MemoryKeyValueStore();
-    final liveSwitch = AutoSaveSwitch(true);
-    await tester.pumpWidget(
-      MaterialApp(
-        home: SettingsScreen(
-          accountStore: AccountStore(kv),
-          defaultsStore: DefaultsStore(kv),
-          autoSaveSwitch: liveSwitch,
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    // Scroll the switch into view and turn it off. The tap lands on
-    // the Switch itself (the tile's centre can sit at the screen
-    // edge right after a scroll).
-    await tester.scrollUntilVisible(
-      find.text('Auto-save project'),
-      100,
-      scrollable: settingsScrollable(),
-    );
-    final autoSaveTile =
-        find.widgetWithText(SwitchListTile, 'Auto-save project');
-    await tester.ensureVisible(autoSaveTile);
-    await tester.pump();
-    await tester.tap(
-      find.descendant(of: autoSaveTile, matching: find.byType(Switch)),
-    );
-    await tester.pumpAndSettle();
-
-    // The live switch flipped (the next save is gated) AND the
-    // choice persisted for the next start.
-    expect(liveSwitch.enabled, isFalse);
-    expect(kv.data['defaults.autoSave'], 'false');
-  });
 
   testWidgets('edit name renames the greeting', (tester) async {
     // An account created through the store, so Settings opens
@@ -620,7 +560,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Beginner's Guide opens with its six steps. (The last step
+    // Beginner's Guide opens with its four steps. (The last step
     // sits below the guide's fold, so scroll the guide to it.)
     await tester.scrollUntilVisible(
       find.text("Beginner's Guide"),
@@ -631,13 +571,13 @@ void main() {
     await tester.pump();
     await tester.tap(find.text("Beginner's Guide"));
     await tester.pumpAndSettle();
-    expect(find.text('Make your first video in six steps.'), findsOneWidget);
+    expect(find.text('Make your first clips in four steps.'), findsOneWidget);
     await tester.scrollUntilVisible(
-      find.text('Export your video'),
+      find.text('Make and save your clips'),
       100,
       scrollable: find.byType(Scrollable),
     );
-    expect(find.text('Export your video'), findsOneWidget);
+    expect(find.text('Make and save your clips'), findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();
 
@@ -652,17 +592,17 @@ void main() {
     await tester.tap(find.text('FAQ & troubleshooting'));
     await tester.pumpAndSettle();
     expect(
-      find.text('Where do my finished videos go?'),
+      find.text('Where do my finished clips go?'),
       findsOneWidget,
     );
-    // The TikTok question stands in the FAQ too (Wave 6), with its
-    // three-step answer under it.
+    // The sharing question stands in the FAQ too (wave 85),
+    // with its Gallery answer under it.
     await tester.scrollUntilVisible(
-      find.text('How do I post to TikTok?'),
+      find.text('How do I share a clip?'),
       100,
       scrollable: find.byType(Scrollable),
     );
-    expect(find.text('How do I post to TikTok?'), findsOneWidget);
+    expect(find.text('How do I share a clip?'), findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();
 
@@ -689,12 +629,12 @@ void main() {
     await tester.pumpAndSettle();
     // The honesty line sits down the page; scroll the page to it.
     await tester.scrollUntilVisible(
-      find.textContaining('one kind of network call'),
+      find.textContaining('connects to the internet for two things'),
       100,
       scrollable: find.byType(Scrollable),
     );
     expect(
-      find.textContaining('one kind of network call'),
+      find.textContaining('connects to the internet for two things'),
       findsOneWidget,
     );
   });
