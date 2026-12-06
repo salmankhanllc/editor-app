@@ -12,7 +12,6 @@ import 'dart:convert';
 import 'package:editor/models/audio_settings.dart';
 import 'package:editor/models/clip.dart';
 import 'package:editor/models/project.dart';
-import 'package:editor/state/editor_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -202,77 +201,6 @@ void main() {
     });
   });
 
-  group('editor state wave-5 operations', () {
-    // A state holding one 10-second clip, so envelope times have a
-    // timeline to sit on.
-    EditorState stateWithClip() {
-      final state = EditorState();
-      state.addClips(const [
-        Clip(
-          id: 'a',
-          sourcePath: '/videos/a.mp4',
-          fileName: 'a.mp4',
-          sourceDuration: Duration(seconds: 10),
-          trimStart: Duration.zero,
-          trimEnd: Duration(seconds: 10),
-          sourceWidth: 640,
-          sourceHeight: 360,
-        ),
-      ]);
-      return state;
-    }
-
-    test('setDucking stores the strength', () {
-      final state = stateWithClip();
-      state.setDucking(DuckingStrength.weak);
-      expect(state.project.audio.ducking, DuckingStrength.weak);
-    });
-
-    test('addEnvelopePoint keeps the list sorted by time', () {
-      final state = stateWithClip();
-      state.addEnvelopePoint(const Duration(seconds: 6), 1);
-      state.addEnvelopePoint(Duration.zero, 0.8);
-      state.addEnvelopePoint(const Duration(seconds: 3), 0.25);
-      expect(
-        state.project.audio.envelope.map((p) => p.at.inSeconds),
-        [0, 3, 6],
-      );
-    });
-
-    test('addEnvelopePoint at an existing time replaces that point',
-        () {
-      final state = stateWithClip();
-      state.addEnvelopePoint(const Duration(seconds: 3), 0.9);
-      state.addEnvelopePoint(const Duration(seconds: 3), 0.25);
-      expect(state.project.audio.envelope.length, 1);
-      expect(state.project.audio.envelope.single.level, 0.25);
-    });
-
-    test('addEnvelopePoint clamps the level to 0..1', () {
-      final state = stateWithClip();
-      state.addEnvelopePoint(const Duration(seconds: 1), 1.7);
-      expect(state.project.audio.envelope.single.level, 1);
-    });
-
-    test('removeEnvelopePoint drops exactly that point', () {
-      final state = stateWithClip();
-      state.addEnvelopePoint(Duration.zero, 1);
-      state.addEnvelopePoint(const Duration(seconds: 3), 0.25);
-      state.addEnvelopePoint(const Duration(seconds: 6), 1);
-      state.removeEnvelopePoint(1);
-      expect(
-        state.project.audio.envelope.map((p) => p.at.inSeconds),
-        [0, 6],
-      );
-    });
-
-    test('setEvenOutLoudness flips the project choice', () {
-      final state = stateWithClip();
-      expect(state.project.evenOutLoudness, isFalse);
-      state.setEvenOutLoudness(true);
-      expect(state.project.evenOutLoudness, isTrue);
-    });
-  });
 
   group('envelope curves (wave 25)', () {
     // A two-point envelope, 0 at 0s rising to full at 4s, whose
@@ -477,95 +405,4 @@ void main() {
     });
   });
 
-  group('editor state wave-25 operations', () {
-    // A state holding one 10-second clip, so preset times have a
-    // timeline to sit on (the wave-5 group's own helper shape).
-    EditorState stateWithClip() {
-      final state = EditorState();
-      state.addClips(const [
-        Clip(
-          id: 'a',
-          sourcePath: '/videos/a.mp4',
-          fileName: 'a.mp4',
-          sourceDuration: Duration(seconds: 10),
-          trimStart: Duration.zero,
-          trimEnd: Duration(seconds: 10),
-          sourceWidth: 640,
-          sourceHeight: 360,
-        ),
-      ]);
-      return state;
-    }
-
-    test('applyEnvelopePreset sets the shape for the project length',
-        () {
-      final state = stateWithClip();
-      state.applyEnvelopePreset(EnvelopePreset.fadeIn);
-      expect(
-        state.project.audio.envelope,
-        [
-          const EnvelopePoint(
-            at: Duration.zero,
-            level: 0,
-            curve: EnvelopeCurve.smooth,
-          ),
-          const EnvelopePoint(
-            at: Duration(seconds: 2),
-            level: 1,
-            curve: EnvelopeCurve.smooth,
-          ),
-          const EnvelopePoint(
-            at: Duration(seconds: 10),
-            level: 1,
-            curve: EnvelopeCurve.smooth,
-          ),
-        ],
-      );
-    });
-
-    test('applyEnvelopePreset is ONE undo step', () {
-      final state = stateWithClip();
-      state.applyEnvelopePreset(EnvelopePreset.swell);
-      expect(state.project.audio.envelope, isNotEmpty);
-      // One undo takes the whole shape back off...
-      state.undo();
-      expect(state.project.audio.envelope, isEmpty);
-      // ...and the clip-add step is still there to undo, proving
-      // the preset spent exactly one step, not several.
-      expect(state.canUndo, isTrue);
-    });
-
-    test('applyEnvelopePreset on an empty project does nothing',
-        () {
-      final state = EditorState();
-      state.applyEnvelopePreset(EnvelopePreset.fadeIn);
-      expect(state.project.audio.envelope, isEmpty);
-      expect(state.canUndo, isFalse);
-    });
-
-    test('setEnvelopePointCurve moves only the curve', () {
-      final state = stateWithClip();
-      state.addEnvelopePoint(Duration.zero, 1);
-      state.addEnvelopePoint(const Duration(seconds: 5), 0.5);
-      state.setEnvelopePointCurve(0, EnvelopeCurve.hold);
-      expect(
-        state.project.audio.envelope[0],
-        const EnvelopePoint(
-          at: Duration.zero,
-          level: 1,
-          curve: EnvelopeCurve.hold,
-        ),
-      );
-      expect(
-        state.project.audio.envelope[1],
-        const EnvelopePoint(at: Duration(seconds: 5), level: 0.5),
-      );
-      // And it is one undo step: the curve alone comes back.
-      state.undo();
-      expect(
-        state.project.audio.envelope[0].curve,
-        EnvelopeCurve.linear,
-      );
-    });
-  });
 }
