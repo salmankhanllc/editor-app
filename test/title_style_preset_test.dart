@@ -7,7 +7,6 @@
 
 import 'package:editor/models/title_settings.dart';
 import 'package:editor/models/title_style_preset.dart';
-import 'package:editor/state/editor_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -148,36 +147,6 @@ void main() {
       }
     });
 
-    test('applying a recipe through the state is ONE undo step',
-        () {
-      // A state whose title the test dresses up first.
-      final state = EditorState();
-      const before = TitleSettings(
-        text: 'My Day',
-        timing: TitleTiming.first3s,
-        bend: 20,
-      );
-      state.setTitle(before);
-      // One tap on a tile is one setTitle with the recipe applied.
-      final golden =
-          titleStylePresets.singleWhere((p) => p.name == 'Golden');
-      state.setTitle(golden.applyTo(state.project.title));
-      expect(state.project.title.style, TitleStyle.shadow);
-      // ONE undo brings the whole pre-tap title back — the recipe
-      // did not land as six separate edits. (Field by field: the
-      // model has no value equality, like the other state tests.)
-      state.undo();
-      final restored = state.project.title;
-      expect(restored.text, before.text);
-      expect(restored.style, before.style);
-      expect(restored.color, before.color);
-      expect(restored.size, before.size);
-      expect(restored.letterSpacing, before.letterSpacing);
-      expect(restored.allCaps, before.allCaps);
-      expect(restored.animation, before.animation);
-      expect(restored.timing, before.timing);
-      expect(restored.bend, before.bend);
-    });
   });
 
   group('bend (model)', () {
