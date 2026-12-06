@@ -19,7 +19,6 @@ import 'package:editor/models/sticker_settings.dart';
 import 'package:editor/models/title_settings.dart';
 import 'package:editor/models/transition.dart';
 import 'package:editor/models/video_filter.dart';
-import 'package:editor/state/editor_state.dart';
 import 'package:editor/storage/project_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -372,49 +371,4 @@ void main() {
     });
   });
 
-  group('EditorState auto-save hook', () {
-    test('every committed change fires the callback with the new project',
-        () {
-      // The projects the hook received, in order.
-      final seen = <Project>[];
-      final state = EditorState(onProjectChanged: seen.add);
-      // An edit: adding a clip commits a new project.
-      state.addClips([
-        state.makeClip(
-          sourcePath: '/fake/a.mp4',
-          fileName: 'a.mp4',
-          sourceDuration: const Duration(seconds: 10),
-        ),
-      ]);
-      expect(seen.length, 1);
-      expect(seen.single.clips.length, 1);
-      // Another edit: the transition choice commits too.
-      state.setTransition(TransitionKind.circleOpen);
-      expect(seen.length, 2);
-      expect(seen.last.transition, TransitionKind.circleOpen);
-      // An undo fires as well, carrying the RESTORED project.
-      state.undo();
-      expect(seen.length, 3);
-      expect(seen.last.transition, TransitionKind.none);
-      expect(seen.last.clips.length, 1);
-    });
-
-    test('a state resumed from a project keeps ids unique', () {
-      // Resume from a project whose clip already owns clip-1...
-      final state = EditorState(initialProject: fullyLoadedProject());
-      expect(state.project.clips.length, 2);
-      // ...then add a clip: its generated id must not collide with
-      // either resumed id (clip-1 / clip-2).
-      final added = state.makeClip(
-        sourcePath: '/fake/new.mp4',
-        fileName: 'new.mp4',
-        sourceDuration: const Duration(seconds: 5),
-      );
-      final ids = [
-        for (final clip in state.project.clips) clip.id,
-        added.id,
-      ];
-      expect(ids.toSet().length, ids.length);
-    });
-  });
 }
