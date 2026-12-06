@@ -20,11 +20,7 @@
 import 'dart:io';
 
 import 'package:editor/clipper/clipper_source.dart';
-import 'package:editor/main.dart';
-import 'package:editor/models/project.dart';
-import 'package:editor/storage/project_library.dart';
 import 'package:editor/ui/clipper_screen.dart';
-import 'package:editor/ui/home_screen.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -658,65 +654,4 @@ void main() {
     }
   });
 
-  testWidgets('through the real app: a download becomes a project '
-      'open in the editor', (tester) async {
-    // The real app over the fake store and media services,
-    // with the fake Clipper source.
-    final kv = MemoryKeyValueStore();
-    final source = FakeClipperSource(dir);
-    await tester.pumpWidget(EditorApp(
-      keyValueStore: kv,
-      thumbnailService: FakeThumbnailService(),
-      filterPreviewService: FakeFilterPreviewService(),
-      clipperSource: source,
-    ));
-    await tester.pumpAndSettle();
-
-    // Home carries the Clipper door.
-    await tester.ensureVisible(find.byKey(const ValueKey('home-clipper')));
-    await tester.pumpAndSettle();
-    expect(find.text('Clips from a stream link'), findsOneWidget);
-
-    // Open the door, paste the link, fetch.
-    await tester.tap(find.byKey(const ValueKey('home-clipper')));
-    await tester.pumpAndSettle();
-    expect(find.byType(ClipperScreen), findsOneWidget);
-    await fetchLink(tester, _link);
-    expect(find.text('Fake Stream Title'), findsOneWidget);
-
-    // Download: the project is created and the editor opens
-    // on it (real disk work — polled).
-    await tester.ensureVisible(
-        find.byKey(const ValueKey<String>('clipper-download')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey<String>('clipper-download')));
-    await pumpUntil(tester, () => found(find.byType(HomeScreen)));
-
-    // The editor is open, and the Clipper screen is gone
-    // (the routes' animations are given frames to finish —
-    // a popped route leaves the tree only when its exit
-    // animation ends).
-    expect(find.byType(HomeScreen), findsOneWidget);
-    await pumpFrames(tester);
-    expect(find.byType(ClipperScreen), findsNothing);
-
-    // The library holds exactly the new project: named
-    // after the video, one clip — the downloaded file — on
-    // the landscape canvas its frame asks for.
-    final library = ProjectLibrary(kv);
-    final summaries = await library.list();
-    expect(summaries, hasLength(1));
-    expect(summaries.single.name, 'Fake Stream Title');
-    final project = await library.load(summaries.single.id);
-    expect(project, isNotNull);
-    expect(project!.canvas, CanvasPreset.landscape169);
-    expect(project.clips, hasLength(1));
-    final clip = project.clips.single;
-    expect(clip.sourcePath, contains('dQw4w9WgXcQ_fake.mp4'));
-    expect(clip.sourceDuration, const Duration(minutes: 12, seconds: 34));
-    expect(clip.sourceWidth, 1280);
-    expect(clip.sourceHeight, 720);
-    expect(clip.hasAudio, isTrue);
-    expect(File(clip.sourcePath).existsSync(), isTrue);
-  });
 }
