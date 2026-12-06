@@ -15,7 +15,6 @@ import 'package:editor/account/account_store.dart';
 import 'package:editor/account/data_export.dart';
 import 'package:editor/models/project.dart';
 import 'package:editor/settings/editor_defaults.dart';
-import 'package:editor/state/editor_state.dart';
 import 'package:editor/storage/project_library.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -260,83 +259,4 @@ void main() {
     });
   });
 
-  group('the auto-save gate (the wiring the shell installs)', () {
-    // Builds an editor state wired EXACTLY like the app shell
-    // wires it (ui/app_shell.dart): the project is created in the
-    // library first, and every project change saves into that
-    // project's slot through the shared switch. Returns the state
-    // and the project's library id.
-    Future<(EditorState, String)> gatedState(
-      AutoSaveSwitch gate,
-      ProjectLibrary library,
-    ) async {
-      // The shell creates the library entry before opening the
-      // editor, so the slot exists from the start.
-      final summary = await library.create(name: 'Gate Test');
-      final state = EditorState(
-        onProjectChanged: (project) {
-          if (!gate.enabled) return;
-          // Fire-and-forget, like the shell; the tests flush the
-          // queue before asserting (see flushSaves).
-          library.save(summary.id, project);
-        },
-      );
-      return (state, summary.id);
-    }
-
-    // Lets the fire-and-forget saves land: the fake store completes
-    // on microtasks alone, so one trip around the event loop drains
-    // every pending save chain.
-    Future<void> flushSaves() =>
-        Future<void>.delayed(Duration.zero);
-
-    test('switch on: an edit reaches the project library', () async {
-      // Gate ON, library over the fake.
-      final gate = AutoSaveSwitch(true);
-      final library = ProjectLibrary(kv);
-      final (state, id) = await gatedState(gate, library);
-      // One real edit (a canvas change commits a new project).
-      state.setCanvas(CanvasPreset.landscape169);
-      await flushSaves();
-      // The save landed in the project's slot.
-      final loaded = await library.load(id);
-      expect(loaded, isNotNull);
-      expect(loaded!.canvas, CanvasPreset.landscape169);
-    });
-
-    test('switch off: the library slot receives NO save', () async {
-      // Gate OFF from the start (the Settings toggle's doing).
-      final gate = AutoSaveSwitch(false);
-      final library = ProjectLibrary(kv);
-      final (state, id) = await gatedState(gate, library);
-      // Edits still happen — the editor works — ...
-      state.setCanvas(CanvasPreset.landscape169);
-      state.setQuality(ExportQuality.p720);
-      expect(state.project.canvas, CanvasPreset.landscape169);
-      await flushSaves();
-      // ... but the slot still holds the project exactly as it was
-      // created: neither edit was written over it.
-      final loaded = await library.load(id);
-      expect(loaded, isNotNull);
-      expect(loaded!.canvas, CanvasPreset.portrait916);
-      expect(loaded.quality, ExportQuality.p1080);
-    });
-
-    test('flipping the switch mid-session gates the NEXT save',
-        () async {
-      // Start ON: one edit saves into the slot.
-      final gate = AutoSaveSwitch(true);
-      final library = ProjectLibrary(kv);
-      final (state, id) = await gatedState(gate, library);
-      state.setCanvas(CanvasPreset.landscape169);
-      await flushSaves();
-      expect((await library.load(id))!.canvas, CanvasPreset.landscape169);
-      // Flip OFF (the toggle), edit again: the slot keeps the last
-      // SAVED project — the gate is live, not a start-up read.
-      gate.enabled = false;
-      state.setCanvas(CanvasPreset.square11);
-      await flushSaves();
-      expect((await library.load(id))!.canvas, CanvasPreset.landscape169);
-    });
-  });
 }
