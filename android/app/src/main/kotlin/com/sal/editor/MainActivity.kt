@@ -1,6 +1,6 @@
 // MainActivity.kt — the app's Android activity.
 //
-// Besides Flutter's own startup, this file hosts five platform channels:
+// Besides Flutter's own startup, this file hosts the platform channels:
 //
 //   - "editor/installer" (in-app Updates): Dart downloads a new APK
 //     (see lib/updates/), then asks here to open Android's system
@@ -13,9 +13,9 @@
 //     Android share chooser for it, and to hand a video straight
 //     to the TikTok app for posting (see lib/storage/media_saver.dart).
 //   - "editor/storage" (app storage): Dart asks for the app's
-//     private files directory, so imported files that must outlive
-//     any cache (today: .cube LUTs, see lib/storage/lut_store.dart)
-//     can be copied somewhere permanent.
+//     private files directory, so files that must outlive any
+//     cache (the brand logo, My Sounds copies, the Direct Clips
+//     session) can be copied somewhere permanent.
 //   - "editor/captions" (Auto captions, wave 68): Dart extracts a
 //     clip window's audio to a WAV file and asks here to have
 //     Android's ON-DEVICE speech recogniser listen to that file
@@ -28,13 +28,6 @@
 //     and its offered streams as plain maps — the URLs Dart's
 //     own ranged downloader then pours (see ClipperExtractor.kt
 //     and lib/clipper/youtube_clipper_source.dart).
-//   - "editor/cutout" (Person Cutout, wave 73): Dart hands
-//     over one still frame's path and asks here to read the
-//     person in it with ML Kit's on-device selfie
-//     segmentation (never an upload), answering with a mask
-//     PNG written to the asked path plus the share of the
-//     frame the person covers (see PersonSegmenter.kt and
-//     lib/engine/person_segmenter.dart).
 //   - "editor/faces" (Direct Clips, wave 80): Dart hands
 //     over one still frame's path and asks here to read the
 //     largest face in it with ML Kit's on-device face
@@ -89,7 +82,9 @@ class MainActivity : FlutterActivity() {
     // exists, and routes each Dart call to its handler below.
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        // The channel name must match lut_store.dart exactly.
+        // The channel name must match the Dart stores
+        // that ask through it (layout_service.dart,
+        // direct_clip_session.dart and friends).
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "editor/storage")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -211,25 +206,6 @@ class MainActivity : FlutterActivity() {
                     // payload shape and the error codes).
                     "extract" -> ClipperExtractor.extract(
                         call.argument<String>("videoId"),
-                        result
-                    )
-                    else -> result.notImplemented()
-                }
-            }
-        // The channel name must match person_segmenter.dart
-        // exactly. The work itself lives in
-        // PersonSegmenter.kt: the model run is phone work,
-        // so it runs on that object's background lane and
-        // answers when it lands.
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "editor/cutout")
-            .setMethodCallHandler { call, result ->
-                when (call.method) {
-                    // Read one frame's person mask (see
-                    // PersonSegmenter.kt for the payload
-                    // shape and the error codes).
-                    "segment" -> PersonSegmenter.segment(
-                        call.argument<String>("imagePath"),
-                        call.argument<String>("maskPath"),
                         result
                     )
                     else -> result.notImplemented()
