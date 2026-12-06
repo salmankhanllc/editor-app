@@ -1,21 +1,33 @@
 // brand_screen.dart — the My Brand screen: the one door to the
 // user's brand kit (storage/brand_store.dart).
 //
-// Three shelves, each with its real controls and nothing else:
+// The shelves, each with its real controls and nothing else:
 //   * COLOURS — the kit's colours as a list (swatch, name,
 //     delete), plus "Add a colour": a name and a pick from the
 //     app's own colours (the title colours, the background
 //     colours and the accent colours — no hex entry; a colour
 //     you can name is a colour you can find again). The cap is
 //     printed on the shelf, and Add sleeps at the cap.
+//   * BRAND COLOURS (wave 84) — the two colours with jobs:
+//     Primary (a new project's title starts in it) and Accent
+//     (the colour the spoken word lights up in, in PlayCut
+//     clips and Clipper-look captions and titles). Each is
+//     picked from the same app colours, and each can be
+//     cleared back to unset.
 //   * LOGO — the kit's one logo file: its picture (or "No logo
 //     yet"), and Set / Change / Remove. Setting copies the
 //     picked image into the app's own storage (storage/
 //     logo_store.dart) — the kit never points at the picker's
-//     cache. Where the logo LANDS on a video is the video's own
-//     choice (the Sticker panel's My logo section), not this
-//     screen's: this screen owns the kit, the panels own the
-//     placing.
+//     cache. Under the picture (wave 84) stands the logo's
+//     DEFAULT PLACING: a live preview on a sample frame with
+//     the corner / size / see-through controls — new projects
+//     start with this placing on, PlayCut clips wear it as it
+//     stands, and a project that already exists keeps its own
+//     placing (the Sticker panel still moves a single video's).
+//   * DEFAULT MUSIC (wave 84) — the kit's default track,
+//     picked from My Sounds (the user's own shelved sounds,
+//     already copies in the app's storage): new projects and
+//     PlayCut clips start with it under their sound.
 //   * MY TITLE STYLE — the six Title Style recipes as tiles;
 //     the chosen one seeds NEW projects' titles. The small
 //     print under the shelf says exactly that, including the
@@ -32,11 +44,13 @@ import 'package:material_ui/material_ui.dart';
 
 import '../engine/title_png.dart';
 import '../models/background_settings.dart';
+import '../models/logo_settings.dart';
 import '../models/title_settings.dart';
 import '../models/title_style_preset.dart';
 import '../settings/editor_defaults.dart';
 import '../storage/brand_store.dart';
 import '../storage/logo_store.dart';
+import '../storage/my_sounds_store.dart';
 import 'brand_widgets.dart';
 
 class BrandScreen extends StatefulWidget {
@@ -45,6 +59,7 @@ class BrandScreen extends StatefulWidget {
     required this.brandStore,
     this.logoStore,
     this.logoPicker,
+    this.mySoundsStore,
   });
 
   // The kit store this screen reads and writes.
@@ -59,6 +74,14 @@ class BrandScreen extends StatefulWidget {
   // answer a prepared file; null = the real file picker,
   // images only.
   final Future<(String, String)?> Function()? logoPicker;
+
+  // Optional My Sounds shelf (wave 84): the default music
+  // pick reads the user's own sounds from it. Both doors
+  // (Settings and the Me tab) pass the app's shelf; null =
+  // the Default music shelf shows the kit's track without a
+  // pick (the screen never invents a shelf over the wrong
+  // strings — the store fields' standing habit).
+  final MySoundsStore? mySoundsStore;
 
   @override
   State<BrandScreen> createState() => _BrandScreenState();
@@ -216,6 +239,141 @@ class _BrandScreenState extends State<BrandScreen> {
     setState(() => _kit = after);
   }
 
+  // Picks one of the two jobbed colours (wave 84): the dialog
+  // offers the app's own colours (the Add dialog's candidates);
+  // a tap answers at once — the candidate's own name is kept,
+  // the way a kit colour is always named by its set.
+  // [primary] says which job the colour is for.
+  Future<void> _pickRoleColour({required bool primary}) async {
+    // The dialog's answer (null = backed out).
+    final colour = await showDialog<BrandColour>(
+      context: context,
+      builder: (_) => _PickRoleColourDialog(
+        title: primary ? 'Primary colour' : 'Accent colour',
+      ),
+    );
+    if (colour == null || !mounted) return;
+    // Save it to its job and show the shelf anew.
+    final after = primary
+        ? await widget.brandStore.setPrimary(colour)
+        : await widget.brandStore.setAccent(colour);
+    if (!mounted) return;
+    setState(() => _kit = after);
+  }
+
+  // Clears one of the two jobbed colours (wave 84): the job
+  // goes back to unset, and everything it fed returns to its
+  // standing behaviour (plain titles, the accent yellow).
+  Future<void> _clearRoleColour({required bool primary}) async {
+    // Clear it and show the shelf as it now stands.
+    final after = primary
+        ? await widget.brandStore.setPrimary(null)
+        : await widget.brandStore.setAccent(null);
+    if (!mounted) return;
+    setState(() => _kit = after);
+  }
+
+  // Writes the logo's placing (wave 84): whichever piece is
+  // named changes in the kit, and the screen shows the kit as
+  // saved (the store pins the numbers to their ranges).
+  Future<void> _saveLogoPlacement({
+    LogoPosition? position,
+    int? sizePercent,
+    int? opacity,
+  }) async {
+    // Save and show the shelf as it now stands.
+    final after = await widget.brandStore.setLogoPlacement(
+      position: position,
+      sizePercent: sizePercent,
+      opacity: opacity,
+    );
+    if (!mounted) return;
+    setState(() => _kit = after);
+  }
+
+  // Picks the kit's default music track (wave 84) from My
+  // Sounds: the shelf's entries in a sheet, a tap answers.
+  // An empty shelf says so plainly, with the way to fill it.
+  Future<void> _pickMusic() async {
+    // The shelf this screen was handed (the button only
+    // stands while one was — stay safe).
+    final shelf = widget.mySoundsStore;
+    if (shelf == null) return;
+    // The user's sounds, as the shelf holds them.
+    final entries = await shelf.load();
+    if (!mounted) return;
+    // The pick (null = backed out, or the shelf was empty).
+    final picked = await showModalBottomSheet<MySoundEntry>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: entries.isEmpty
+            ? const Padding(
+                padding: EdgeInsets.all(24),
+                child: Text(
+                  'No sounds yet. Add one from the Sounds '
+                  'library while you edit, then come back '
+                  'and pick it here.',
+                  style: TextStyle(fontSize: 16),
+                ),
+              )
+            : ListView(
+                shrinkWrap: true,
+                children: [
+                  // The sheet's own heading.
+                  const ListTile(
+                    title: Text(
+                      'Default music',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    subtitle: Text('Pick from My Sounds'),
+                  ),
+                  // One row per sound: its name and length.
+                  for (final entry in entries)
+                    ListTile(
+                      // A key so tests can pick one sound.
+                      key: ValueKey<String>(
+                        'brand-music-entry-${entry.path}',
+                      ),
+                      leading: const Icon(Icons.music_note),
+                      title: Text(entry.name),
+                      subtitle: Text(_soundLength(entry.duration)),
+                      onTap: () =>
+                          Navigator.of(sheetContext).pop(entry),
+                    ),
+                ],
+              ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    // Save the track (its stored path and its name) and
+    // show the shelf anew.
+    final after = await widget.brandStore.setMusic(
+      picked.path,
+      picked.name,
+    );
+    if (!mounted) return;
+    setState(() => _kit = after);
+  }
+
+  // Removes the kit's default music track (wave 84): new
+  // projects and clips go back to starting silent.
+  Future<void> _removeMusic() async {
+    // Clear it and show the shelf as it now stands.
+    final after = await widget.brandStore.setMusic(null, '');
+    if (!mounted) return;
+    setState(() => _kit = after);
+  }
+
+  // A sound's length in plain m:ss (the library's own
+  // spelling of a duration).
+  String _soundLength(Duration duration) {
+    // Whole seconds, split into minutes and the rest.
+    final seconds = duration.inSeconds;
+    final minutes = seconds ~/ 60;
+    final rest = (seconds % 60).toString().padLeft(2, '0');
+    return '$minutes:$rest';
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -275,9 +433,45 @@ class _BrandScreenState extends State<BrandScreen> {
             ),
           ),
           const SizedBox(height: 24),
+          // ---- Brand colours (wave 84) ----
+          _sectionHeader('Brand colours'),
+          // What the two colours DO, said where they are
+          // picked — a colour with a job is a kit, a colour
+          // without one is just a swatch.
+          const Text(
+            'Two colours with jobs. Primary starts a new '
+            'project\u2019s title in its colour. Accent is the '
+            'colour the spoken word lights up in \u2014 in '
+            'PlayCut clips, and in Clipper-style captions '
+            'and titles.',
+            style: TextStyle(fontSize: 14, color: Colors.grey),
+          ),
+          const SizedBox(height: 8),
+          // The Primary row: its swatch and name (or "Not
+          // set"), a Change door, and a clear while set.
+          _roleColourRow(
+            role: 'Primary',
+            keyPrefix: 'brand-primary',
+            colour: _kit.primary,
+            onPick: () => _pickRoleColour(primary: true),
+            onClear: () => _clearRoleColour(primary: true),
+          ),
+          // The Accent row, the same shape.
+          _roleColourRow(
+            role: 'Accent',
+            keyPrefix: 'brand-accent',
+            colour: _kit.accent,
+            onPick: () => _pickRoleColour(primary: false),
+            onClear: () => _clearRoleColour(primary: false),
+          ),
+          const SizedBox(height: 24),
           // ---- Logo ----
           _sectionHeader('Logo'),
           _buildLogoSection(),
+          const SizedBox(height: 24),
+          // ---- Default music (wave 84) ----
+          _sectionHeader('Default music'),
+          _buildMusicSection(),
           const SizedBox(height: 24),
           // ---- My title style ----
           _sectionHeader('My title style'),
@@ -325,8 +519,9 @@ class _BrandScreenState extends State<BrandScreen> {
           const SizedBox(height: 4),
           // What a logo is for, in one line.
           const Text(
-            'Your logo can sit in a corner of every video — '
-            'place it from the Sticker tool while you edit.',
+            'Your logo can sit in a corner of every video '
+            '\u2014 set it here, then choose its corner, size '
+            'and see-through below it.',
             style: TextStyle(fontSize: 14, color: Colors.grey),
           ),
           const SizedBox(height: 12),
@@ -412,6 +607,248 @@ class _BrandScreenState extends State<BrandScreen> {
             ),
           ],
         ),
+        const SizedBox(height: 16),
+        // The placing (wave 84): the live preview on a
+        // sample frame, then the corner / size /
+        // see-through controls that move it. What stands
+        // here is the kit's default placing — new projects
+        // start with it on, PlayCut clips wear it as it
+        // stands.
+        BrandLogoPreview(
+          // A key so tests can find the preview itself.
+          key: const ValueKey<String>('brand-logo-preview'),
+          logoPath: logoPath,
+          position: _kit.logoPosition,
+          sizePercent: _kit.logoSizePercent,
+          opacity: _kit.logoOpacity,
+        ),
+        const SizedBox(height: 12),
+        // Corner: which corner of the frame it sits in.
+        SegmentedButton<LogoPosition>(
+          // A key so tests can address the row directly.
+          key: const ValueKey<String>('brand-logo-position'),
+          segments: [
+            for (final position in LogoPosition.values)
+              ButtonSegment(
+                value: position,
+                label: Text(position.label),
+              ),
+          ],
+          selected: {_kit.logoPosition},
+          onSelectionChanged: (selection) =>
+              _saveLogoPlacement(position: selection.first),
+        ),
+        const SizedBox(height: 6),
+        // Size: how wide the logo is drawn, as a share of
+        // the frame's width. The preview follows the drag;
+        // the kit is written when the drag ends.
+        Row(
+          children: [
+            // The control's name, the panels' width.
+            const SizedBox(width: 92, child: Text('Size')),
+            // The slider itself.
+            Expanded(
+              child: Slider(
+                // A key so tests can drive the very slider.
+                key: const ValueKey<String>('brand-logo-size'),
+                value: _kit.logoSizePercent.toDouble(),
+                min: LogoSettings.sizeMin.toDouble(),
+                max: LogoSettings.sizeMax.toDouble(),
+                divisions:
+                    LogoSettings.sizeMax - LogoSettings.sizeMin,
+                onChanged: (value) => setState(
+                  () => _kit = _kit.copyWith(
+                    logoSizePercent: value.round(),
+                  ),
+                ),
+                onChangeEnd: (value) =>
+                    _saveLogoPlacement(sizePercent: value.round()),
+              ),
+            ),
+            // The value, in words.
+            SizedBox(
+              width: 44,
+              child: Text('${_kit.logoSizePercent}%'),
+            ),
+          ],
+        ),
+        // See-through: how solid the logo is drawn. The
+        // same drag-then-save shape as Size.
+        Row(
+          children: [
+            // The control's name, the panels' width.
+            const SizedBox(width: 92, child: Text('See-through')),
+            // The slider itself: it reads as solidity
+            // (100 = the logo exactly as its file holds
+            // it), the LogoSettings meaning.
+            Expanded(
+              child: Slider(
+                // A key so tests can drive the very slider.
+                key: const ValueKey<String>('brand-logo-opacity'),
+                value: _kit.logoOpacity.toDouble(),
+                min: LogoSettings.opacityMin.toDouble(),
+                max: LogoSettings.opacityMax.toDouble(),
+                divisions:
+                    LogoSettings.opacityMax - LogoSettings.opacityMin,
+                onChanged: (value) => setState(
+                  () => _kit = _kit.copyWith(
+                    logoOpacity: value.round(),
+                  ),
+                ),
+                onChangeEnd: (value) =>
+                    _saveLogoPlacement(opacity: value.round()),
+              ),
+            ),
+            // The value, in words.
+            SizedBox(
+              width: 44,
+              child: Text('${_kit.logoOpacity}%'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        // The placing's scope, in print: new work wears
+        // it; existing work keeps its own.
+        const Text(
+          'New projects start with the logo placed like '
+          'this, and PlayCut clips wear it this way every '
+          'time. Videos you already have keep their own '
+          'placing \u2014 move one video\u2019s from its '
+          'Sticker tool.',
+          style: TextStyle(fontSize: 14, color: Colors.grey),
+        ),
+      ],
+    );
+  }
+
+  // One jobbed colour's row (wave 84): the role's name,
+  // its swatch and colour name (or "Not set"), a Change
+  // door, and a clear button while one is set.
+  Widget _roleColourRow({
+    required String role,
+    required String keyPrefix,
+    required BrandColour? colour,
+    required VoidCallback onPick,
+    required VoidCallback onClear,
+  }) {
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      // The swatch: the colour itself, or an empty ring
+      // while unset.
+      leading: colour == null
+          ? Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(color: Colors.grey),
+              ),
+            )
+          : BrandSwatch(argb: colour.argb, selected: false),
+      // The role, and under it the colour's own name (or
+      // the honest empty state).
+      title: Text(role, style: const TextStyle(fontSize: 17)),
+      subtitle: Text(colour?.name ?? 'Not set'),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Clear, while a colour stands in the job.
+          if (colour != null)
+            IconButton(
+              // A key so tests can clear this very job.
+              key: ValueKey<String>('$keyPrefix-clear'),
+              icon: const Icon(Icons.close),
+              tooltip: 'Clear $role',
+              onPressed: onClear,
+            ),
+          // The pick door: "Set" while unset, "Change"
+          // while set.
+          TextButton(
+            // A key so tests can open this very pick.
+            key: ValueKey<String>('$keyPrefix-change'),
+            onPressed: onPick,
+            child: Text(colour == null ? 'Set' : 'Change'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // The Default music section's body (wave 84): what the
+  // track does, the track as it stands (or the empty
+  // state), and its Set / Change / Remove doors. The pick
+  // door stands only while a My Sounds shelf was handed
+  // to this screen (both real doors hand one).
+  Widget _buildMusicSection() {
+    // The kit's track, when one is set.
+    final musicPath = _kit.musicPath;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // What a default track does, in print.
+        const Text(
+          'New projects and PlayCut clips start with this '
+          'track under their own sound. Pick from My '
+          'Sounds \u2014 the sounds you added to the library.',
+          style: TextStyle(fontSize: 14, color: Colors.grey),
+        ),
+        const SizedBox(height: 12),
+        if (musicPath == null) ...[
+          // The empty state, plainly.
+          const Text('No default music', style: TextStyle(fontSize: 16)),
+          const SizedBox(height: 12),
+          // The Set door, while a shelf was handed in.
+          if (widget.mySoundsStore != null)
+            SizedBox(
+              width: double.infinity,
+              height: 56,
+              child: OutlinedButton.icon(
+                // A key so tests can press the very button.
+                key: const ValueKey<String>('brand-music-set'),
+                onPressed: _pickMusic,
+                icon: const Icon(Icons.music_note, size: 28),
+                label: const Text(
+                  'Set music',
+                  style: TextStyle(fontSize: 20),
+                ),
+              ),
+            ),
+        ] else ...[
+          // The track as it stands: its name, with its
+          // doors beside it.
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.music_note, size: 34),
+            title: Text(
+              _kit.musicName.isEmpty ? 'Music' : _kit.musicName,
+              style: const TextStyle(fontSize: 17),
+            ),
+            subtitle: const Text('Your default track'),
+            trailing: IconButton(
+              // A key so tests can remove the very track.
+              key: const ValueKey<String>('brand-music-remove'),
+              icon: const Icon(Icons.delete_outline),
+              tooltip: 'Remove default music',
+              onPressed: _removeMusic,
+            ),
+          ),
+          // Change: the same pick, over the standing track.
+          if (widget.mySoundsStore != null)
+            SizedBox(
+              width: double.infinity,
+              height: 56,
+              child: OutlinedButton.icon(
+                // A key so tests can press the very button.
+                key: const ValueKey<String>('brand-music-set'),
+                onPressed: _pickMusic,
+                icon: const Icon(Icons.music_note, size: 26),
+                label: const Text(
+                  'Change',
+                  style: TextStyle(fontSize: 18),
+                ),
+              ),
+            ),
+        ],
       ],
     );
   }
@@ -456,6 +893,63 @@ List<_ColourCandidate> _colourCandidates() {
     add(option.name, option.argb);
   }
   return candidates;
+}
+
+// The jobbed-colour pick dialog (wave 84): the app's own
+// colours as a grid of swatches under the job's name; a tap
+// answers that colour at once, wearing its set's own name
+// (a jobbed colour is picked, not named — the kit stores the
+// name the colour came with). Answers the chosen BrandColour,
+// or null when backed out.
+class _PickRoleColourDialog extends StatelessWidget {
+  const _PickRoleColourDialog({required this.title});
+
+  // The dialog's title: the job being picked for ("Primary
+  // colour" / "Accent colour").
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(title),
+      content: SingleChildScrollView(
+        child: Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            for (final candidate in _colourCandidates())
+              Tooltip(
+                message: candidate.name,
+                child: InkWell(
+                  // A key so tests can pick one colour.
+                  key: ValueKey<String>(
+                      'brand-role-candidate-${candidate.argb}'),
+                  onTap: () => Navigator.of(context).pop(
+                    BrandColour(
+                      name: candidate.name,
+                      argb: candidate.argb,
+                    ),
+                  ),
+                  customBorder: const CircleBorder(),
+                  child: BrandSwatch(
+                    argb: candidate.argb,
+                    selected: false,
+                    size: 40,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+      actions: [
+        // Back out: the safe default.
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+      ],
+    );
+  }
 }
 
 // The Add-a-colour dialog: a name field and a grid of the app's
