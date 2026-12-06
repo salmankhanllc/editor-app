@@ -1,10 +1,10 @@
 // editor_defaults_test.dart — unit tests for the new-project
-// defaults store (Wave C) and for the editor state starting from
-// stored defaults, all against the in-memory fake.
+// defaults store (Wave C), all against the in-memory fake.
+// (Wave 85: the two editor-state tests went with the editor;
+// the store itself stays — Settings still reads it.)
 
 import 'package:editor/models/project.dart';
 import 'package:editor/settings/editor_defaults.dart';
-import 'package:editor/state/editor_state.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fakes.dart';
@@ -87,31 +87,4 @@ void main() {
     expect(loaded.quality, ExportQuality.p720);
   });
 
-  test('the editor state starts its project from the given defaults',
-      () async {
-    // Save + reload the pair, the way main.dart does at start-up.
-    await DefaultsStore(kv).save(const EditorDefaults(
-      canvas: CanvasPreset.square11,
-      quality: ExportQuality.p720,
-    ));
-    final loaded = await DefaultsStore(kv).load();
-
-    // The state built from them opens with exactly those choices.
-    final state = EditorState(
-      initialCanvas: loaded.canvas,
-      initialQuality: loaded.quality,
-    );
-    expect(state.project.canvas, CanvasPreset.square11);
-    expect(state.project.quality, ExportQuality.p720);
-    // And starting from defaults is not an undoable edit.
-    expect(state.canUndo, isFalse);
-  });
-
-  test('a bare editor state keeps the built-in starting pair', () {
-    // No arguments: the Project constructor's own defaults, as
-    // every version before defaults existed behaved.
-    final state = EditorState();
-    expect(state.project.canvas, CanvasPreset.portrait916);
-    expect(state.project.quality, ExportQuality.p1080);
-  });
 }
