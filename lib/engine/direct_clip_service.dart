@@ -59,19 +59,33 @@
 // cut, the drawn PNGs, the grabbed frame) lives in a
 // work subfolder that is deleted when the render ends,
 // however it ends.
+//
+//   The brand (wave 84): when the sheet hands the render
+// the user's My Brand kit, the clip wears it — the kit's
+// logo in the kit's placing (one extra input, the
+// builder's standing logo step), the kit's accent colour
+// where the Clipper look's accent yellow would stand
+// (the title's border and shouted words, the captions'
+// lit word), and the kit's default track under the
+// sound through the builder's standing music mix. A kit
+// piece whose file has left the phone is skipped, never
+// fatal — the logo's rule in the editor, carried here.
 
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../models/audio_settings.dart';
 import '../models/background_settings.dart';
 import '../models/captions.dart';
 import '../models/clip.dart';
+import '../models/clip_style.dart';
 import '../models/direct_clip.dart';
 import '../models/facecam_box.dart';
 import '../models/project.dart';
 import '../models/title_settings.dart';
+import '../storage/brand_store.dart';
 import 'caption_recognizer.dart';
 import 'direct_clip_moments.dart';
 import 'face_finder.dart';
@@ -174,6 +188,24 @@ abstract class DirectClipService {
   /// stops with a DirectClipCancelled when [token] is
   /// cancelled; throws a DirectClipException with the
   /// real reason when the render cannot be made.
+  ///
+  /// [brandKit] is the user's My Brand kit (wave 84), when
+  /// the sheet's "Use my brand" switch stands on: the clip
+  /// wears the kit's logo in the kit's own placing, the
+  /// kit's accent colour in its title and captions, and
+  /// the kit's default track under its sound — each piece
+  /// only when the kit holds it and its file is still on
+  /// the phone. Null (every caller that does not pass it)
+  /// renders exactly as before the kit existed.
+  ///
+  /// [style] is the Make Clips style the user picked
+  /// (wave 85, models/clip_style.dart): a data package
+  /// the render reads its title/caption/framing knobs
+  /// from. Null renders the Classic standing look —
+  /// byte-for-byte the clip this app has always made.
+  /// When both are handed in, the kit's accent wins
+  /// over the style's (the kit is the user's own
+  /// colour, chosen over any preset).
   Future<MadeClip> render({
     required String sourcePath,
     required int sourceWidth,
@@ -183,6 +215,8 @@ abstract class DirectClipService {
     required String title,
     required DirectClipToken token,
     required DirectClipProgress onProgress,
+    BrandKit? brandKit,
+    ClipStyle? style,
   });
 
   /// Stops an in-flight analysis's listening NOW (the
@@ -490,6 +524,8 @@ class AppDirectClipService implements DirectClipService {
     required String title,
     required DirectClipToken token,
     required DirectClipProgress onProgress,
+    BrandKit? brandKit,
+    ClipStyle? style,
   }) async {
     // The clips' home (and the scratch's parent).
     final folder = await _clipsFolder();
@@ -521,6 +557,8 @@ class AppDirectClipService implements DirectClipService {
         onProgress: onProgress,
         work: work,
         outputPath: outputPath,
+        brandKit: brandKit,
+        style: style,
       );
     } finally {
       // The scratch goes, spent either way.
@@ -534,6 +572,9 @@ class AppDirectClipService implements DirectClipService {
 
   // The render itself, inside [work]'s scratch (see
   // render, which owns the folder and its cleanup).
+  // [brandKit] is the My Brand kit the clip wears (wave
+  // 84 — see the abstract render's note), or null for a
+  // plain clip.
   Future<MadeClip> _renderInner({
     required String sourcePath,
     required int sourceWidth,
@@ -545,6 +586,8 @@ class AppDirectClipService implements DirectClipService {
     required DirectClipProgress onProgress,
     required Directory work,
     required String outputPath,
+    required BrandKit? brandKit,
+    required ClipStyle? style,
   }) async {
     // ---- the framing: face split or full frame --------
     // The face reading stands only when the frame's
@@ -565,7 +608,12 @@ class AppDirectClipService implements DirectClipService {
     var faceCheckFailed = false;
     if (sourceWidth > 0 &&
         sourceHeight > 0 &&
-        !layoutIsAlreadyTall(sourceWidth, sourceHeight)) {
+        !layoutIsAlreadyTall(sourceWidth, sourceHeight) &&
+        // A style that asks for the full frame always
+        // (wave 85's Clean) never runs the reading at
+        // all: the framing is its choice, not a
+        // failure, so the flag below stays down.
+        style?.layout != ClipLayoutPreference.fullFrame) {
       if (_faceReaderBroken) {
         // The reader already failed in this batch: it
         // is not asked again (see the field's note).
@@ -702,17 +750,24 @@ class AppDirectClipService implements DirectClipService {
 
     // ---- the overlays: title + word-by-word captions --
     onProgress(0.48, 'Drawing the title and captions…');
-    // The title: the user's words in the Clipper
-    // heading style, standing for the whole clip. An
-    // empty title draws nothing (the moment had no
-    // words and the user typed none — no invented
-    // words, ever).
+    // The accent in force for this clip (wave 85): the
+    // kit's own colour when a kit stands (wave 84's
+    // rule — the user's own colour beats any preset),
+    // else the picked style's, else null — the
+    // renderer's standing yellow.
+    final accentArgb = brandKit?.accent?.argb ?? style?.accentArgb;
+    // The title: the user's words in the style the
+    // user picked, standing for as long as the style
+    // says. An empty title draws nothing (the moment
+    // had no words and the user typed none — no
+    // invented words, ever). No style handed in = the
+    // Classic standing knobs, exactly as before.
     final titleSettings = TitleSettings(
       text: title,
       position: TitlePosition.top,
-      size: TitleSize.large,
-      style: TitleStyle.clipper,
-      timing: TitleTiming.wholeVideo,
+      size: style?.titleSize ?? TitleSize.large,
+      style: style?.titleStyle ?? TitleStyle.clipper,
+      timing: style?.titleTiming ?? TitleTiming.wholeVideo,
     );
     TitleOverlay? titleOverlay;
     if (titleSettings.hasTitle) {
@@ -720,11 +775,16 @@ class AppDirectClipService implements DirectClipService {
         settings: titleSettings,
         exportWidth: layoutOutWidth,
         outputPath: '${work.path}/title.png',
+        // The accent in force (see above): the heading's
+        // border and its shouted words wear it instead
+        // of the standing yellow. Null draws the yellow,
+        // as always.
+        clipperAccentArgb: accentArgb,
       );
       titleOverlay = TitleOverlay(
         pngPath: pngPath,
         position: TitlePosition.top,
-        timing: TitleTiming.wholeVideo,
+        timing: titleSettings.timing,
         yFraction: titleCentreFraction,
       );
     }
@@ -746,9 +806,9 @@ class AppDirectClipService implements DirectClipService {
     final captionSettings = CaptionSettings(
       enabled: true,
       lines: cues,
-      style: const CaptionStyle(
+      style: CaptionStyle(
         look: CaptionLook.clipper,
-        size: CaptionSize.large,
+        size: style?.captionSize ?? CaptionSize.large,
       ),
     );
     final captionStrip = await _captionStrip(
@@ -757,8 +817,46 @@ class AppDirectClipService implements DirectClipService {
       timelineLength: trimEnd - trimStart,
       workDir: work.path,
       topFraction: captionsTopFraction,
+      // The accent in force (see the title above): the
+      // lit word wears it instead of the standing
+      // yellow, when a kit or a style named one.
+      highlightArgb: accentArgb,
     );
     if (token.isCancelled) throw const DirectClipCancelled();
+
+    // ---- the brand the clip wears (wave 84) ---------
+    // The kit's logo, in the kit's own placing, when the
+    // kit holds one and its file is still on the phone
+    // (a vanished file skips the logo, never the clip —
+    // the editor's logo rule). The builder adds it as
+    // ONE extra input, the standing logo step.
+    LogoOverlay? brandLogo;
+    final kitLogoPath = brandKit?.logoPath;
+    if (brandKit != null &&
+        kitLogoPath != null &&
+        File(kitLogoPath).existsSync()) {
+      brandLogo = LogoOverlay(
+        filePath: kitLogoPath,
+        position: brandKit.logoPosition,
+        sizePercent: brandKit.logoSizePercent,
+        opacity: brandKit.logoOpacity,
+      );
+    }
+    // The kit's default track, when the kit names one and
+    // its file is still on the phone: the one-clip
+    // project below carries it as its music, mixed by
+    // the builder's standing music graph (at the music
+    // settings' own half volume, under the clip's sound).
+    AudioSettings brandAudio = const AudioSettings();
+    final kitMusicPath = brandKit?.musicPath;
+    if (brandKit != null &&
+        kitMusicPath != null &&
+        File(kitMusicPath).existsSync()) {
+      brandAudio = AudioSettings(
+        musicPath: kitMusicPath,
+        musicName: brandKit.musicName,
+      );
+    }
 
     // ---- the export itself ----------------------------
     // A one-clip project on the tall canvas: the clip
@@ -791,12 +889,18 @@ class AppDirectClipService implements DirectClipService {
       title: titleSettings,
       captions: captionSettings,
       evenOutLoudness: true,
+      // The kit's default track (wave 84), or no music
+      // at all — the plain AudioSettings — when no kit
+      // (or no track) stands.
+      audio: brandAudio,
     );
     final args = FfmpegCommandBuilder().build(
       project: project,
       outputPath: outputPath,
       title: titleOverlay,
       captionStrip: captionStrip,
+      // The kit's logo (wave 84), or none.
+      logo: brandLogo,
     );
     onProgress(0.58, 'Making the clip…');
     final result = await runner.run(
@@ -863,6 +967,10 @@ class AppDirectClipService implements DirectClipService {
     required Duration timelineLength,
     required String workDir,
     required double topFraction,
+    // The My Brand accent (wave 84): the lit word's
+    // colour, when the kit names one. Null draws the
+    // standing accent yellow.
+    required int? highlightArgb,
   }) async {
     // Nothing to draw: no captions at all.
     if (!captions.hasCaptions) return null;
@@ -888,6 +996,7 @@ class AppDirectClipService implements DirectClipService {
           size: captions.style.size.titleSize,
           exportWidth: layoutOutWidth,
           outputPath: '$workDir/caption_$k.png',
+          highlightArgb: highlightArgb,
         );
         states.add(
           CaptionStripState(
@@ -905,6 +1014,7 @@ class AppDirectClipService implements DirectClipService {
             exportWidth: layoutOutWidth,
             highlightWord: w,
             outputPath: '$workDir/caption_${k}_$w.png',
+            highlightArgb: highlightArgb,
           );
           states.add(
             CaptionStripState(
