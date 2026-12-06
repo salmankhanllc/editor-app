@@ -96,12 +96,13 @@ android {
     }
 
     lint {
-        // Release lint is switched off because Lint itself crashes
-        // analysing the camera plugin (a NoSuchMethodError inside
-        // Lint's own JavaDoc parser — a Lint bug, not app code):
-        // with release checks on, :camera_android_camerax:
-        // lintVitalAnalyzeRelease kills the whole release build
-        // before the APK is packaged. Debug lint still runs.
+        // Release lint stays switched off: Lint itself crashed
+        // analysing a plugin (a NoSuchMethodError inside Lint's
+        // own JavaDoc parser — a Lint bug, not app code), killing
+        // the release build before the APK was packaged. The
+        // plugin that tripped it (camera) left in wave 85, but
+        // the guard stays: a Lint crash must never be able to
+        // block a release again. Debug lint still runs.
         checkReleaseBuilds = false
     }
 }
@@ -129,14 +130,6 @@ dependencies {
     // ClipperExtractor's Downloader runs on (its okio and
     // kotlin-stdlib needs ride along as its dependencies).
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    // Person Cutout's eyes (wave 73 — see
-    // PersonSegmenter.kt): ML Kit's selfie segmentation,
-    // the standalone artifact, whose model is BUNDLED in
-    // the app — the reading happens entirely on the phone,
-    // with no download, account or key. 16.0.0-beta6 is
-    // the latest published version (verified against
-    // Google's Maven repo, 2026-12-02).
-    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
     // Direct Clips' eyes (wave 80 — see FaceFinder.kt):
     // ML Kit's face detection, the standalone artifact,
     // whose model is BUNDLED in the app — the reading
