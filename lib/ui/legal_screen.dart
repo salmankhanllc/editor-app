@@ -5,12 +5,13 @@
 // Terms and Policies.
 //
 // The texts are short and written FOR THIS APP — they describe
-// what the app really does (everything on the phone; the update
-// check is the only network call; no analytics, no ads, no
-// tracking), not boilerplate copied from a platform's policy. If
-// the app's behaviour ever changes, these texts must change with
-// it. The notices row opens Flutter's own LicensePage, which lists
-// the real bundled licences (Flutter, the FFmpeg kit, and every
+// what the app really does (everything is made on the phone; the
+// only network calls are the video fetches you ask for and the
+// update check; no analytics, no ads, no tracking), not
+// boilerplate copied from a platform's policy. If the app's
+// behaviour ever changes, these texts must change with it. The
+// notices row opens Flutter's own LicensePage, which lists the
+// real bundled licences (Flutter, the FFmpeg kit, and every
 // package) from the app itself — nothing typed by hand, so it can
 // never drift from what actually shipped.
 
@@ -85,8 +86,10 @@ class TermsScreen extends StatelessWidget {
     return const _LegalTextScreen(
       title: 'Terms of Service',
       paragraphs: [
-        'Cutroom is a video editing app that runs on your phone. '
-            'By using it, you agree to these terms.',
+        'Cutroom is a video clipping app that runs on your '
+            'phone: it fetches a video, finds its moments and '
+            'makes short clips from them. By using it, you agree '
+            'to these terms.',
         'The app is provided as-is. We work hard to keep it '
             'working well, but we cannot promise it will never '
             'have a fault, and we are not responsible for losses '
@@ -94,10 +97,10 @@ class TermsScreen extends StatelessWidget {
         'Your videos are yours. You are responsible for the '
             'videos you make with the app, and for having the '
             'right to use the clips and music you put in them.',
-        'Everything the app keeps for you — your projects, your '
-            'settings and your account — is stored on your phone. '
-            'If you delete the app, that information is deleted '
-            'with it.',
+        'Everything the app keeps for you — your sounds, your '
+            'brand kit, your settings and your account — is '
+            'stored on your phone. If you delete the app, that '
+            'information is deleted with it.',
         'The app may offer updates from time to time. An update '
             'can add, change or remove features, and these terms '
             'apply to every version.',
@@ -109,7 +112,7 @@ class TermsScreen extends StatelessWidget {
 }
 
 // The Privacy Policy page: what the app holds, where it lives,
-// and the one network call it makes — stated truthfully.
+// and the network calls it makes — stated truthfully.
 class PrivacyScreen extends StatelessWidget {
   const PrivacyScreen({super.key});
 
@@ -118,21 +121,23 @@ class PrivacyScreen extends StatelessWidget {
     return const _LegalTextScreen(
       title: 'Privacy Policy',
       paragraphs: [
-        'Editor keeps your information on your phone. Your '
-            'projects, your settings and your account are stored '
-            'only on this device, and are never uploaded anywhere.',
+        'Cutroom keeps your information on your phone. Your '
+            'sounds, your brand kit, your settings and your '
+            'account are stored only on this device, and are '
+            'never uploaded anywhere.',
         'The app does not collect analytics, does not show ads, '
             'and does not track you.',
-        'The app makes one kind of network call: checking for '
-            'updates. To do that it downloads a small file that '
-            'says what the newest version is. The check sends no '
-            'personal information — no name, no email, nothing '
-            'about your videos.',
+        'The app connects to the internet for two things only, '
+            'both at your asking: fetching a video when you paste '
+            'its link, and checking for updates. The update check '
+            'downloads a small file that says what the newest '
+            'version is, and sends no personal information — no '
+            'name, no email, nothing about your videos.',
         'Your account password is never stored. The app keeps '
             'only a scrambled check of it, on this phone, so it '
             'can recognise your password when you sign in.',
-        'Finished videos go where you send them: into your '
-            'Gallery when you export, and to another app only '
+        'Finished clips go where you send them: into your '
+            'Gallery when they are made, and to another app only '
             'when you choose to share them.',
         'If you delete the app, everything it stored on the '
             'phone is deleted with it. There is no copy anywhere '
@@ -160,13 +165,14 @@ class PromiseScreen extends StatelessWidget {
   static const List<(String, String)> promises = [
     (
       'No watermark. Ever.',
-      'Your videos and photos leave this app clean — nothing '
+      'Your videos leave this app clean — nothing '
           'stamped on them, nothing added at the end.',
     ),
     (
       'Your files are yours.',
-      'Your projects live on your phone, in a plain form you '
-          'can keep. Nothing expires, and nothing is locked.',
+      'Your clips and videos live on your phone, in a plain '
+          'form you can keep. Nothing expires, and nothing is '
+          'locked.',
     ),
     (
       'No account stands in front of your tools.',
@@ -175,7 +181,7 @@ class PromiseScreen extends StatelessWidget {
     ),
     (
       'No training on your work.',
-      'Your videos and photos are never used to train anything.',
+      'Your videos are never used to train anything.',
     ),
     (
       'If this app ever charges, it will charge for services — '
