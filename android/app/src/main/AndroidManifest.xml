@@ -21,19 +21,6 @@
          MainActivity.kt checks for it and asks for it before
          listening, and names the refusal when it is not granted. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO"/>
-    <!-- Camera: the Teleprompter (wave 72,
-         lib/engine/prompter_camera.dart) records the user
-         reading their script through the camera plugin,
-         which asks for this permission when the camera is
-         first opened and names the refusal when it is not
-         granted. The microphone permission above covers
-         the recording's sound. The camera is a feature the
-         app uses when present, not one it requires to
-         install — hence the not-required feature line, so
-         a device without a camera can still install the
-         editor. -->
-    <uses-permission android:name="android.permission.CAMERA"/>
-    <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <application
         android:label="Cutroom"
         android:name="${applicationName}"
