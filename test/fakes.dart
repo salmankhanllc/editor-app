@@ -103,59 +103,29 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:material_ui/material_ui.dart';
 
 import 'package:editor/account/key_value_store.dart';
 import 'package:editor/clipper/clipper_source.dart';
 import 'package:editor/engine/caption_recognizer.dart';
-import 'package:editor/engine/collage_preview_service.dart';
-import 'package:editor/engine/cutout_service.dart';
-import 'package:editor/engine/person_segmenter.dart';
-import 'package:editor/models/cutout_settings.dart';
 import 'package:editor/engine/ffmpeg_runner.dart';
-import 'package:editor/engine/filter_preview_service.dart';
-import 'package:editor/engine/frame_save_service.dart';
 import 'package:editor/engine/layout_service.dart';
 import 'package:editor/models/facecam_box.dart';
 import 'package:editor/engine/media_probe.dart';
 import 'package:editor/engine/moment_finder.dart';
-import 'package:editor/engine/photo_preview_service.dart';
-import 'package:editor/engine/scope_service.dart';
 import 'package:editor/engine/noise_floor.dart';
-import 'package:editor/engine/noise_residual.dart';
-import 'package:editor/engine/photo_video_builder.dart';
-import 'package:editor/engine/photo_video_service.dart';
-import 'package:editor/engine/post_image_renderer.dart';
-import 'package:editor/engine/prompter_camera.dart';
 import 'package:editor/engine/sfx_catalogue.dart';
 import 'package:editor/engine/sfx_preview.dart';
-import 'package:editor/engine/animated_sticker_service.dart';
-import 'package:editor/engine/scene_service.dart';
 import 'package:editor/engine/direct_clip_service.dart';
+import 'package:editor/models/clip_style.dart';
+import 'package:editor/storage/brand_store.dart';
 import 'package:editor/engine/direct_clip_session.dart';
 import 'package:editor/engine/face_finder.dart';
 import 'package:editor/models/direct_clip.dart';
-import 'package:editor/models/scene_settings.dart';
 import 'package:editor/engine/sfx_service.dart';
-import 'package:editor/engine/silence_finder.dart';
-import 'package:editor/engine/sound_analyser.dart';
 import 'package:editor/engine/thumbnail_service.dart';
 import 'package:editor/models/clip.dart';
-import 'package:editor/models/collage.dart';
-import 'package:editor/models/photo_edit.dart';
-import 'package:editor/models/placed_sticker.dart';
-import 'package:editor/models/post_pack.dart';
 import 'package:editor/storage/logo_store.dart';
 import 'package:editor/storage/my_sounds_store.dart';
-import 'package:editor/storage/my_stickers_store.dart';
-import 'package:editor/storage/look_file.dart';
-import 'package:editor/storage/photo_edit_file.dart';
-import 'package:editor/storage/looks_store.dart';
-import 'package:editor/models/project.dart';
-import 'package:editor/models/silence_range.dart';
-import 'package:editor/models/sound_levels.dart';
-import 'package:editor/models/video_filter.dart';
-import 'package:editor/storage/lut_store.dart';
 
 // A KeyValueStore whose strings live in a public in-memory map.
 class MemoryKeyValueStore implements KeyValueStore {
@@ -190,235 +160,6 @@ class FakeThumbnailService implements ThumbnailService {
   Future<List<File>> thumbnailsFor(Clip clip) async => frames;
 }
 
-// A FilterPreviewService that answers with the same canned picture
-// for every clip + preset. The default (null) is the render-failed
-// world: tiles keep their name-only look. Pass a real image file
-// to see graded pictures on the tiles. The chain route (the LUT
-// tile) records its asks, so a test can prove the tile requested
-// the LUT's own chain under its own cache key. The by-preset route
-// records its asks too (wave 56), so a test can prove the Filters
-// panel's Before/After compare asked for the neutral look (the
-// None preset — the service's plain-frame answer) when held.
-class FakeFilterPreviewService implements FilterPreviewService {
-  FakeFilterPreviewService([this.preview, this.plainPreview]);
-
-  // The picture handed back for any clip + preset.
-  final File? preview;
-
-  // The picture handed back for the None preset (the plain
-  // frame), when a test needs it told apart from the graded
-  // picture (wave 56's compare capture). Null = answer with
-  // [preview], like every other preset.
-  final File? plainPreview;
-
-  // Every preset the by-preset route was asked for, in order.
-  final List<VideoFilterPreset> presetAsks = [];
-
-  // Every (chain, cacheKey) the chain route was asked for, in order.
-  final List<(String, String)> chainAsks = [];
-
-  @override
-  Future<File?> previewFor(Clip clip, VideoFilterPreset preset) async {
-    // Remember the ask for the test's assertions.
-    presetAsks.add(preset);
-    // The None preset is the plain frame: its own canned
-    // picture when the test supplied one.
-    if (preset == VideoFilterPreset.none && plainPreview != null) {
-      return plainPreview;
-    }
-    return preview;
-  }
-
-  @override
-  Future<File?> previewForChain(
-    Clip clip,
-    String chain,
-    String cacheKey,
-  ) async {
-    // Remember the ask for the test's assertions.
-    chainAsks.add((chain, cacheKey));
-    return preview;
-  }
-}
-
-// A ScopeService that answers with the same canned picture for
-// every ask. The default (null) is the render-failed world: the
-// Scopes section keeps showing the scope's name on its dark box.
-// Every ask is recorded (kind + grade chain), so a test can prove
-// the section asked for the scope the user picked, graded by the
-// project's own chain.
-class FakeScopeService implements ScopeService {
-  FakeScopeService([this.scope]);
-
-  // The picture handed back for any scope ask.
-  final File? scope;
-
-  // Every (kind, gradeChain) the service was asked for, in order.
-  final List<(ScopeKind, String?)> asks = [];
-
-  @override
-  Future<File?> scopeFor(
-    Clip clip,
-    ScopeKind kind, {
-    String? gradeChain,
-  }) async {
-    // Remember the ask for the test's assertions.
-    asks.add((kind, gradeChain));
-    return scope;
-  }
-}
-
-// A PhotoPreviewService that answers with the same canned picture
-// for every photo edit. The default (null) is the render-failed
-// world: the photo screen keeps showing the plain photo. Pass a
-// real image file to see the graded picture in the preview. Every
-// ask is recorded (wave 56), so a test can prove the photo
-// screen's Before/After compare asked for the all-rested edit;
-// [answerFor], when given, picks the picture per asked edit
-// (the compare capture tells the rested picture apart from the
-// graded one this way).
-class FakePhotoPreviewService implements PhotoPreviewService {
-  FakePhotoPreviewService([this.preview, this.answerFor]);
-
-  // The picture handed back for any photo edit.
-  final File? preview;
-
-  // An optional per-edit answer, overriding [preview] when set.
-  final File? Function(PhotoEdit edit)? answerFor;
-
-  // Every edit this service was asked to preview, in order.
-  final List<PhotoEdit> asks = [];
-
-  @override
-  Future<File?> previewFor(PhotoEdit edit) async {
-    // Remember the ask for the test's assertions.
-    asks.add(edit);
-    // A per-edit answer wins when the test supplied one.
-    final answer = answerFor;
-    if (answer != null) return answer(edit);
-    return preview;
-  }
-}
-
-// A FrameSaveService that never renders anything: it records
-// every ask and writes dummy bytes where the photo was asked
-// for (a real file, like a render would leave), so a widget
-// test can drive the Filters panel's save-frame → Gallery
-// flow without a real render. Pass [error] to make the ask
-// fail with that error instead (the panel's failure path).
-class FakeFrameSaveService implements FrameSaveService {
-  FakeFrameSaveService({this.error});
-
-  // When set, saveFrame() throws this instead of answering.
-  final Object? error;
-
-  // Every (project, clip, outputOffset, outputPath) this
-  // service was asked to render, in order.
-  final List<
-      ({
-        Project project,
-        Clip clip,
-        Duration outputOffset,
-        String outputPath
-      })> asks = [];
-
-  @override
-  Future<File> saveFrame({
-    required Project project,
-    required Clip clip,
-    required Duration outputOffset,
-    required String outputPath,
-  }) async {
-    // Remember the ask for the test's assertions.
-    asks.add((
-      project: project,
-      clip: clip,
-      outputOffset: outputOffset,
-      outputPath: outputPath,
-    ));
-    // The canned failure, when the test asked for one.
-    final failure = error;
-    if (failure != null) throw failure;
-    // A finished render leaves a file behind — write dummy
-    // bytes where the photo was asked for.
-    final file = File(outputPath);
-    await file.writeAsBytes(const [1, 2, 3]);
-    return file;
-  }
-}
-
-// A PostImageRenderer that never draws (wave 74): it
-// records every card ask and answers the stand-in file it
-// was given — a real file on disk, so the sheet's preview
-// paints it the way it would paint a render — so a widget
-// test can drive the Post Generator's choose → edit →
-// save flow without a real draw. Pass [error] to make the
-// ask fail with that error instead (the sheet's failure
-// path).
-class FakePostImageRenderer implements PostImageRenderer {
-  FakePostImageRenderer(this.standIn, {this.error});
-
-  // The file every successful ask answers with.
-  final File standIn;
-
-  // When set, renderCard() throws this instead of answering.
-  final Object? error;
-
-  // Every (frameFile, template, platform, title) this
-  // renderer was asked to draw, in order.
-  final List<
-      ({
-        File? frameFile,
-        PostTemplate template,
-        PostPlatform platform,
-        String title
-      })> asks = [];
-
-  @override
-  Future<File> renderCard({
-    required File? frameFile,
-    required PostTemplate template,
-    required PostPlatform platform,
-    required String title,
-  }) async {
-    // Remember the ask for the test's assertions.
-    asks.add((
-      frameFile: frameFile,
-      template: template,
-      platform: platform,
-      title: title,
-    ));
-    // The canned failure, when the test asked for one.
-    final failure = error;
-    if (failure != null) throw failure;
-    // The stand-in, as a finished render would answer.
-    return standIn;
-  }
-}
-
-// A LutStore that never copies anything: it records every import
-// ask and answers a canned stored path in the real importer's
-// shape (the luts folder, the display name made filename-safe), so
-// a test can drive the load-a-LUT state seam and prove the edit
-// ends up pointing at the STORED path, never the picker's.
-class FakeLutStore implements LutStore {
-  // Every (sourcePath, displayName) this store was asked to
-  // import, in order.
-  final List<(String, String)> imports = [];
-
-  @override
-  Future<String> importLut(String sourcePath, String displayName) async {
-    // Remember the ask for the test's assertions.
-    imports.add((sourcePath, displayName));
-    // The canned stored path, in the real importer's shape.
-    return '/luts/lut_1_$displayName';
-  }
-}
-
-// A LogoStore that never copies anything: it records every
-// import ask and answers a canned stored path (in the real
-// importer's shape), so the My Brand screen's logo flow can be
-// exercised without the app's storage.
 class FakeLogoStore implements LogoStore {
   // Every (sourcePath, displayName) this store was asked to
   // import, in order.
@@ -433,94 +174,6 @@ class FakeLogoStore implements LogoStore {
   }
 }
 
-// A MyStickersStore that never copies anything: it keeps the
-// shelf in memory (seeded by the test when it wants a shelf
-// already standing), records every add and remove ask, and
-// answers canned stored paths in the real store's shape (the
-// stickers folder, a stamp, the display name), with the real
-// cap enforced — so a widget test can drive the Sticker
-// panel's add/choose/delete flow without the app's storage.
-class FakeMyStickersStore implements MyStickersStore {
-  FakeMyStickersStore([List<String> seed = const []])
-      : shelf = [...seed];
-
-  // The shelf as it stands (newest first) — the test may read
-  // it back to prove what the flow left behind.
-  final List<String> shelf;
-
-  // Every (sourcePath, displayName) this store was asked to
-  // add, in order.
-  final List<(String, String)> imports = [];
-
-  // Every stored path this store was asked to remove, in order.
-  final List<String> removals = [];
-
-  // The stamp the next canned stored path carries.
-  int _next = 1;
-
-  @override
-  Future<List<String>> load() async => List.of(shelf);
-
-  @override
-  Future<List<String>> add(String sourcePath, String displayName) async {
-    // Remember the ask for the test's assertions.
-    imports.add((sourcePath, displayName));
-    // The new copy goes in front (newest first), the real cap
-    // enforced from the end.
-    shelf.insert(0, '/stickers/sticker_${_next++}_$displayName');
-    if (shelf.length > AppMyStickersStore.maxStickers) {
-      shelf.removeRange(AppMyStickersStore.maxStickers, shelf.length);
-    }
-    return List.of(shelf);
-  }
-
-  @override
-  Future<List<String>> remove(String storedPath) async {
-    // Remember the ask, drop the entry when it is there.
-    removals.add(storedPath);
-    shelf.remove(storedPath);
-    return List.of(shelf);
-  }
-}
-
-// A SilenceFinder that never listens to anything: it answers the
-// same canned ranges for every window and records each ask, so a
-// widget test can prove the panel asked about the right window
-// and then drive the confirm-and-cut flow from the list.
-class FakeSilenceFinder implements SilenceFinder {
-  FakeSilenceFinder([this.ranges = const []]);
-
-  // The ranges handed back for any window.
-  final List<SilenceRange> ranges;
-
-  // Every (path, start, duration) this finder was asked about, in
-  // order.
-  final List<(String, Duration, Duration)> asks = [];
-
-  @override
-  Future<List<SilenceRange>> find(
-    String path, {
-    required Duration start,
-    required Duration duration,
-  }) async {
-    // Remember the ask for the test's assertions.
-    asks.add((path, start, duration));
-    return ranges;
-  }
-}
-
-// A CaptionRecognizer that never listens to anything
-// (wave 68): it answers the same canned segments for every
-// window and records each ask, so a widget test can prove
-// the Auto captions sheet asked about the right window in
-// the right language and then stored the grouped cues.
-// Pass [error] to make the ask fail with that error instead
-// (the sheet's failure path), and [waitForCancel] to make
-// the ask hang until cancel() is called — it then throws
-// the 'cancelled' exception, the way the real listener
-// answers a cancel (the sheet's cancel path). [progress]
-// is reported through the ask's onProgress before it
-// answers, in order.
 class FakeCaptionRecognizer implements CaptionRecognizer {
   FakeCaptionRecognizer({
     this.segments = const [],
@@ -669,73 +322,6 @@ class FakeNoiseFloorMeasurer implements NoiseFloorMeasurer {
   }
 }
 
-// A NoiseResidualService that never renders anything: it
-// answers the same canned file path for every clip and records
-// each ask, so a widget test can drive the render → share flow
-// without a real render. Pass [error] to make the ask fail.
-class FakeNoiseResidualService implements NoiseResidualService {
-  FakeNoiseResidualService({
-    this.path = '/cache/noise_removed_fake.wav',
-    this.error,
-  });
-
-  // The file path handed back for any clip.
-  final String path;
-
-  // When set, renderRemovedNoise() throws this instead.
-  final Object? error;
-
-  // Every clip this service was asked about, in order.
-  final List<Clip> asks = [];
-
-  @override
-  Future<String> renderRemovedNoise(Clip clip) async {
-    // Remember the ask for the test's assertions.
-    asks.add(clip);
-    // The canned failure, when the test asked for one.
-    final failure = error;
-    if (failure != null) throw failure;
-    return path;
-  }
-}
-
-// A SoundAnalyser that never measures anything: it answers the
-// same canned levels for every path and records each ask, so a
-// widget test can prove the panel measured the render it made
-// and then read the three lines from the answer.
-class FakeSoundAnalyser implements SoundAnalyser {
-  FakeSoundAnalyser({
-    this.levels = const SoundLevels(
-      integratedLufs: -15.2,
-      truePeakDb: -0.8,
-      quietestDb: -48,
-    ),
-  });
-
-  // The levels analyse() answers with: a video a bit quiet, a
-  // touch hot at its peak, with a little background hiss — so the
-  // widget test sees three different verdict words.
-  final SoundLevels levels;
-
-  // Every path analyse() was asked to measure, in order.
-  final List<String> asks = [];
-
-  @override
-  Future<SoundLevels> analyse(String audioPath) async {
-    // Remember the ask for the test's assertions.
-    asks.add(audioPath);
-    // The canned answer.
-    return levels;
-  }
-}
-
-// A MediaProbe that never reads a real file: it answers the
-// canned facts it was seeded with — per path when the test
-// seeds a map, otherwise the one default answer — records
-// every ask, and throws for a path seeded in [failures], so a
-// widget test can drive the pick → probe → store flows (the
-// Add Video import, the music-video pick) through every
-// outcome: has sound, no sound, unreadable.
 class FakeMediaProbe implements MediaProbe {
   FakeMediaProbe({
     this.facts = const {},
@@ -801,33 +387,6 @@ class FakeFfmpegRunner implements FfmpegRunner {
   }
 }
 
-// A CollagePreviewService that answers with the same canned
-// picture for every collage. The default (null) is the
-// render-failed world: the collage screen keeps its placeholder.
-// Every ask is recorded, so a test can prove the screen asked
-// again when the collage changed.
-class FakeCollagePreviewService implements CollagePreviewService {
-  FakeCollagePreviewService([this.preview]);
-
-  // The picture handed back for any collage.
-  final File? preview;
-
-  // Every settings value this service was asked about, in order.
-  final List<CollageSettings> asks = [];
-
-  @override
-  Future<File?> previewFor(CollageSettings settings) async {
-    // Remember the ask for the test's assertions.
-    asks.add(settings);
-    return preview;
-  }
-}
-
-// A ClipLayoutService that never bakes anything real
-// (wave 67): it writes a small dummy file into [dir] and
-// answers the canned tall facts — or, when [failure] is set,
-// throws it as a LayoutException, the way the real service
-// refuses. Every ask is recorded for assertions.
 class FakeClipLayoutService implements ClipLayoutService {
   FakeClipLayoutService(this.dir, {this.failure});
 
@@ -870,177 +429,6 @@ class FakeClipLayoutService implements ClipLayoutService {
   }
 }
 
-// A PersonSegmenter that never reads anything real (wave
-// 73): it writes a small dummy mask file at the asked path
-// and answers the person share the test scripted — the
-// [fractions] list is consumed one per ask (the last one
-// repeats), or [failure] is thrown for the ask indexes in
-// [failAt]. Every ask is recorded for assertions.
-class FakePersonSegmenter implements PersonSegmenter {
-  FakePersonSegmenter({
-    this.fractions = const [0.4],
-    this.failAt = const {},
-    this.failureCode = 'segmenterFailed',
-    this.failureMessage = 'The person reader failed.',
-  });
-
-  // The person shares answered, one per ask (the last
-  // repeats when the asks run past the list).
-  final List<double> fractions;
-
-  // Ask indexes (0-based) that throw instead of answering.
-  final Set<int> failAt;
-
-  // The thrown failure's code and words.
-  final String failureCode;
-  final String failureMessage;
-
-  // Every (imagePath, maskPath) this segmenter was asked
-  // to read, in order.
-  final List<(String, String)> asks = [];
-
-  @override
-  Future<SegmentMaskInfo> segment({
-    required String imagePath,
-    required String maskPath,
-  }) async {
-    // This ask's index, for the script and the record.
-    final index = asks.length;
-    // Remember the ask for the test's assertions.
-    asks.add((imagePath, maskPath));
-    // A scripted failure throws, like a real refusal.
-    if (failAt.contains(index)) {
-      throw SegmenterException(failureCode, failureMessage);
-    }
-    // The dummy mask: a real file with a few bytes, where
-    // the composite would read it.
-    await File(maskPath).writeAsBytes(const [7, 7, 7]);
-    // The scripted share for this ask (the last repeats).
-    final fraction =
-        fractions[index < fractions.length ? index : fractions.length - 1];
-    return SegmentMaskInfo(width: 720, height: 404, personFraction: fraction);
-  }
-}
-
-// A PersonCutoutService that never bakes anything real
-// (wave 73): it writes a small dummy file into [dir] and
-// answers the canned facts and frame counts — or, when
-// [failure] is set, throws it (a CutoutException or a
-// CutoutCancelled). Every ask is recorded, and
-// cancelCurrentRun calls are counted.
-class FakePersonCutoutService implements PersonCutoutService {
-  FakePersonCutoutService(this.dir, {this.failure, this.cancelSelf = false});
-
-  // The folder the dummy bakes are written into.
-  final Directory dir;
-
-  // When set, every bake throws this object instead of
-  // baking (a named refusal, or a CutoutCancelled).
-  final Object? failure;
-
-  // When true, every bake cancels its own token and then
-  // throws CutoutCancelled — the shape a bake takes when
-  // the user presses the sheet's Cancel mid-bake, so the
-  // flow's cancelled path can be exercised end to end.
-  final bool cancelSelf;
-
-  // Every video ask, in order: the source path and the
-  // settings it was baked with.
-  final List<(String, CutoutSettings)> videoAsks = [];
-
-  // Every still ask, in order: the photo path and the
-  // settings it was baked with.
-  final List<(String, CutoutSettings)> stillAsks = [];
-
-  // How many times a running stage was told to stop.
-  int cancelRunCalls = 0;
-
-  @override
-  Future<CutoutResult> cutoutVideo({
-    required String sourcePath,
-    required int sourceWidth,
-    required int sourceHeight,
-    required Duration trimStart,
-    required Duration trimEnd,
-    required CutoutSettings settings,
-    required CutoutCancelToken token,
-    required CutoutProgress onProgress,
-  }) async {
-    // Remember the ask for the test's assertions.
-    videoAsks.add((sourcePath, settings));
-    // The self-cancel, when armed (see the field).
-    if (cancelSelf) {
-      token.cancel();
-      throw const CutoutCancelled();
-    }
-    // The planted failure, when one is set.
-    if (failure != null) throw failure!;
-    // Progress completes, like a real bake's does.
-    onProgress(1, 'Done');
-    // The dummy bake: a real file with a few bytes.
-    final file = File('${dir.path}/cutout_fake_${videoAsks.length}.mp4');
-    await file.writeAsBytes(const [1, 2, 3]);
-    // The canned facts: the source's own shape and window,
-    // and counts in which every frame held the person.
-    return CutoutResult(
-      filePath: file.path,
-      width: sourceWidth,
-      height: sourceHeight,
-      duration: trimEnd - trimStart,
-      hasAudio: true,
-      framesTotal: 20,
-      framesWithPerson: 20,
-      framesKeptOriginal: 0,
-      framesFailed: 0,
-    );
-  }
-
-  @override
-  Future<CutoutStillResult> cutoutStill({
-    required String photoPath,
-    required int photoWidth,
-    required int photoHeight,
-    required CutoutSettings settings,
-    required CutoutCancelToken token,
-    required CutoutProgress onProgress,
-  }) async {
-    // Remember the ask for the test's assertions.
-    stillAsks.add((photoPath, settings));
-    // The planted failure, when one is set.
-    if (failure != null) throw failure!;
-    // Progress completes, like a real bake's does.
-    onProgress(1, 'Done');
-    // The dummy bake: a real file with a few bytes.
-    final file = File('${dir.path}/cutout_still_fake_${stillAsks.length}.png');
-    await file.writeAsBytes(const [1, 2, 3]);
-    // The canned facts: the photo's own size.
-    return CutoutStillResult(
-      filePath: file.path,
-      width: photoWidth,
-      height: photoHeight,
-    );
-  }
-
-  @override
-  void cancelCurrentRun() {
-    // Counted, so a test can prove the sheet's Cancel
-    // reached the service.
-    cancelRunCalls++;
-  }
-}
-
-// A DirectClipService that never analyses or renders
-// anything real (wave 80): its analyse answers the
-// canned [analysis] (or throws [analysisFailure]), its
-// frame grab writes a small dummy file, and its render
-// writes a small dummy file into [dir] and answers the
-// canned facts — except moments whose start stands in
-// [failStarts], which throw a named DirectClipException
-// (so a batch's failure-doesn't-kill-the-batch flow can
-// be exercised). [hangAnalyse] / [hangRender] park the
-// call until the matching cancel lands, then throw
-// DirectClipCancelled — the shape the sheet's Cancel
-// paths are tested against. Every ask is recorded.
 class FakeDirectClipService implements DirectClipService {
   FakeDirectClipService(
     this.dir, {
@@ -1117,6 +505,15 @@ class FakeDirectClipService implements DirectClipService {
   // title it was made with.
   final List<(ClipMoment, String)> renderAsks = [];
 
+  // Every render ask's brand kit, in order (wave 84):
+  // the kit the sheet handed in, or null when it handed
+  // none (no kit, or the "Use my brand" switch off).
+  final List<BrandKit?> renderBrands = [];
+
+  // Every render ask's style, in order (wave 85): the
+  // built-in style the sheet's picker stood on, or
+  // null while My Brand (or no style) stood.
+  final List<ClipStyle?> renderStyles = [];
   // How many times each cancel brake was pulled.
   int cancelListeningCalls = 0;
   int cancelRunCalls = 0;
@@ -1190,9 +587,13 @@ class FakeDirectClipService implements DirectClipService {
     required String title,
     required DirectClipToken token,
     required DirectClipProgress onProgress,
+    BrandKit? brandKit,
+    ClipStyle? style,
   }) async {
     // Remember the ask for the test's assertions.
     renderAsks.add((moment, title));
+    renderBrands.add(brandKit);
+    renderStyles.add(style);
     // The hanging render: completes only through
     // cancelCurrentRun() — every ask when [hangRender]
     // stands, or the numbered asks in [hangRenderCalls]
@@ -1347,316 +748,20 @@ const List<int> _onePixelPng = [
   0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
 
-// A PhotoSceneService that never renders anything real
-// (wave 79): its probe answers the scripted person (or
-// none), its frame grab writes a small dummy file, and
-// its render writes a small dummy file into [dir] and
-// answers the canned facts — or, when [failure] is set,
-// throws it (a SceneException or a SceneCancelled).
-// Every ask is recorded, discarded probe masks are
-// recorded, and cancelCurrentRun calls are counted.
-class FakePhotoSceneService implements PhotoSceneService {
-  FakePhotoSceneService(
-    this.dir, {
-    this.personFound = true,
-    this.probeNote,
-    this.failure,
-    this.cancelSelf = false,
-  });
-
-  // The folder the dummy grabs and renders are written into.
-  final Directory dir;
-
-  // The probe's scripted answer: whether a person stands.
-  final bool personFound;
-
-  // The probe's scripted note (the reader's words when it
-  // could not answer), or null for the plain answers.
-  final String? probeNote;
-
-  // When set, every render throws this object instead of
-  // rendering (a named refusal, or a SceneCancelled).
-  final Object? failure;
-
-  // When true, every render cancels its own token and then
-  // throws SceneCancelled — the shape a bake takes when
-  // the user presses the sheet's Cancel mid-bake.
-  final bool cancelSelf;
-
-  // Every probe ask, in order: the image path probed.
-  final List<String> probeAsks = [];
-
-  // Every frame grab ask, in order: the source path and
-  // the moment asked for.
-  final List<(String, Duration)> grabAsks = [];
-
-  // Every render ask, in order: the photo path, the
-  // settings it was baked with, and whether a person
-  // layer was handed in (a mask path stood).
-  final List<(String, SceneSettings, bool)> renderAsks = [];
-
-  // Every probe mask the sheet discarded (a null entry =
-  // a discard with no mask — a not-found probe).
-  final List<String?> discardedMasks = [];
-
-  // How many times a running stage was told to stop.
-  int cancelRunCalls = 0;
-
-  @override
-  Future<ScenePersonProbe> probePerson({
-    required String imagePath,
-    required int imageWidth,
-    required int imageHeight,
-  }) async {
-    // Remember the ask for the test's assertions.
-    probeAsks.add(imagePath);
-    // The scripted answer: a person (with a dummy mask
-    // path — the flow tests only check it was handed on),
-    // or nobody, carrying the scripted note when one was
-    // set.
-    return ScenePersonProbe(
-      found: personFound,
-      personFraction: personFound ? 0.4 : 0,
-      maskPath: personFound ? '${dir.path}/probe_mask.png' : null,
-      note: personFound ? null : probeNote,
-    );
-  }
-
-  @override
-  Future<void> discardProbe(String? maskPath) async {
-    // Recorded, so a test can prove the sheet threw an
-    // unconsumed mask away.
-    discardedMasks.add(maskPath);
-  }
-
-  @override
-  Future<String> grabFrame({
-    required String videoPath,
-    required Duration at,
-  }) async {
-    // Remember the ask for the test's assertions.
-    grabAsks.add((videoPath, at));
-    // The dummy frame: a real file holding a real 1x1
-    // PNG's bytes — the sheet's stage DECODES the grabbed
-    // frame, so junk bytes would surface as an image
-    // error in the flow tests.
-    final file = File('${dir.path}/grab_fake_${grabAsks.length}.jpg');
-    await file.writeAsBytes(_onePixelPng);
-    return file.path;
-  }
-
-  @override
-  Future<SceneResult> renderScene({
-    required String photoPath,
-    required int photoWidth,
-    required int photoHeight,
-    required int canvasWidth,
-    required int canvasHeight,
-    required Duration duration,
-    required SceneSettings settings,
-    required String? maskPath,
-    required SceneCancelToken token,
-    required SceneProgress onProgress,
-  }) async {
-    // Remember the ask for the test's assertions.
-    renderAsks.add((photoPath, settings, maskPath != null));
-    // The self-cancel, when armed (see the field).
-    if (cancelSelf) {
-      token.cancel();
-      throw const SceneCancelled();
-    }
-    // The planted failure, when one is set.
-    if (failure != null) throw failure!;
-    // Progress completes, like a real bake's does.
-    onProgress(1, 'Done');
-    // The dummy render: a real file with a few bytes.
-    final file = File('${dir.path}/scene_fake_${renderAsks.length}.mp4');
-    await file.writeAsBytes(const [1, 2, 3]);
-    // The canned facts: the asked canvas and length, the
-    // silent track a scene always carries, and layered
-    // exactly when a mask was handed in.
-    return SceneResult(
-      filePath: file.path,
-      width: canvasWidth,
-      height: canvasHeight,
-      duration: duration,
-      hasAudio: true,
-      layered: maskPath != null,
-    );
-  }
-
-  @override
-  void cancelCurrentRun() {
-    // Counted, so a test can prove the sheet's Cancel
-    // reached the service.
-    cancelRunCalls++;
-  }
-}
-
-// A PhotoToVideoService that never renders anything real: it
-// writes a small dummy file into [dir] (named from the photo,
-// like the real service names its renders) and answers the
-// canned facts. The file must be REAL — the project library's
-// lenient load drops clips whose files are gone. Every ask is
-// recorded for assertions.
-class FakePhotoToVideoService implements PhotoToVideoService {
-  FakePhotoToVideoService(this.dir);
-
-  // The folder the dummy renders are written into.
-  final Directory dir;
-
-  // Every (photoPath, length, movement) this service was asked
-  // to render, in order.
-  final List<(String, Duration, PhotoVideoMovement)> asks = [];
-
-  @override
-  Future<PhotoVideoResult> render({
-    required String photoPath,
-    required int photoWidth,
-    required int photoHeight,
-    required Duration length,
-    required PhotoVideoMovement movement,
-  }) async {
-    // Remember the ask for the test's assertions.
-    asks.add((photoPath, length, movement));
-    // The dummy render: a real file with a few bytes, named
-    // from the photo the way the real service names it.
-    final file = File(
-        '${dir.path}/${photoVideoBaseName(photoPath)}_fake.mp4');
-    await file.writeAsBytes(const [1, 2, 3]);
-    // The canned facts: the asked length, the portrait canvas
-    // at its 1080p size.
-    return PhotoVideoResult(
-      filePath: file.path,
-      canvas: CanvasPreset.portrait916,
-      width: 1080,
-      height: 1920,
-      duration: length,
-    );
-  }
-}
-
-// A LookShareService that never touches the platform: "writing"
-// a share file records the look and stores the REAL writer's
-// text under a made-up cache path, and "reading" runs the REAL
-// parser over a text the test planted under a path (or over a
-// real file the test wrote, through plantFile) — so the My Looks
-// shelves' share / bring-in flows run end to end over the actual
-// look-file format without a cache folder or a share sheet.
-class FakeLookShareService implements LookShareService {
-  FakeLookShareService({this.cachePath = '/fake-cache'});
-
-  // The folder the fake "writes" into (a path prefix only — no
-  // real file is created for a share).
-  final String cachePath;
-
-  // Every look this service was asked to write, in order.
-  final List<SavedLook> written = [];
-
-  // Path → text the read side answers from: planted by a share
-  // (under the share path) or by the test itself.
-  final Map<String, String> texts = {};
-
-  // The path the last share "wrote" (null until one happens).
-  String? lastWrittenPath;
-
-  @override
-  Future<File> writeShareFile(SavedLook look) async {
-    // Remember the ask for the test's assertions.
-    written.add(look);
-    // The share path: the cache prefix plus the look's own file
-    // name — the same name the real service writes under.
-    final path = '$cachePath/${lookFileName(look.name)}';
-    lastWrittenPath = path;
-    // The REAL writer's text, so a later read parses exactly
-    // what a receiving phone would receive.
-    texts[path] = buildLookFileJson(look);
-    return File(path);
-  }
-
-  @override
-  Future<ParsedLookFile?> readLookFile(String path) async {
-    // A planted text wins; otherwise a real file the test wrote
-    // is read from disk; anything else is unreadable → null.
-    final planted = texts[path];
-    if (planted != null) return parseLookFile(planted);
-    try {
-      return parseLookFile(await File(path).readAsString());
-    } catch (_) {
-      return null;
-    }
-  }
-}
-
-// A PhotoEditShareService that never touches the platform
-// (wave 38): "writing" a share file records the ask and stores
-// the REAL writer's text under a made-up cache path, and
-// "reading" runs the REAL parser over a text the test planted
-// under a path (or over a real file the test wrote) — so the
-// photo editor's Edit file flows run end to end over the actual
-// edit-file format without a cache folder or a share sheet.
-// The FakeLookShareService twin, for the whole photo edit.
-class FakePhotoEditShareService implements PhotoEditShareService {
-  FakePhotoEditShareService({this.cachePath = '/fake-cache'});
-
-  // The folder the fake "writes" into (a path prefix only — no
-  // real file is created for a share).
-  final String cachePath;
-
-  // Every (name, edit) this service was asked to write, in order.
-  final List<(String, PhotoEdit)> written = [];
-
-  // Path → text the read side answers from: planted by a share
-  // (under the share path) or by the test itself.
-  final Map<String, String> texts = {};
-
-  // The path the last share "wrote" (null until one happens).
-  String? lastWrittenPath;
-
-  @override
-  Future<File> writeShareFile(String name, PhotoEdit edit) async {
-    // Remember the ask for the test's assertions.
-    written.add((name, edit));
-    // The share path: the cache prefix plus the edit's own file
-    // name — the same name the real service writes under.
-    final path = '$cachePath/${photoEditFileName(name)}';
-    lastWrittenPath = path;
-    // The REAL writer's text, so a later read parses exactly
-    // what a receiving phone would receive.
-    texts[path] = buildPhotoEditFileJson(name, edit);
-    return File(path);
-  }
-
-  @override
-  Future<ParsedPhotoEditFile?> readPhotoEditFile(String path) async {
-    // A planted text wins; otherwise a real file the test wrote
-    // is read from disk; anything else is unreadable → null.
-    final planted = texts[path];
-    if (planted != null) return parsePhotoEditFile(planted);
-    try {
-      return parsePhotoEditFile(await File(path).readAsString());
-    } catch (_) {
-      return null;
-    }
-  }
-}
-
-// The canned Clipper facts a FakeClipperSource fetch answers
-// with (unless the test plants its own): a 12:34 stream
-// whose one quality is a single-file 1280×720 MP4 of about
-// 10 MB (wave 66's option shape over wave 63's facts). The
-// thumbnail URL is deliberately unroutable (example.invalid)
-// so widget tests exercise the card's picture fallback and
-// no test ever touches the network.
+// The canned facts the fake source answers a fetch
+// with (wave 85: these helpers used to live in the
+// deleted editor screen's file, where the shell's
+// tests first needed them; fakes.dart is their home
+// now): one 720p MP4 option, a 12:34 video on a fake
+// channel.
 ClipperVideoInfo fakeClipperInfo(String videoId) {
   return ClipperVideoInfo(
     videoId: videoId,
     title: 'Fake Stream Title',
     author: 'Fake Channel',
     duration: const Duration(minutes: 12, seconds: 34),
-    thumbnailUrl: 'https://example.invalid/thumb.jpg',
+    thumbnailUrl: '',
     options: const [
-      // The one quality: a muxed (single-file) 720p MP4.
       ClipperQualityOption(
         width: 1280,
         height: 720,
@@ -1668,7 +773,7 @@ ClipperVideoInfo fakeClipperInfo(String videoId) {
           height: 720,
           sizeBytes: 10 * 1024 * 1024,
           container: 'mp4',
-          videoCodec: 'avc1.64001f',
+          videoCodec: 'avc1.640028',
           audioCodec: 'mp4a.40.2',
         ),
       ),
@@ -1676,22 +781,18 @@ ClipperVideoInfo fakeClipperInfo(String videoId) {
   );
 }
 
-// The wave-66 canned facts: a fetch offering THREE
-// qualities — a 1080p MP4 PAIR (a 190 MB picture part and
-// a 10 MB sound part, 200 MB in all), a 720p single-file
-// MP4 of 45 MB, and a 360p single-file WebM of 12 MB — so
-// the picker's rows, the default (the tallest), the
-// retargeting and the pair's merge phase can all be
-// exercised without the network.
+// The wave-66 quality facts: three options — a 1080p
+// pair (picture + sound parts, MP4, about 200 MB in
+// all), a 720p MP4 file (about 45 MB) and a 360p WebM
+// file (about 12 MB), tallest first.
 ClipperVideoInfo fakeClipperQualityInfo(String videoId) {
   return ClipperVideoInfo(
     videoId: videoId,
     title: 'Fake Stream Title',
     author: 'Fake Channel',
     duration: const Duration(minutes: 12, seconds: 34),
-    thumbnailUrl: 'https://example.invalid/thumb.jpg',
+    thumbnailUrl: '',
     options: const [
-      // 1080p: an MP4 pair (picture-only AVC + AAC sound).
       ClipperQualityOption(
         width: 1920,
         height: 1080,
@@ -1703,21 +804,18 @@ ClipperVideoInfo fakeClipperQualityInfo(String videoId) {
           height: 1080,
           sizeBytes: 190 * 1024 * 1024,
           container: 'mp4',
-          videoCodec: 'avc1.640028',
-          bitrateBps: 2500000,
+          videoCodec: 'avc1.640032',
         ),
         audioPart: ClipperStreamCandidate(
           kind: ClipperStreamKind.audioOnly,
           width: 0,
           height: 0,
           sizeBytes: 10 * 1024 * 1024,
-          container: 'mp4',
+          container: 'm4a',
           audioCodec: 'mp4a.40.2',
-          bitrateBps: 128000,
           isDefaultAudio: true,
         ),
       ),
-      // 720p: a single-file MP4.
       ClipperQualityOption(
         width: 1280,
         height: 720,
@@ -1729,11 +827,10 @@ ClipperVideoInfo fakeClipperQualityInfo(String videoId) {
           height: 720,
           sizeBytes: 45 * 1024 * 1024,
           container: 'mp4',
-          videoCodec: 'avc1.64001f',
+          videoCodec: 'avc1.640028',
           audioCodec: 'mp4a.40.2',
         ),
       ),
-      // 360p: a single-file WebM.
       ClipperQualityOption(
         width: 640,
         height: 360,
@@ -1745,7 +842,7 @@ ClipperVideoInfo fakeClipperQualityInfo(String videoId) {
           height: 360,
           sizeBytes: 12 * 1024 * 1024,
           container: 'webm',
-          videoCodec: 'vp09.00.31.08',
+          videoCodec: 'vp09.00.10.08',
           audioCodec: 'opus',
         ),
       ),
@@ -1753,16 +850,6 @@ ClipperVideoInfo fakeClipperQualityInfo(String videoId) {
   );
 }
 
-// A ClipperSource that never touches the network (wave 63):
-// fetchInfo answers the canned facts (or throws the planted
-// failure), and startDownload hands back a
-// FakeClipperDownload that writes a real dummy file into
-// [dir] — real, because the project library drops clips
-// whose files are gone (the photo-to-video fake's lesson).
-// Wave 66: the download takes the picked quality option,
-// and a pair option runs the pair's course — part files
-// written, the merging stage, parts removed — so the
-// screen's pair flow is exercised end to end.
 class FakeClipperSource implements ClipperSource {
   FakeClipperSource(this.dir);
 
@@ -2103,77 +1190,6 @@ class FakeSfxService implements SfxService {
   }
 }
 
-// An AnimatedStickerService that never renders (wave 78):
-// ensureRendered records the spec it was asked for and
-// writes a small dummy file under the spec's cache name
-// (the real service's cache shape), and copyForProject
-// copies it into a placed subfolder under a placed name —
-// so the sticker studio's compose → place flow runs in a
-// widget test with no drawing and no encode. A planted
-// [failure] makes every call throw an
-// AnimatedStickerException with that message instead, so
-// the sheet's real-reason line can be exercised.
-class FakeAnimatedStickerService implements AnimatedStickerService {
-  FakeAnimatedStickerService(this.dir, {this.failure});
-
-  // The folder the dummy renders and placed copies land in.
-  final Directory dir;
-
-  // When set, every call throws an AnimatedStickerException
-  // with this message instead of working (a named failure).
-  final String? failure;
-
-  // Every spec this service was asked to render, in order.
-  final List<AnimatedStickerSpec> renderAsks = [];
-
-  // Every source path this service was asked to copy for a
-  // project, in order.
-  final List<String> copyAsks = [];
-
-  @override
-  Future<String> ensureRendered(AnimatedStickerSpec spec) async {
-    // Remember the ask for the test's assertions.
-    renderAsks.add(spec);
-    // The planted failure, when one is set.
-    if (failure != null) throw AnimatedStickerException(failure!);
-    // The dummy render: a real file with a few bytes, under
-    // the spec's cache name, like the real service's cache.
-    // Written synchronously on purpose: widget tests run in
-    // a fake-async zone where real file IO never lands
-    // between pumps, so an awaited write would hang the
-    // sheet's flows (the FakeSfxService rule).
-    final folder = Directory(dir.path)..createSync(recursive: true);
-    final file = File('${folder.path}/${spec.cacheKey}.apng');
-    file.writeAsBytesSync(const [1, 2, 3]);
-    return file.path;
-  }
-
-  @override
-  Future<String> copyForProject(String sourcePath) async {
-    // Remember the ask for the test's assertions.
-    copyAsks.add(sourcePath);
-    // The planted failure, when one is set.
-    if (failure != null) throw AnimatedStickerException(failure!);
-    // The placed copy: the source's bytes under a placed
-    // name in a placed subfolder — a different file from the
-    // library's, like the real service's copies. Synchronous
-    // for the fake-async reason given in ensureRendered.
-    final placedDir = Directory('${dir.path}/placed');
-    placedDir.createSync(recursive: true);
-    final copy = File(
-        '${placedDir.path}/placed_fake_${copyAsks.length}_'
-        '${sourcePath.split('/').last}');
-    File(sourcePath).copySync(copy.path);
-    return copy.path;
-  }
-}
-
-// A MySoundsStore kept in memory (wave 70): the shelf is a
-// plain list the test seeds and inspects; add() answers a
-// stored path under [dir] and writes a real dummy file
-// there (the real shelf's copies are real files, and the
-// sheet's add flow copies FROM the stored path), and
-// remove() drops the entry. Every call is recorded.
 class FakeMySoundsStore implements MySoundsStore {
   FakeMySoundsStore(this.dir, {List<MySoundEntry>? seed})
       : entries = [...?seed];
@@ -2276,113 +1292,5 @@ class FakeSfxPreviewPlayer implements SfxPreviewPlayer {
   void dispose() {
     disposed = true;
     _playing.value = null;
-  }
-}
-
-// A Teleprompter camera that never touches a phone
-// (wave 72): open() stands it up (or throws the planted
-// [openError], so the unavailable flow runs), the preview
-// is a stand-in panel in a camera's colours — a dusk
-// gradient with the reader's silhouette — and
-// stopRecording() answers [recordedPath] without a file
-// ever being written. Every call is recorded, so a test
-// can prove the screen's flow drove the seam in order.
-class FakePrompterCamera implements PrompterCamera {
-  FakePrompterCamera({
-    this.openError,
-    this.recordedPath = '/fake/prompter/recording-1.mp4',
-    this.flipStands = true,
-  });
-
-  // When set, open() throws this instead of standing up
-  // (the seam's named-reason shape).
-  final PrompterCameraException? openError;
-
-  // The path stopRecording() answers.
-  final String recordedPath;
-
-  // Whether a second camera stands the other way
-  // (canFlip's answer).
-  final bool flipStands;
-
-  // True once open() has stood the camera up.
-  bool opened = false;
-
-  // True while a recording is in flight.
-  bool recording = false;
-
-  // True once close() has let the camera go.
-  bool closed = false;
-
-  // How many times flip() was called.
-  int flipCalls = 0;
-
-  // How many recordings were started, in total.
-  int startCalls = 0;
-
-  @override
-  Future<void> open() async {
-    // The planted failure, when one is set.
-    final failure = openError;
-    if (failure != null) throw failure;
-    opened = true;
-  }
-
-  @override
-  Widget buildPreview() {
-    // The stand-in preview: a dusk-gradient panel with
-    // the reader's silhouette standing centre — in a
-    // capture it reads as a camera waiting for its
-    // reader, and it never pretends to be a real frame.
-    return const DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [Color(0xFF33506E), Color(0xFF0D1420)],
-        ),
-      ),
-      child: Center(
-        child: Icon(
-          // Sized to stand inside the preview's own box
-          // (the screen scales the box to cover its view;
-          // an icon wider than the box would paint outside
-          // it and clip to a sliver — the wave-72 capture
-          // caught exactly that at size 150).
-          Icons.person,
-          size: 40,
-          color: Color(0x3DFFFFFF),
-        ),
-      ),
-    );
-  }
-
-  @override
-  double get aspectRatio => 9 / 16;
-
-  @override
-  bool get canFlip => flipStands;
-
-  @override
-  Future<void> flip() async {
-    flipCalls++;
-  }
-
-  @override
-  Future<void> startRecording() async {
-    startCalls++;
-    recording = true;
-  }
-
-  @override
-  Future<String> stopRecording() async {
-    recording = false;
-    return recordedPath;
-  }
-
-  @override
-  Future<void> close() async {
-    closed = true;
-    opened = false;
   }
 }
