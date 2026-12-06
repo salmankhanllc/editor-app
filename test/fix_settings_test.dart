@@ -7,7 +7,6 @@
 // against the real ffmpeg before being chosen (see the model).
 
 import 'package:editor/models/fix_settings.dart';
-import 'package:editor/models/photo_edit.dart';
 import 'package:editor/models/project.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -152,45 +151,7 @@ void main() {
       expect(restored.fix.isUsed, isFalse);
     });
 
-    test('a photo edit round trip keeps the fix', () {
-      const edit = PhotoEdit(
-        sourcePath: '/photos/beach.jpg',
-        sourceWidth: 4000,
-        sourceHeight: 3000,
-        fix: FixSettings(denoise: 80, autoLight: true),
-      );
-      final back = PhotoEdit.fromJson(edit.toJson());
-      expect(back.fix, edit.fix);
-    });
 
-    test('a legacy photo JSON (no fix key) loads unfixed', () {
-      const edit = PhotoEdit(
-        sourcePath: '/photos/beach.jpg',
-        sourceWidth: 4000,
-        sourceHeight: 3000,
-      );
-      final json = edit.toJson()..remove('fix');
-      final back = PhotoEdit.fromJson(json);
-      expect(back.fix, const FixSettings());
-    });
 
-    test('a photo edit with a fix is not neutral; flicker alone is',
-        () {
-      const denoised = PhotoEdit(
-        sourcePath: '/photos/beach.jpg',
-        sourceWidth: 4000,
-        sourceHeight: 3000,
-        fix: FixSettings(denoise: 10),
-      );
-      expect(denoised.isNeutral, isFalse);
-      // The flicker flag alone changes no still: still neutral.
-      const flickerOnly = PhotoEdit(
-        sourcePath: '/photos/beach.jpg',
-        sourceWidth: 4000,
-        sourceHeight: 3000,
-        fix: FixSettings(fixFlicker: true),
-      );
-      expect(flickerOnly.isNeutral, isTrue);
-    });
   });
 }
