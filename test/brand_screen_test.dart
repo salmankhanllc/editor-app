@@ -167,6 +167,14 @@ void main() {
       100,
       scrollable: brandScrollable(),
     );
+    // Fully into view before the tap (wave 84: the Brand
+    // colours and Default music sections lengthened the
+    // screen, so the scroll now lands with the button at
+    // the edge — the style rows' ensureVisible pattern).
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('brand-set-logo')),
+    );
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('brand-set-logo')));
     await tester.pumpAndSettle();
     expect(logoStore.imports, [('/picked/logo.png', 'logo.png')]);
@@ -231,28 +239,26 @@ void main() {
     expect(find.text('My Brand'), findsNothing);
   });
 
-  testWidgets('the Me tab carries the My Brand row', (tester) async {
-    // The real app over an in-memory store, with fake media
-    // services (the app shell tests' pump).
+  testWidgets('the My Brand tab opens the Brand screen',
+      (tester) async {
+    // The real app over an in-memory store (the app shell
+    // tests' pump).
     await tester.pumpWidget(EditorApp(
       keyValueStore: MemoryKeyValueStore(),
-      thumbnailService: FakeThumbnailService(),
-      filterPreviewService: FakeFilterPreviewService(),
     ));
     await tester.pumpAndSettle();
 
-    // To the Me tab, by its navigation label.
-    final meTab = find.descendant(
+    // To the My Brand tab, by its navigation label (wave
+    // 85: My Brand is a tab of its own now, no longer a
+    // row on a Me tab).
+    final brandTab = find.descendant(
       of: find.byType(NavigationBar),
-      matching: find.text('Me'),
+      matching: find.text('My Brand'),
     );
-    await tester.tap(meTab);
+    await tester.tap(brandTab);
     await tester.pumpAndSettle();
 
-    // The row is there; tapping it opens the Brand screen.
-    expect(find.byKey(const ValueKey('me-my-brand')), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('me-my-brand')));
-    await tester.pumpAndSettle();
+    // The Brand screen stands as the tab itself.
     expect(find.byType(BrandScreen), findsOneWidget);
     expect(find.text('Colours'), findsOneWidget);
   });
