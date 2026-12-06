@@ -106,6 +106,14 @@ class DirectClipSession {
   /// the analysis was made in.
   final String languageTag;
 
+  /// The Make Clips style the visit stands on (wave
+  /// 85): a built-in style's id, the brand id when the
+  /// clips wear the user's kit, or null — a session
+  /// saved before styles existed, which the sheet
+  /// reads as its own default standing (the kit when
+  /// one stands, Classic otherwise).
+  final String? styleId;
+
   /// The analysis the list stands on.
   final DirectClipAnalysis analysis;
 
@@ -130,6 +138,7 @@ class DirectClipSession {
     required this.sourceWidth,
     required this.sourceHeight,
     required this.languageTag,
+    this.styleId,
     required this.analysis,
     required this.count,
     required this.tickedStartsMs,
@@ -144,6 +153,7 @@ class DirectClipSession {
         'sourceWidth': sourceWidth,
         'sourceHeight': sourceHeight,
         'languageTag': languageTag,
+        'styleId': styleId,
         'count': count,
         'tickedStartsMs': tickedStartsMs.toList(),
         'titles': {
@@ -171,6 +181,10 @@ class DirectClipSession {
       sourceWidth: (json['sourceWidth'] as num?)?.toInt() ?? 0,
       sourceHeight: (json['sourceHeight'] as num?)?.toInt() ?? 0,
       languageTag: json['languageTag'] as String? ?? 'en',
+      // A session saved before styles existed has no
+      // style id: null, which the sheet reads as its
+      // default standing (see the field's note).
+      styleId: json['styleId'] as String?,
       count: (json['count'] as num?)?.toInt() ?? 3,
       tickedStartsMs: {
         for (final value in (json['tickedStartsMs'] as List?) ?? const [])
