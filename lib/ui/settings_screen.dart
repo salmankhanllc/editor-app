@@ -52,11 +52,11 @@ import 'package:material_ui/material_ui.dart';
 import '../account/account_store.dart';
 import '../account/data_export.dart';
 import '../settings/editor_defaults.dart';
-import '../settings/tool_line.dart';
 import '../storage/brand_store.dart';
 import '../storage/cache_store.dart';
 import '../storage/logo_store.dart';
 import '../storage/media_saver.dart';
+import '../storage/my_sounds_store.dart';
 import '../storage/project_library.dart';
 import '../updates/update_manifest.dart';
 import '../updates/update_service.dart';
@@ -65,7 +65,6 @@ import 'app_theme.dart';
 import 'design_widgets.dart';
 import 'help_center_screen.dart';
 import 'legal_screen.dart';
-import 'tool_line_screen.dart';
 import 'updates_screen.dart';
 import 'whats_new_screen.dart';
 
@@ -91,12 +90,6 @@ class SettingsScreen extends StatefulWidget {
   // section. Defaults to the real cache folder.
   final CacheStore cacheStore;
 
-  // The LIVE auto-save switch (see settings/editor_defaults.dart):
-  // the Editing defaults toggle flips this as well as persisting
-  // the choice, so the very next project change obeys it. Null =
-  // no live wiring (the persisted choice still applies next start).
-  final AutoSaveSwitch? autoSaveSwitch;
-
   // Called with the new accent colour (ARGB) when the user picks
   // one, so the app root can rebuild its theme at once. Null = the
   // pick is only persisted (it then applies at the next start).
@@ -118,13 +111,12 @@ class SettingsScreen extends StatefulWidget {
   // app-storage importer (the Brand screen's own default).
   final LogoStore? logoStore;
 
-  // The tool-line store, for the Editing defaults section's
-  // Tool line row (wave 41). The app's two Settings doors (the
-  // shell and the editor) both pass one over the shared string
-  // store; null = no store wired here, and the row is simply
-  // absent (a Settings screen without one must never invent a
-  // store over the wrong strings — the brandStore habit).
-  final ToolLineStore? toolLineStore;
+  // The My Sounds shelf the My Brand screen's default music
+  // pick reads (wave 84). Both Settings doors pass the app's
+  // own shelf; null = the Brand screen shows the kit's track
+  // without a pick (a Settings screen must never invent a
+  // shelf over the wrong strings — the brandStore habit).
+  final MySoundsStore? mySoundsStore;
 
   const SettingsScreen({
     super.key,
@@ -132,12 +124,11 @@ class SettingsScreen extends StatefulWidget {
     required this.defaultsStore,
     this.projectLibrary,
     this.cacheStore = const CacheStore(),
-    this.autoSaveSwitch,
     this.onAccentChanged,
     this.manifestLoader,
     this.brandStore,
     this.logoStore,
-    this.toolLineStore,
+    this.mySoundsStore,
   });
 
   @override
@@ -237,8 +228,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     });
   }
 
-  // Reads the saved defaults for the Editing defaults + Appearance
-  // sections.
+  // Reads the saved defaults for the Appearance section.
   Future<void> _loadDefaults() async {
     // Ask the store (fallbacks come back for anything unsaved).
     final defaults = await widget.defaultsStore.load();
@@ -477,21 +467,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // Saves a changed standing choice. The tap updates the sections
   // at once; the save runs behind it (there is no Save button to
   // forget — one tap applies, like the editor's own panels). The
-  // accent and the auto-save also take effect LIVE: the accent
-  // calls back into the app root to rebuild the theme, and the
-  // auto-save flips the shared switch the save wiring checks.
+  // accent also takes effect LIVE: it calls back into the app
+  // root to rebuild the theme.
   void _changeDefaults(EditorDefaults next) {
-    // Whether the two live-applied choices actually changed.
+    // Whether the live-applied choice actually changed.
     final accentChanged = next.accentArgb != _defaults.accentArgb;
-    final autoSaveChanged = next.autoSave != _defaults.autoSave;
     setState(() => _defaults = next);
     unawaited(widget.defaultsStore.save(next));
     // Re-theme the whole app with the new seed colour.
     if (accentChanged) widget.onAccentChanged?.call(next.accentArgb);
-    // Gate the very next project save on the new switch position.
-    if (autoSaveChanged && widget.autoSaveSwitch != null) {
-      widget.autoSaveSwitch!.enabled = next.autoSave;
-    }
   }
 
   // Asks, then clears the thumbnail cache: the dialog's text is
@@ -571,23 +555,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
           const SizedBox(height: 24),
-          // ---- 2. Editing defaults ----
-          _sectionHeader('Editing defaults'),
-          PanelCard(child: _buildDefaultsSection()),
-          const SizedBox(height: 24),
-          // ---- 3. Appearance ----
+          // ---- 2. Appearance ----
           _sectionHeader('Appearance'),
           PanelCard(child: _buildAppearanceSection()),
           const SizedBox(height: 24),
-          // ---- 4. Storage ----
+          // ---- 3. Storage ----
           _sectionHeader('Storage'),
           PanelCard(child: _buildStorageSection()),
           const SizedBox(height: 24),
-          // ---- 5. Help & support ----
+          // ---- 4. Help & support ----
           _sectionHeader('Help & support'),
           PanelCard(child: _buildHelpSection()),
           const SizedBox(height: 24),
-          // ---- 6. About & legal ----
+          // ---- 5. About & legal ----
           _sectionHeader('About & legal'),
           PanelCard(child: _buildAboutSection()),
         ],
@@ -863,60 +843,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  // The Editing defaults section: the auto-save switch, and
-  // the Tool line row under it (wave 41). The size and quality
-  // choices used to sit here too, as segmented buttons — they
-  // were removed (owner's call, 2026-11-29) because the
-  // editor's own Size / Quality tools already own those
-  // choices, per project, and Settings repeating them only
-  // confused people. The stored defaults still seed every new
-  // project exactly as before; this section just no longer
-  // edits their size/quality half.
-  Widget _buildDefaultsSection() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        // Auto-save: the switch that gates the project store. Off
-        // means no resume copy is written — the editor keeps
-        // working either way, it just starts fresh next time.
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text(
-            'Auto-save project',
-            style: TextStyle(fontSize: 16),
-          ),
-          subtitle: const Text(
-            'Keep a copy of your work so the app can pick up '
-            'where you left off.',
-            style: TextStyle(fontSize: 14),
-          ),
-          value: _defaults.autoSave,
-          onChanged: (on) =>
-              _changeDefaults(_defaults.copyWith(autoSave: on)),
-        ),
-        // Tool line: which tools stand in the video editor's
-        // bottom line, and their order — arranged on its own
-        // page (wave 41). Shown only when a store was wired
-        // into this screen (both of the app's Settings doors
-        // pass one — see the field's note).
-        if (widget.toolLineStore != null)
-          SettingsRow(
-            // A key so tests can address the row directly.
-            key: const ValueKey<String>('settings-tool-line'),
-            icon: Icons.build_outlined,
-            title: 'Tool line',
-            subtitle: 'Choose the editor\'s bottom tools and their order',
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) =>
-                    ToolLineScreen(toolLineStore: widget.toolLineStore!),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-
   // The Appearance section: the accent colour as a row of swatches.
   // The whole theme grows from this one seed colour, so the pick
   // re-themes the app the moment it lands (see _changeDefaults).
@@ -1177,6 +1103,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 builder: (_) => BrandScreen(
                   brandStore: widget.brandStore!,
                   logoStore: widget.logoStore,
+                  mySoundsStore: widget.mySoundsStore,
                 ),
               ),
             ),
