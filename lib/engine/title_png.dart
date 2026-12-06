@@ -63,6 +63,12 @@ class TitlePngRenderer {
     required int exportWidth,
     String? outputPath,
     double scale = 1.0,
+    // The My Brand accent (wave 84): when the kit names one,
+    // a CLIPPER title wears it in place of the standing accent
+    // yellow (its border and its shouted words). Null — every
+    // caller that does not pass it — draws the yellow exactly
+    // as always. Other styles never read it.
+    int? clipperAccentArgb,
   }) async {
     // The width this render actually draws at: the export width
     // scaled (at least one pixel, so a tiny scale on a small
@@ -81,6 +87,7 @@ class TitlePngRenderer {
         settings: settings,
         exportWidth: exportWidth,
         outputPath: outputPath,
+        accentArgb: clipperAccentArgb,
       );
     }
     // A BENT title (TitleSettings.bend != 0) is drawn letter by
@@ -374,7 +381,14 @@ class TitlePngRenderer {
     required TitleSettings settings,
     required int exportWidth,
     String? outputPath,
+    // The My Brand accent (wave 84), handed down from
+    // [render]: the colour the border and the shouted words
+    // wear. Null wears the standing accent yellow.
+    int? accentArgb,
   }) async {
+    // The accent in force for this drawing: the kit's, when
+    // one was handed in, else the standing yellow.
+    final accent = Color(accentArgb ?? clipperAccentArgb);
     // The font size: the size choice as a share of the export
     // width, exactly as render() computes it.
     final fontSize = exportWidth * settings.size.widthFraction;
@@ -423,7 +437,7 @@ class TitlePngRenderer {
                   text: typedWords[i].toUpperCase(),
                   style: clipperWordIsAccent(typedWords[i])
                       ? baseStyle.copyWith(
-                          color: const Color(clipperAccentArgb),
+                          color: accent,
                         )
                       : null,
                 ),
@@ -486,7 +500,7 @@ class TitlePngRenderer {
       Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = borderWidth
-        ..color = const Color(clipperAccentArgb),
+        ..color = accent,
     );
     // The words themselves, centred in the box.
     painter.paint(canvas, Offset(boxX + padX, padY));
@@ -526,6 +540,11 @@ class TitlePngRenderer {
     required int exportWidth,
     int highlightWord = -1,
     String? outputPath,
+    // The My Brand accent (wave 84): when the kit names one,
+    // the highlighted word wears it in place of the standing
+    // accent yellow. Null — every caller that does not pass
+    // it — draws the yellow exactly as always.
+    int? highlightArgb,
   }) async {
     // The words as drawn: the line uppercased, then split —
     // the style's own case rule, like the Clipper heading's.
@@ -593,7 +612,7 @@ class TitlePngRenderer {
                 style: TextStyle(
                   color: Color(
                     i == highlightWord
-                        ? clipperAccentArgb
+                        ? (highlightArgb ?? clipperAccentArgb)
                         : 0xFFFFFFFF,
                   ),
                 ),
