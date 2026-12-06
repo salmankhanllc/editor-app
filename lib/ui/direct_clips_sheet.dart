@@ -61,7 +61,9 @@ import '../engine/caption_recognizer.dart';
 import '../engine/direct_clip_moments.dart';
 import '../engine/direct_clip_service.dart';
 import '../engine/direct_clip_session.dart';
+import '../models/clip_style.dart';
 import '../models/direct_clip.dart';
+import '../storage/brand_store.dart';
 
 /// The Make Clips sheet. See the header for what is
 /// handed in and how the two homes differ.
@@ -76,8 +78,10 @@ class DirectClipsSheet extends StatefulWidget {
     required this.introText,
     required this.service,
     this.sessionStore,
+    this.brandKit,
     this.onClipMade,
     required this.useLabel,
+    this.usedLabel = 'Added',
     required this.onUseClip,
     required this.closeOnUse,
   });
@@ -117,6 +121,16 @@ class DirectClipsSheet extends StatefulWidget {
   /// real homes hand in the app-files store.
   final DirectClipSessionStore? sessionStore;
 
+  /// The user's My Brand kit (wave 84), when the home
+  /// hands one in: the sheet's Style picker offers it
+  /// as the "My Brand" choice (only while the kit
+  /// holds something a clip can wear — a logo, an
+  /// accent colour, a default track), standing picked,
+  /// and each render is handed the kit while it stands
+  /// picked. Null = no kit: no such choice, plain
+  /// styles only, exactly as before.
+  final BrandKit? brandKit;
+
   /// Told about every clip the moment it lands (wave
   /// 82): the editor home lands each finished clip in
   /// the timeline THERE AND THEN, so a clip made before
@@ -129,6 +143,11 @@ class DirectClipsSheet extends StatefulWidget {
   /// The words on a finished clip's button, in this
   /// home ('Open in editor' / 'Add to project').
   final String useLabel;
+
+  /// The words a used clip's button wears (wave 85):
+  /// 'Added' in the editor home's language; the
+  /// clipper home passes 'Saved', for its Gallery save.
+  final String usedLabel;
 
   /// Runs when a finished clip's button is tapped: the
   /// caller's hand for the made clip (the shell starts
@@ -157,6 +176,20 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
   // sheet's picker, starting at English (the caption
   // seam's own default).
   CaptionLanguage _language = CaptionLanguage.english;
+
+  // The style this visit's clips are made in (wave
+  // 85): a built-in style's id, or ClipStyle.brandId
+  // while the clips wear the user's My Brand kit. The
+  // standing starts at My Brand when a kit with
+  // something wearable was handed in (wave 84's
+  // switch-ON default, kept), Classic otherwise; a
+  // restored session's saved choice replaces it (see
+  // _restoreSession). Set in initState.
+  late String _styleId;
+
+  // Whether the batch wears the user's kit: the
+  // style standing on the brand choice.
+  bool get _useBrand => _styleId == ClipStyle.brandId;
 
   // True while an analysis is listening.
   bool _analysing = false;
@@ -259,6 +292,12 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
   @override
   void initState() {
     super.initState();
+    // The style's first standing (wave 85): My Brand
+    // while a wearable kit was handed in, Classic
+    // otherwise. A restored session may replace it.
+    _styleId = (widget.brandKit?.hasWearableBrand ?? false)
+        ? ClipStyle.brandId
+        : ClipStyle.classic.id;
     // Wave 82: restore whatever a previous visit over
     // this same video left in the store (see the file
     // header). Fire and forget: the sheet stands at
@@ -296,6 +335,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       sourceWidth: widget.sourceWidth,
       sourceHeight: widget.sourceHeight,
       languageTag: _language.tag,
+      styleId: _styleId,
       analysis: analysis,
       count: _count,
       tickedStartsMs: {
@@ -367,6 +407,20 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
         (language) => language.tag == session.languageTag,
         orElse: () => CaptionLanguage.english,
       );
+      // The visit's style comes back (wave 85): the
+      // saved choice stands again when it still can —
+      // a built-in by its id, or My Brand while a
+      // wearable kit stands in THIS visit too. A saved
+      // choice that can no longer stand (the kit is
+      // gone, the id unknown) leaves the opening
+      // standing untouched.
+      final savedStyle = session.styleId;
+      if (savedStyle == ClipStyle.brandId &&
+          (widget.brandKit?.hasWearableBrand ?? false)) {
+        _styleId = ClipStyle.brandId;
+      } else if (ClipStyle.byId(savedStyle) != null) {
+        _styleId = savedStyle!;
+      }
       _analysis = session.analysis;
       _count = session.count;
       _standList();
@@ -679,6 +733,14 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
           moment: moment,
           title: title,
           token: token,
+          // The My Brand kit (wave 84), while the
+          // sheet's Style picker stands on My Brand:
+          // the clip wears the kit's logo, accent and
+          // default track. Any other style (or no kit
+          // handed in): null, and the picked style's
+          // own knobs ride the render instead (wave 85).
+          brandKit: _useBrand ? widget.brandKit : null,
+          style: ClipStyle.byId(_styleId),
           onProgress: (fraction, stage) {
             // The step log hears each new stage as it
             // starts (wave 82): the log's last line is
@@ -789,8 +851,18 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
   // A finished clip's button: the caller's hand runs;
   // then this home either closes onto the clip (the
   // PlayCut door) or marks the row used (the editor).
+  // A hand that FAILS (wave 85: the home's Gallery
+  // save can refuse) names its real reason on the
+  // message line and the row stays unused — a clip is
+  // never marked used for a thing that did not happen.
   Future<void> _use(MadeClip made) async {
-    await widget.onUseClip(made);
+    try {
+      await widget.onUseClip(made);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _message = 'That clip was not saved: $e');
+      return;
+    }
     if (!mounted) return;
     if (widget.closeOnUse) {
       // The used mark is written down before the sheet
@@ -803,6 +875,59 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       setState(() => _used.add(made.filePath));
       _persistSession();
     }
+  }
+
+  // What the My Brand style promises, in the kit's
+  // own pieces (wave 84): only the pieces the kit
+  // actually holds are named — a kit with no logo does
+  // not promise one.
+  String _brandPartsLine() {
+    // The kit the home handed in (the row only stands
+    // while one with wearable pieces does).
+    final kit = widget.brandKit!;
+    // The pieces, in the order the clip wears them.
+    final parts = <String>[
+      if (kit.logoPath != null) 'your logo',
+      if (kit.accent != null) 'your accent colour',
+      if (kit.musicPath != null) 'your music',
+    ];
+    return 'Clips are made wearing ${parts.join(', ')} '
+        'from My Brand. Pick another style to make '
+        'them plain this time.';
+  }
+
+  // One Style picker row (wave 85): the style's name
+  // and its one-line blurb, a radio mark showing the
+  // standing choice. Tapping picks it and writes the
+  // visit down (the choice is a session choice, like
+  // the ticks). While a batch is making, the rows
+  // sleep — a style is chosen before making, never
+  // during.
+  Widget _styleRow({
+    required String id,
+    required String name,
+    required String blurb,
+  }) {
+    // The standing choice wears the filled mark.
+    final picked = _styleId == id;
+    return ListTile(
+      key: ValueKey<String>('direct-clips-style-$id'),
+      contentPadding: EdgeInsets.zero,
+      leading: Icon(
+        picked
+            ? Icons.radio_button_checked
+            : Icons.radio_button_unchecked,
+      ),
+      title: Text(name),
+      subtitle: Text(blurb),
+      selected: picked,
+      onTap: _making
+          ? null
+          : () {
+              setState(() => _styleId = id);
+              _persistSession();
+            },
+    );
   }
 
   // ---- building ---------------------------------------
@@ -858,6 +983,36 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 ),
                 const SizedBox(height: 12),
               ],
+              // The Style picker (wave 85): the look
+              // this batch's clips are made in — a
+              // built-in style, or My Brand while a kit
+              // with something wearable stands (the
+              // kit's own choice, standing picked at
+              // the open, exactly as wave 84's switch
+              // stood ON). Picking is all that happens
+              // here: the render reads the choice when
+              // Make is tapped, and the choice is
+              // written into the session like every
+              // other choice on this sheet.
+              const Text(
+                'Style',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 6),
+              for (final style in ClipStyle.builtIns)
+                _styleRow(
+                  id: style.id,
+                  name: style.name,
+                  blurb: style.blurb,
+                ),
+              if (widget.brandKit != null &&
+                  widget.brandKit!.hasWearableBrand)
+                _styleRow(
+                  id: ClipStyle.brandId,
+                  name: 'My Brand',
+                  blurb: _brandPartsLine(),
+                ),
+              const SizedBox(height: 8),
               // The language the listener is asked for:
               // exactly this language (the caption seam's
               // honest-language rule), so a video in
@@ -1312,7 +1467,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
           FilledButton.tonal(
             key: ValueKey<String>('direct-clips-use-$index'),
             onPressed: used ? null : () => _use(made),
-            child: Text(used ? 'Added' : widget.useLabel),
+            child: Text(used ? widget.usedLabel : widget.useLabel),
           ),
         ],
       ),
