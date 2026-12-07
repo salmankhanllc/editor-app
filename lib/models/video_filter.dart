@@ -132,6 +132,17 @@ enum VideoFilterPreset {
   night(
     'Night',
     'eq=brightness=0.10:gamma=1.3,colorbalance=rs=-0.04:bs=0.12',
+  ),
+
+  // Cinema (wave 87, the Cinema style's grade): the Warm
+  // preset's own colour balance (reds up, greens a touch up,
+  // blues down) with a gentle contrast lift and slightly
+  // richer colour — the warm film finish. Verified against
+  // the real binary like every chain above.
+  cinema(
+    'Cinema',
+    'colorbalance=rs=0.12:gs=0.04:bs=-0.10'
+        ',eq=contrast=1.08:saturation=1.12',
   );
 
   // Enums with fields need a const constructor.
