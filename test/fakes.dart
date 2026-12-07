@@ -116,6 +116,10 @@ import 'package:editor/engine/noise_floor.dart';
 import 'package:editor/engine/sfx_catalogue.dart';
 import 'package:editor/engine/sfx_preview.dart';
 import 'package:editor/engine/direct_clip_service.dart';
+import 'package:editor/engine/cover_service.dart';
+import 'package:editor/engine/look_matcher.dart';
+import 'package:editor/engine/look_service.dart';
+import 'package:editor/engine/silence_finder.dart';
 import 'package:editor/models/clip_style.dart';
 import 'package:editor/storage/brand_store.dart';
 import 'package:editor/engine/direct_clip_session.dart';
@@ -288,6 +292,43 @@ class FakeMomentFinder implements MomentFinder {
   }
 }
 
+// A SilenceFinder that never listens to anything
+// (wave 87): it answers the same canned silent spans
+// for every window and records each ask, so a service
+// test can drive the Cut the Pauses render — the cut,
+// the remap, the fallback — without a real file ever
+// being listened to. Pass [error] to make the ask fail
+// with that error instead.
+class FakeSilenceFinder implements SilenceFinder {
+  FakeSilenceFinder({this.spans = const [], this.error});
+
+  // The silent spans handed back for any window
+  // (window-local, as the real listener answers).
+  final List<SilenceSpan> spans;
+
+  // When set, findSilences() throws this instead of
+  // answering.
+  final Object? error;
+
+  // Every (path, windowStart, windowLength) this
+  // finder was asked about, in order.
+  final List<(String, Duration, Duration)> asks = [];
+
+  @override
+  Future<List<SilenceSpan>> findSilences({
+    required String sourcePath,
+    required Duration windowStart,
+    required Duration windowLength,
+  }) async {
+    // Remember the ask for the test's assertions.
+    asks.add((sourcePath, windowStart, windowLength));
+    // The canned failure, when the test asked for one.
+    final failure = error;
+    if (failure != null) throw failure;
+    return spans;
+  }
+}
+
 // A NoiseFloorMeasurer that never listens to anything: it
 // answers the same canned floor for every window and records
 // each ask, so a widget test can prove the panel asked about
@@ -415,8 +456,7 @@ class FakeClipLayoutService implements ClipLayoutService {
     // The planted refusal, when one is set.
     if (failure != null) throw LayoutException(failure!);
     // The dummy bake: a real file with a few bytes.
-    final file = File(
-        '${dir.path}/layout_fake_${asks.length}.mp4');
+    final file = File('${dir.path}/layout_fake_${asks.length}.mp4');
     await file.writeAsBytes(const [1, 2, 3]);
     // The canned facts: the tall frame, the asked length.
     return LayoutResult(
@@ -514,6 +554,33 @@ class FakeDirectClipService implements DirectClipService {
   // built-in style the sheet's picker stood on, or
   // null while My Brand (or no style) stood.
   final List<ClipStyle?> renderStyles = [];
+
+  // Every render ask's source title and channel, in
+  // order (wave 86): the facts a style's title card is
+  // drawn from, as the sheet handed them in.
+  final List<(String?, String?)> renderSourceFacts = [];
+
+  // Every render ask's Cut the Pauses standing, in
+  // order (wave 87): true when the sheet's toggle
+  // stood on for that render.
+  final List<bool> renderTightens = [];
+
+  // Every render ask's Fact card standing and view
+  // count, in order (wave 88): the toggle as the
+  // sheet handed it in, and the count the home knew
+  // (null when it knew none).
+  final List<bool> renderFactCards = [];
+  final List<int?> renderViewCounts = [];
+
+  // Every render ask's Hook teaser and End card
+  // standings, in order (wave 89): the toggles as the
+  // sheet handed them in.
+  final List<bool> renderHookTeasers = [];
+  final List<bool> renderEndCards = [];
+
+  // Every render ask's captions placement, in order
+  // (wave 90): the sheet's choice as it handed it in.
+  final List<DirectClipCaptionPlacement> renderCaptionPlacements = [];
   // How many times each cancel brake was pulled.
   int cancelListeningCalls = 0;
   int cancelRunCalls = 0;
@@ -589,11 +656,27 @@ class FakeDirectClipService implements DirectClipService {
     required DirectClipProgress onProgress,
     BrandKit? brandKit,
     ClipStyle? style,
+    String? sourceTitle,
+    String? sourceAuthor,
+    bool tightenPauses = false,
+    bool factCard = false,
+    int? sourceViewCount,
+    bool hookTeaser = false,
+    bool endCard = false,
+    DirectClipCaptionPlacement captionPlacement =
+        DirectClipCaptionPlacement.standard,
   }) async {
     // Remember the ask for the test's assertions.
     renderAsks.add((moment, title));
     renderBrands.add(brandKit);
     renderStyles.add(style);
+    renderSourceFacts.add((sourceTitle, sourceAuthor));
+    renderTightens.add(tightenPauses);
+    renderFactCards.add(factCard);
+    renderViewCounts.add(sourceViewCount);
+    renderHookTeasers.add(hookTeaser);
+    renderEndCards.add(endCard);
+    renderCaptionPlacements.add(captionPlacement);
     // The hanging render: completes only through
     // cancelCurrentRun() — every ask when [hangRender]
     // stands, or the numbered asks in [hangRenderCalls]
@@ -607,9 +690,7 @@ class FakeDirectClipService implements DirectClipService {
     // The planted per-moment failure, when this moment
     // is one of them.
     if (failStarts.contains(moment.start)) {
-      throw const DirectClipException(
-        'This moment could not be made (fake).',
-      );
+      throw const DirectClipException('This moment could not be made (fake).');
     }
     // The real render's stage words, in its order (wave
     // 82: the sheet's step log is written from these, so
@@ -663,6 +744,95 @@ class FakeDirectClipService implements DirectClipService {
   }
 }
 
+// A CoverService that never grabs or draws anything
+// real (wave 87): its grabs and composes write the
+// dummy 1x1 PNG where a file is expected (the editor
+// DECODES what it is handed for its preview, so junk
+// bytes would surface as an image error), its saves
+// answer a canned Gallery location, and every call is
+// recorded for assertions.
+class FakeCoverService implements CoverService {
+  FakeCoverService(this.dir, {this.composeError, this.saveError});
+
+  // The folder the dummy grabs and covers are written
+  // into.
+  final Directory dir;
+
+  // When set, composeCover() throws this instead of
+  // answering (the editor's failure line).
+  final Object? composeError;
+
+  // When set, saveCover() throws this instead of
+  // answering (the editor's save failure line).
+  final Object? saveError;
+
+  // Every frame grab ask, in order: the path, the
+  // second and the long-side cap.
+  final List<(String, Duration, int?)> grabAsks = [];
+
+  // Every compose ask, in order: the path, the second,
+  // the title, the accent and whether a kit rode along.
+  final List<(String, Duration, String, int, bool)> composeAsks = [];
+
+  // Every save ask's path, in order.
+  final List<String> saveAsks = [];
+
+  // Every share ask's path, in order.
+  final List<String> shareAsks = [];
+
+  @override
+  Future<String> grabFrame({
+    required String videoPath,
+    required Duration at,
+    int? maxLongSide,
+  }) async {
+    // Remember the ask for the test's assertions.
+    grabAsks.add((videoPath, at, maxLongSide));
+    // The dummy frame: a real 1x1 PNG's bytes.
+    final file = File('${dir.path}/cover_grab_${grabAsks.length}.png');
+    await file.writeAsBytes(_onePixelPng);
+    return file.path;
+  }
+
+  @override
+  Future<String> composeCover({
+    required String videoPath,
+    required Duration at,
+    required String title,
+    required int accentArgb,
+    BrandKit? brandKit,
+  }) async {
+    // Remember the ask for the test's assertions.
+    composeAsks.add((videoPath, at, title, accentArgb, brandKit != null));
+    // The planted failure, when one is set.
+    final failure = composeError;
+    if (failure != null) throw failure;
+    // The dummy cover: a real 1x1 PNG's bytes, where a
+    // composed cover would stand.
+    final file = File('${dir.path}/cover_fake_${composeAsks.length}.png');
+    await file.writeAsBytes(_onePixelPng);
+    return file.path;
+  }
+
+  @override
+  Future<String> saveCover(String pngPath) async {
+    // Remember the ask for the test's assertions.
+    saveAsks.add(pngPath);
+    // The planted failure, when one is set.
+    final failure = saveError;
+    if (failure != null) throw failure;
+    // The canned Gallery location, in the saver's own
+    // human shape.
+    return 'Pictures/Editor/Editor_Cover_20261206_120000.png';
+  }
+
+  @override
+  Future<void> shareCover(String pngPath) async {
+    // Remember the ask for the test's assertions.
+    shareAsks.add(pngPath);
+  }
+}
+
 // A DirectClipSessionStore that keeps everything in
 // memory (wave 82): the saved session and the step log
 // stand on the fake where a test can read them back,
@@ -671,7 +841,7 @@ class FakeDirectClipService implements DirectClipService {
 // must recover from. Every call is recorded.
 class FakeDirectClipSessionStore implements DirectClipSessionStore {
   FakeDirectClipSessionStore({this.session, List<String>? logLines})
-      : logLines = List.of(logLines ?? const []);
+    : logLines = List.of(logLines ?? const []);
 
   // The session load() answers (save() replaces it).
   DirectClipSession? session;
@@ -739,13 +909,73 @@ class FakeFaceFinder implements FaceFinder {
 // for fakes whose file gets decoded by a sheet's stage
 // (the scene flow's grabbed frame).
 const List<int> _onePixelPng = [
-  0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00,
-  0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01,
-  0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-  0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
-  0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00,
-  0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
-  0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+  0x89,
+  0x50,
+  0x4E,
+  0x47,
+  0x0D,
+  0x0A,
+  0x1A,
+  0x0A,
+  0x00,
+  0x00,
+  0x00,
+  0x0D,
+  0x49,
+  0x48,
+  0x44,
+  0x52,
+  0x00,
+  0x00,
+  0x00,
+  0x01,
+  0x00,
+  0x00,
+  0x00,
+  0x01,
+  0x08,
+  0x06,
+  0x00,
+  0x00,
+  0x00,
+  0x1F,
+  0x15,
+  0xC4,
+  0x89,
+  0x00,
+  0x00,
+  0x00,
+  0x0A,
+  0x49,
+  0x44,
+  0x41,
+  0x54,
+  0x78,
+  0x9C,
+  0x63,
+  0x00,
+  0x01,
+  0x00,
+  0x00,
+  0x05,
+  0x00,
+  0x01,
+  0x0D,
+  0x0A,
+  0x2D,
+  0xB4,
+  0x00,
+  0x00,
+  0x00,
+  0x00,
+  0x49,
+  0x45,
+  0x4E,
+  0x44,
+  0xAE,
+  0x42,
+  0x60,
+  0x82,
 ];
 
 // The canned facts the fake source answers a fetch
@@ -754,6 +984,45 @@ const List<int> _onePixelPng = [
 // tests first needed them; fakes.dart is their home
 // now): one 720p MP4 option, a 12:34 video on a fake
 // channel.
+// The canned channel a FakeClipperSource answers a
+// channel fetch with (wave 86): a named channel with
+// three recent videos — two finished, one live — so
+// the channel screen and the queue tests can stand on
+// every row kind at once.
+ClipperChannelInfo fakeClipperChannel(String channelUrl) {
+  return const ClipperChannelInfo(
+    name: 'Fake Channel',
+    avatarUrl: '',
+    subscriberCount: 12300,
+    videos: [
+      ClipperChannelVideo(
+        videoId: 'chanvideo01',
+        title: 'First Fake Video',
+        duration: Duration(minutes: 10, seconds: 5),
+        viewCount: 45200,
+        thumbnailUrl: '',
+        isLive: false,
+      ),
+      ClipperChannelVideo(
+        videoId: 'chanvideo02',
+        title: 'Second Fake Video',
+        duration: Duration(minutes: 3, seconds: 40),
+        viewCount: null,
+        thumbnailUrl: '',
+        isLive: false,
+      ),
+      ClipperChannelVideo(
+        videoId: 'chanlive001',
+        title: 'Fake Live Stream',
+        duration: Duration.zero,
+        viewCount: 300,
+        thumbnailUrl: '',
+        isLive: true,
+      ),
+    ],
+  );
+}
+
 ClipperVideoInfo fakeClipperInfo(String videoId) {
   return ClipperVideoInfo(
     videoId: videoId,
@@ -863,6 +1132,19 @@ class FakeClipperSource implements ClipperSource {
   // When set, fetchInfo throws this instead of answering.
   ClipperException? fetchError;
 
+  // The channel facts the next channel fetch answers
+  // with (the canned ones when null) (wave 86).
+  ClipperChannelInfo? channelInfo;
+
+  // When set, fetchChannel throws this instead of
+  // answering (wave 86).
+  ClipperException? channelError;
+
+  // Video ids whose downloads fail with a canned
+  // refusal (wave 86): the queue's failure tests plant
+  // one bad apple among good ones.
+  final Set<String> failDownloadIds = {};
+
   // When set, every download fails with this.
   ClipperException? downloadError;
 
@@ -899,6 +1181,20 @@ class FakeClipperSource implements ClipperSource {
     final error = fetchError;
     if (error != null) throw error;
     return info ?? fakeClipperInfo(videoId);
+  }
+
+  // Every channel URL this source was asked to fetch,
+  // in order (wave 86).
+  final List<String> fetchedChannelUrls = [];
+
+  @override
+  Future<ClipperChannelInfo> fetchChannel(String channelUrl) async {
+    // Remember the ask for the test's assertions.
+    fetchedChannelUrls.add(channelUrl);
+    // A planted failure wins over the canned facts.
+    final error = channelError;
+    if (error != null) throw error;
+    return channelInfo ?? fakeClipperChannel(channelUrl);
   }
 
   @override
@@ -983,8 +1279,17 @@ class FakeClipperDownload implements ClipperDownload {
     if (ended) return;
     // Every download starts in its downloading stage.
     _setStage(ClipperDownloadStage.downloading);
-    // A planted failure ends the download with it.
-    final error = _source.downloadError;
+    // A planted failure ends the download with it: the
+    // source-wide one, or this video's own (wave 86 —
+    // the queue tests plant one bad apple by id).
+    final error =
+        _source.downloadError ??
+        (_source.failDownloadIds.contains(_info.videoId)
+            ? const ClipperException(
+                ClipperErrorKind.unavailable,
+                'This video is unavailable (fake).',
+              )
+            : null);
     if (error != null) {
       ended = true;
       await _closeStreams();
@@ -1076,7 +1381,8 @@ class FakeClipperDownload implements ClipperDownload {
     // The joined file: a few bytes standing in for it,
     // under the option's own finished extension.
     final file = File(
-        '${_source.dir.path}/${_info.videoId}_fake.${option.fileExtension}');
+      '${_source.dir.path}/${_info.videoId}_fake.${option.fileExtension}',
+    );
     await file.writeAsBytes(const [1, 2, 3]);
     _result.complete(file);
   }
@@ -1105,7 +1411,8 @@ class FakeClipperDownload implements ClipperDownload {
     // The dummy file: a few bytes standing in for the video,
     // under the option's own finished extension.
     final file = File(
-        '${_source.dir.path}/${_info.videoId}_fake.${option.fileExtension}');
+      '${_source.dir.path}/${_info.videoId}_fake.${option.fileExtension}',
+    );
     await file.writeAsBytes(const [1, 2, 3]);
     _result.complete(file);
   }
@@ -1120,10 +1427,7 @@ class FakeClipperDownload implements ClipperDownload {
     await _deleteParts();
     await _closeStreams();
     _result.completeError(
-      const ClipperException(
-        ClipperErrorKind.cancelled,
-        'Download cancelled.',
-      ),
+      const ClipperException(ClipperErrorKind.cancelled, 'Download cancelled.'),
     );
   }
 }
@@ -1183,8 +1487,9 @@ class FakeSfxService implements SfxService {
     final placedDir = Directory('${dir.path}/placed');
     placedDir.createSync(recursive: true);
     final copy = File(
-        '${placedDir.path}/placed_fake_${copyAsks.length}_'
-        '${sourcePath.split('/').last}');
+      '${placedDir.path}/placed_fake_${copyAsks.length}_'
+      '${sourcePath.split('/').last}',
+    );
     File(sourcePath).copySync(copy.path);
     return copy.path;
   }
@@ -1192,7 +1497,7 @@ class FakeSfxService implements SfxService {
 
 class FakeMySoundsStore implements MySoundsStore {
   FakeMySoundsStore(this.dir, {List<MySoundEntry>? seed})
-      : entries = [...?seed];
+    : entries = [...?seed];
 
   // The folder stored paths pretend to live under.
   final Directory dir;
@@ -1223,16 +1528,11 @@ class FakeMySoundsStore implements MySoundsStore {
     // other fakes copy from these paths), the new entry at
     // the front, like the real shelf. Written synchronously
     // for the fake-async reason given in FakeSfxService.
-    final storedPath =
-        '${dir.path}/sound_fake_${addAsks.length}_$displayName';
+    final storedPath = '${dir.path}/sound_fake_${addAsks.length}_$displayName';
     File(storedPath).writeAsBytesSync(const [4, 5, 6]);
     entries.insert(
       0,
-      MySoundEntry(
-        path: storedPath,
-        name: displayName,
-        duration: duration,
-      ),
+      MySoundEntry(path: storedPath, name: displayName, duration: duration),
     );
     return [...entries];
   }
@@ -1292,5 +1592,74 @@ class FakeSfxPreviewPlayer implements SfxPreviewPlayer {
   void dispose() {
     disposed = true;
     _playing.value = null;
+  }
+}
+
+// A fake Match a Look reader (wave 89): answers the
+// planted measurement for any reference, records the
+// asks, and throws the planted failure when one is
+// set — so the match screen's flows (and the sheet's
+// hand-off) run without a real video.
+class FakeLookService implements LookService {
+  // The measurement every measure answers (the
+  // test's plant; a neutral one by default).
+  LookMeasurement measurement = const LookMeasurement(
+    accentArgb: 0xFFFF0000,
+    grade: null,
+    monochrome: false,
+    meanSaturation: 0.8,
+    warmth: 0.0,
+    brightness: 0.5,
+    colourName: 'strong red',
+    toneName: 'neutral',
+  );
+
+  // The failure measure throws, when planted.
+  Object? measureError;
+
+  // Every measure ask, in order: the file and the
+  // length it was handed.
+  final List<(String, Duration)> measureAsks = [];
+
+  @override
+  Future<LookMeasurement> measure({
+    required String filePath,
+    required Duration duration,
+  }) async {
+    // Remember the ask for the test's assertions.
+    measureAsks.add((filePath, duration));
+    // The planted failure, when one is set.
+    final failure = measureError;
+    if (failure != null) throw failure;
+    return measurement;
+  }
+}
+
+// A fake pasted-link reference fetcher (wave 89):
+// answers the planted reference for any link,
+// records the asks, and throws the planted failure
+// when one is set.
+class FakeLookReferenceFetcher implements LookReferenceFetcher {
+  // The reference every download answers.
+  LookReference reference = const LookReference(
+    filePath: '/tmp/fake-reference.mp4',
+    title: 'A Reference Video',
+    duration: Duration(seconds: 60),
+  );
+
+  // The failure downloadLink throws, when planted.
+  Object? fetchError;
+
+  // Every link asked for, in order.
+  final List<String> fetchAsks = [];
+
+  @override
+  Future<LookReference> downloadLink(String url) async {
+    // Remember the ask for the test's assertions.
+    fetchAsks.add(url);
+    // The planted failure, when one is set.
+    final failure = fetchError;
+    if (failure != null) throw failure;
+    return reference;
   }
 }
