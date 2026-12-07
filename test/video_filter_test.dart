@@ -58,6 +58,10 @@ void main() {
         VideoFilterPreset.night:
             'eq=brightness=0.10:gamma=1.3'
                 ',colorbalance=rs=-0.04:bs=0.12',
+        // Wave 87: the Cinema style's warm film grade.
+        VideoFilterPreset.cinema:
+            'colorbalance=rs=0.12:gs=0.04:bs=-0.10'
+                ',eq=contrast=1.08:saturation=1.12',
       };
       // Every preset in the enum is covered by the table above.
       expect(VideoFilterPreset.values.length, expected.length);
