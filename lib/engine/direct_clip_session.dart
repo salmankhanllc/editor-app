@@ -69,10 +69,10 @@ class DirectClipMadeEntry {
 
   /// This entry as plain JSON-able values.
   Map<String, Object?> toJson() => {
-        'momentStartMs': momentStartMs,
-        'used': used,
-        'clip': clip.toJson(),
-      };
+    'momentStartMs': momentStartMs,
+    'used': used,
+    'clip': clip.toJson(),
+  };
 
   /// An entry read back from [toJson]'s values.
   factory DirectClipMadeEntry.fromJson(Map<String, Object?> json) {
@@ -114,6 +114,38 @@ class DirectClipSession {
   /// one stands, Classic otherwise).
   final String? styleId;
 
+  /// Whether the visit's "Cut the pauses" toggle
+  /// stands on (wave 87): the sheet restores it like
+  /// every other choice on the sheet. A session saved
+  /// before the toggle existed reads as OFF — the
+  /// standing default.
+  final bool tightenPauses;
+
+  /// Whether the visit's "Fact card" toggle stands
+  /// on (wave 88): restored like every other choice.
+  /// A session saved before the toggle existed reads
+  /// as OFF — the standing default.
+  final bool factCard;
+
+  /// Whether the visit's "Hook teaser" toggle stands
+  /// on (wave 89): restored like every other choice.
+  /// A session saved before the toggle existed reads
+  /// as OFF — the standing default.
+  final bool hookTeaser;
+
+  /// Whether the visit's "End card" toggle stands on
+  /// (wave 89): restored like every other choice. A
+  /// session saved before the toggle existed reads
+  /// as OFF — the standing default.
+  final bool endCard;
+
+  /// Whether the visit's captions stand in the
+  /// CENTRE (wave 90): the sheet's captions choice,
+  /// restored like every other choice. False — a
+  /// session saved before the choice existed
+  /// included — is the standing place.
+  final bool captionCentre;
+
   /// The analysis the list stands on.
   final DirectClipAnalysis analysis;
 
@@ -139,6 +171,11 @@ class DirectClipSession {
     required this.sourceHeight,
     required this.languageTag,
     this.styleId,
+    this.tightenPauses = false,
+    this.factCard = false,
+    this.hookTeaser = false,
+    this.endCard = false,
+    this.captionCentre = false,
     required this.analysis,
     required this.count,
     required this.tickedStartsMs,
@@ -148,21 +185,23 @@ class DirectClipSession {
 
   /// This session as plain JSON-able values.
   Map<String, Object?> toJson() => {
-        'sourcePath': sourcePath,
-        'sourceDurationMs': sourceDurationMs,
-        'sourceWidth': sourceWidth,
-        'sourceHeight': sourceHeight,
-        'languageTag': languageTag,
-        'styleId': styleId,
-        'count': count,
-        'tickedStartsMs': tickedStartsMs.toList(),
-        'titles': {
-          for (final entry in titles.entries)
-            '${entry.key}': entry.value,
-        },
-        'made': [for (final entry in made) entry.toJson()],
-        'analysis': analysis.toJson(),
-      };
+    'sourcePath': sourcePath,
+    'sourceDurationMs': sourceDurationMs,
+    'sourceWidth': sourceWidth,
+    'sourceHeight': sourceHeight,
+    'languageTag': languageTag,
+    'styleId': styleId,
+    'tightenPauses': tightenPauses,
+    'factCard': factCard,
+    'hookTeaser': hookTeaser,
+    'endCard': endCard,
+    'captionCentre': captionCentre,
+    'count': count,
+    'tickedStartsMs': tickedStartsMs.toList(),
+    'titles': {for (final entry in titles.entries) '${entry.key}': entry.value},
+    'made': [for (final entry in made) entry.toJson()],
+    'analysis': analysis.toJson(),
+  };
 
   /// A session read back from [toJson]'s values.
   factory DirectClipSession.fromJson(Map<String, Object?> json) {
@@ -176,8 +215,7 @@ class DirectClipSession {
     }
     return DirectClipSession(
       sourcePath: json['sourcePath'] as String? ?? '',
-      sourceDurationMs:
-          (json['sourceDurationMs'] as num?)?.toInt() ?? 0,
+      sourceDurationMs: (json['sourceDurationMs'] as num?)?.toInt() ?? 0,
       sourceWidth: (json['sourceWidth'] as num?)?.toInt() ?? 0,
       sourceHeight: (json['sourceHeight'] as num?)?.toInt() ?? 0,
       languageTag: json['languageTag'] as String? ?? 'en',
@@ -185,6 +223,17 @@ class DirectClipSession {
       // style id: null, which the sheet reads as its
       // default standing (see the field's note).
       styleId: json['styleId'] as String?,
+      // A session saved before the toggle existed has
+      // no such key: OFF, its standing default.
+      tightenPauses: json['tightenPauses'] as bool? ?? false,
+      // The Fact card toggle (wave 88): the same rule.
+      factCard: json['factCard'] as bool? ?? false,
+      // The Hook teaser and End card toggles (wave
+      // 89): the same rule.
+      hookTeaser: json['hookTeaser'] as bool? ?? false,
+      endCard: json['endCard'] as bool? ?? false,
+      // The captions choice (wave 90): the same rule.
+      captionCentre: json['captionCentre'] as bool? ?? false,
       count: (json['count'] as num?)?.toInt() ?? 3,
       tickedStartsMs: {
         for (final value in (json['tickedStartsMs'] as List?) ?? const [])
@@ -193,9 +242,7 @@ class DirectClipSession {
       titles: titles,
       made: [
         for (final entry in (json['made'] as List?) ?? const [])
-          DirectClipMadeEntry.fromJson(
-            (entry as Map).cast<String, Object?>(),
-          ),
+          DirectClipMadeEntry.fromJson((entry as Map).cast<String, Object?>()),
       ],
       analysis: DirectClipAnalysis.fromJson(
         ((json['analysis'] as Map?) ?? const {}).cast<String, Object?>(),
@@ -251,9 +298,8 @@ class AppDirectClipSessionStore implements DirectClipSessionStore {
   /// ask the platform).
   final Future<String?> Function()? _filesDirOverride;
 
-  AppDirectClipSessionStore({
-    Future<String?> Function()? filesDirPath,
-  }) : _filesDirOverride = filesDirPath;
+  AppDirectClipSessionStore({Future<String?> Function()? filesDirPath})
+    : _filesDirOverride = filesDirPath;
 
   /// The app's private files folder, asked from the
   /// platform (null when it cannot be answered — every
@@ -321,10 +367,8 @@ class AppDirectClipSessionStore implements DirectClipSessionStore {
     try {
       final folder = await _folder();
       if (folder == null) return;
-      await File('${folder.path}/session_log.txt').writeAsString(
-        '$line\n',
-        mode: FileMode.append,
-      );
+      await File('${folder.path}/session_log.txt')
+          .writeAsString('$line\n', mode: FileMode.append);
     } catch (_) {
       // Best-effort (see the file header).
     }
@@ -389,8 +433,7 @@ String? directClipRecoveryLine(
   // A batch that announced its own end did not stop
   // mid-way — nothing to recover.
   for (var i = batchStart + 1; i < logLines.length; i++) {
-    if (logLines[i] == 'batch finished' ||
-        logLines[i] == 'batch stopped') {
+    if (logLines[i] == 'batch finished' || logLines[i] == 'batch stopped') {
       return null;
     }
   }
@@ -428,21 +471,22 @@ String? directClipRecoveryLine(
   // stands (see the parameters): it must be TRUE.
   final String tail;
   if (finishedCount == 0) {
-    tail = 'No clips had been finished — the moments '
+    tail =
+        'No clips had been finished — the moments '
         'are still ticked below, so tap Make to try again.';
   } else if (remainingCount == 0) {
     tail = finishedCount == 1
         ? 'The finished clip is saved below — every '
-            'clip was made.'
+              'clip was made.'
         : 'The $finishedCount finished clips are saved '
-            'below — every clip was made.';
+              'below — every clip was made.';
   } else {
     tail = finishedCount == 1
         ? 'The finished clip is saved below — the rest '
-            'are still ticked, so tap Make to carry on.'
+              'are still ticked, so tap Make to carry on.'
         : 'The $finishedCount finished clips are saved '
-            'below — the rest are still ticked, so tap '
-            'Make to carry on.';
+              'below — the rest are still ticked, so tap '
+              'Make to carry on.';
   }
   return 'Last time, making clips stopped while $phrase '
       'clip $clipNumber of $batchSize. $tail';
