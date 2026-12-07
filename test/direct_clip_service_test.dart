@@ -523,9 +523,16 @@ void main() {
 
     // The export call among a render's runner calls:
     // the one carrying the filter graph.
+    // The export call among a render's runner calls: the
+    // one carrying the filter graph AND ending at the
+    // clip (the strip encode carries a graph too since
+    // wave 89's recipe correction — it ends at its
+    // .apng, which is what tells them apart).
     List<String> exportCallOf(FakeFfmpegRunner runner) {
       return runner.calls.firstWhere(
-        (args) => args.contains('-filter_complex'),
+        (args) =>
+            args.contains('-filter_complex') &&
+            args.last.endsWith('.mp4'),
       );
     }
 
@@ -571,17 +578,25 @@ void main() {
       );
       expect(File(made!.filePath).existsSync(), isTrue);
 
-      // The strip encode ran, before the export: a
-      // concat read written to the strip file.
+      // The strip encode ran, before the export: the
+      // call ending at the strip file, its states
+      // looped inputs joined by the concat filter
+      // (wave 89's corrected recipe — the demuxer
+      // list mistimed the states; see captionStripArgs).
       final stripAt = runner.calls.indexWhere(
-        (args) => args.contains('concat'),
+        (args) => args.last.endsWith('captions.apng'),
       );
       expect(stripAt, greaterThanOrEqualTo(0));
       final stripArgs = runner.calls[stripAt];
-      expect(stripArgs, containsAll(['-c:v', 'apng', '-r', '10']));
-      expect(stripArgs.last, endsWith('captions.apng'));
+      expect(stripArgs, containsAll(['-loop', '-c:v', 'apng']));
+      final stripFilter =
+          stripArgs[stripArgs.indexOf('-filter_complex') + 1];
+      expect(stripFilter, contains('concat=n='));
+      expect(stripFilter, contains('fps=10'));
       final exportAt = runner.calls.indexWhere(
-        (args) => args.contains('-filter_complex'),
+        (args) =>
+            args.contains('-filter_complex') &&
+            args.last.endsWith('.mp4'),
       );
       expect(exportAt, greaterThan(stripAt));
 
@@ -707,7 +722,7 @@ void main() {
       // No strip encode ran, and the export holds only
       // the source and the title.
       expect(
-        runner.calls.where((args) => args.contains('concat')),
+        runner.calls.where((args) => args.last.endsWith('captions.apng')),
         isEmpty,
       );
       final inputs = inputsOf(exportCallOf(runner));
