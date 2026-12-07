@@ -64,15 +64,23 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../clipper/clipper_source.dart';
+import '../clipper/download_library.dart';
 import '../clipper/youtube_clipper_source.dart';
+import '../engine/batch_clip_queue.dart';
+import '../engine/cover_service.dart';
 import '../engine/direct_clip_service.dart';
 import '../engine/direct_clip_session.dart';
+import '../engine/look_service.dart';
 import '../engine/media_probe.dart';
 import '../models/direct_clip.dart';
 import '../storage/brand_store.dart';
 import '../storage/cache_store.dart';
+import '../storage/look_store.dart';
 import '../storage/media_saver.dart';
 import 'app_theme.dart';
+import 'batch_clips_screen.dart';
+import 'channel_screen.dart';
+import 'cover_editor.dart';
 import 'direct_clips_sheet.dart';
 
 // What a finished Clipper download hands back to the
@@ -95,12 +103,19 @@ class ClipperResult {
   final int width;
   final int height;
 
+  // The video's view count as the fetch stated it
+  // (wave 88), or null when it stated none — the Make
+  // Clips sheet's Fact card counts up to it. A picked
+  // file and a made clip carry none.
+  final int? viewCount;
+
   const ClipperResult({
     required this.filePath,
     required this.title,
     required this.duration,
     required this.width,
     required this.height,
+    this.viewCount,
   });
 }
 
@@ -152,10 +167,15 @@ class ClipperScreen extends StatefulWidget {
     this.directClipService,
     this.directClipSessionStore,
     this.brandStore,
+    this.lookStore,
+    this.lookService,
     this.embedded = false,
     this.probe,
     this.mediaSaver,
     this.videoPicker,
+    this.coverService,
+    this.downloadLibraryStore,
+    this.batchSessionStore,
   });
 
   // Optional YouTube source. The app leaves this null and
@@ -185,6 +205,18 @@ class ClipperScreen extends StatefulWidget {
   // stand. Null = no kit on this door: plain clips.
   final BrandStore? brandStore;
 
+  // Optional matched-looks store (wave 89): when one
+  // is handed in, the Make Clips sheet lists the saved
+  // looks and offers "Match a look…" (its pasted-link
+  // fetcher built over this door's own source). Null =
+  // no looks on this door.
+  final LookStore? lookStore;
+
+  // Optional look reader for the match screen (wave
+  // 89). Null = the sheet builds the production reader
+  // over its own service.
+  final LookService? lookService;
+
   // True when the screen stands as the app's HOME
   // (wave 85): the clipper-only app opens on this
   // screen and there is no editor behind it to hand a
@@ -213,6 +245,25 @@ class ClipperScreen extends StatefulWidget {
   // path, or null when the user cancels. Null = the
   // real file picker, videos only.
   final Future<String?> Function()? videoPicker;
+
+  // Optional Cover Maker service for a landed
+  // download's "Make a cover" step (wave 87). Null =
+  // the screen builds the platform one from the
+  // Direct Clips service's frame grabs and its saver;
+  // tests hand in a fake.
+  final CoverService? coverService;
+
+  // Optional downloads record store (wave 90): the
+  // home's list of landed downloads, offered to
+  // Batch Clips. Null = the platform default store.
+  // Only the embedded home reads or writes it.
+  final DownloadLibraryStore? downloadLibraryStore;
+
+  // Optional Batch Clips session store (wave 90):
+  // the batch queue's own memory, handed to the
+  // batch screen, and read here for the resume row.
+  // Null = the platform default store.
+  final BatchClipSessionStore? batchSessionStore;
 
   @override
   State<ClipperScreen> createState() => _ClipperScreenState();
@@ -293,6 +344,34 @@ class _ClipperScreenState extends State<ClipperScreen> {
   // = nothing saved yet in this visit).
   String _saveNote = '';
 
+  // The downloads the home remembers (wave 90): the
+  // record store's standing list, newest first —
+  // loaded when the home opens and after a batch
+  // visit, and the "Your downloads" section below
+  // the landed panel stands on it.
+  List<DownloadRecord> _downloads = const [];
+
+  // The downloads list's batch selection (wave 90):
+  // whether the tick mode stands, and the ticked
+  // records' paths while it does.
+  bool _batchSelect = false;
+  final Set<String> _batchPicked = {};
+
+  // True while the batch store holds a batch with
+  // work left (wave 90): the resume row stands over
+  // the downloads list then.
+  bool _batchWaiting = false;
+
+  // The downloads record store in force (the handed
+  // one, or the platform default).
+  DownloadLibraryStore get _libraryStore =>
+      widget.downloadLibraryStore ?? createDefaultDownloadLibraryStore();
+
+  // The batch session store in force (the handed
+  // one, or the platform default).
+  BatchClipSessionStore get _batchStore =>
+      widget.batchSessionStore ?? createDefaultBatchClipSessionStore();
+
   @override
   void initState() {
     super.initState();
@@ -301,6 +380,11 @@ class _ClipperScreenState extends State<ClipperScreen> {
     _linkController.addListener(_onLinkText);
     // Watch the field's focus for its leaving moment.
     _linkFocusNode.addListener(_onLinkFocus);
+    // The home's downloads memory (wave 90): the
+    // remembered downloads and any waiting batch are
+    // read as the home opens (the embedded home only
+    // — the pushed door keeps no list).
+    if (widget.embedded) unawaited(_loadDownloads());
   }
 
   @override
@@ -386,20 +470,34 @@ class _ClipperScreenState extends State<ClipperScreen> {
 
   // The Fetch button: read the link, refuse a non-YouTube
   // one in plain words, then look the video up and stand
-  // its confirm card up.
+  // its confirm card up. A CHANNEL link (wave 86) goes
+  // to the channel screen instead — the one routing
+  // answer (classifyYouTubeLink) decides, so the two
+  // parsers can never disagree about a link.
   Future<void> _fetch() async {
     // The keyboard folds away for the answer (and the
     // field's view returns to the link's start, through
     // its focus habit).
     FocusScope.of(context).unfocus();
+    // What the pasted link names: a video, a channel,
+    // or neither.
+    final kind = classifyYouTubeLink(_linkController.text);
+    if (kind == ClipperLinkKind.channel) {
+      // The channel screen: it fetches the channel
+      // itself and runs its download queue there.
+      await _openChannel();
+      return;
+    }
     // The video id the pasted link names (null = not a
     // YouTube video link).
     final videoId = extractYouTubeVideoId(_linkController.text);
     if (videoId == null) {
       setState(() {
-        _error = 'That is not a YouTube link. Paste a link '
-            'like https://www.youtube.com/watch?v=… or a '
-            'youtu.be link.';
+        _error =
+            'That is not a YouTube link. Paste a link '
+            'like https://www.youtube.com/watch?v=… , a '
+            'youtu.be link, or a channel link like '
+            'https://www.youtube.com/@name.';
       });
       return;
     }
@@ -437,6 +535,69 @@ class _ClipperScreenState extends State<ClipperScreen> {
         _phase = _ClipperPhase.editing;
       });
     }
+  }
+
+  // A channel link's Fetch (wave 86): the channel
+  // screen opens over this one, carrying the same
+  // seams, and fetches the channel itself. What it
+  // pops with follows this screen's own contract: on
+  // the home, a chosen download lands on the landed
+  // panel like a plain download did; in the pushed
+  // door, the result is handed back to the shell
+  // exactly as a plain download's was.
+  Future<void> _openChannel() async {
+    // The canonical channel URL the link names (the
+    // routing above has already said it is one).
+    final channelUrl = extractYouTubeChannelUrl(_linkController.text);
+    if (channelUrl == null) return;
+    // Any standing failure line goes: the channel
+    // screen carries its own.
+    setState(() => _error = '');
+    final result = await Navigator.of(context).push<ClipperResult>(
+      MaterialPageRoute(
+        builder: (_) => ChannelScreen(
+          channelUrl: channelUrl,
+          // The same source instance: the channel's
+          // downloads are this door's downloads.
+          source: _source,
+          directClipService: widget.directClipService,
+          directClipSessionStore: widget.directClipSessionStore,
+          brandStore: widget.brandStore,
+          // The matched looks ride to the channel
+          // door too (wave 89).
+          lookStore: widget.lookStore,
+          lookService: widget.lookService,
+          mediaSaver: widget.mediaSaver,
+          embedded: widget.embedded,
+          // The downloads record (wave 90): the
+          // channel's landings over the home are
+          // written into the home's list too.
+          downloadLibraryStore: widget.downloadLibraryStore,
+          batchSessionStore: widget.batchSessionStore,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    // The home's downloads memory is read again
+    // (wave 90): the channel visit may have landed
+    // downloads or run a batch.
+    if (widget.embedded) unawaited(_loadDownloads());
+    // No pick (the back button, or the home's own
+    // per-row steps were used): the screen simply
+    // stands as it was.
+    if (result == null) return;
+    if (widget.embedded) {
+      // The home: the chosen download lands on the
+      // landed panel, a plain download's own standing.
+      setState(() {
+        _landed = result;
+        _saveNote = '';
+        _phase = _ClipperPhase.downloaded;
+      });
+      return;
+    }
+    // The pushed door: hand the result back.
+    Navigator.of(context).pop(result);
   }
 
   // "Use a different link": the card goes away and the
@@ -523,8 +684,10 @@ class _ClipperScreenState extends State<ClipperScreen> {
     final landed = _landed;
     if (landed == null) return;
     try {
-      final location =
-          await _saver.saveToGallery(landed.filePath, landed.title);
+      final location = await _saver.saveToGallery(
+        landed.filePath,
+        landed.title,
+      );
       if (!mounted) return;
       setState(() => _saveNote = 'Saved to your Gallery ($location).');
     } catch (e) {
@@ -600,6 +763,9 @@ class _ClipperScreenState extends State<ClipperScreen> {
         duration: info.duration,
         width: option.width,
         height: option.height,
+        // The fetch's stated view count (wave 88),
+        // for the Fact card.
+        viewCount: info.viewCount,
       );
       if (!makeClips) {
         if (widget.embedded) {
@@ -611,6 +777,10 @@ class _ClipperScreenState extends State<ClipperScreen> {
             _saveNote = '';
             _phase = _ClipperPhase.downloaded;
           });
+          // The download is written into the home's
+          // record (wave 90): the "Your downloads"
+          // list — and Batch Clips — stand on it.
+          unawaited(_recordDownload(result, author: info.author));
           return;
         }
         Navigator.of(context).pop(result);
@@ -618,8 +788,9 @@ class _ClipperScreenState extends State<ClipperScreen> {
       }
       // The make-clips path: the sheet stands over the
       // landed file; what the screen finally pops with
-      // is decided there.
-      await _openMakeClips(result, info.title);
+      // is decided there. The video's channel rides
+      // along (wave 86) for a style's title card.
+      await _openMakeClips(result, info.title, sourceAuthor: info.author);
     } on ClipperException catch (error) {
       // Cancelled or failed: the card stands again, the
       // outcome written on it, Download ready to retry.
@@ -655,7 +826,15 @@ class _ClipperScreenState extends State<ClipperScreen> {
   // download's own facts — the plain flow's outcome.
   // The downloaded video is never changed either way.
   Future<void> _openMakeClips(
-      ClipperResult downloaded, String videoTitle) async {
+    ClipperResult downloaded,
+    String videoTitle, {
+    // The source video's channel (wave 86), when the
+    // caller knows it: the sheet hands it to the
+    // render for a style's title card. A picked file
+    // has no channel — null, and the card names the
+    // title alone.
+    String? sourceAuthor,
+  }) async {
     // The service (the button only stands when one was
     // handed in, but stay safe).
     final service = widget.directClipService;
@@ -695,17 +874,33 @@ class _ClipperScreenState extends State<ClipperScreen> {
           sourceDuration: downloaded.duration,
           sourceWidth: downloaded.width,
           sourceHeight: downloaded.height,
-          introText: 'This finds the video\u2019s strongest '
+          introText:
+              'This finds the video\u2019s strongest '
               'moments and turns the ones you pick into '
               'short 9:16 clips, each with its title and '
               'captions. It runs on this phone \u2014 '
               'nothing is uploaded. The video itself is '
               'not changed.',
           service: service,
-          sessionStore: widget.directClipSessionStore ??
+          sessionStore:
+              widget.directClipSessionStore ??
               createDefaultDirectClipSessionStore(),
           // The My Brand kit (wave 84), loaded above.
           brandKit: kit,
+          // The matched looks (wave 89): the shelf,
+          // the reader, and the link fetcher over this
+          // door's own source.
+          lookStore: widget.lookStore,
+          lookService: widget.lookService,
+          lookReferenceFetcher: widget.lookStore == null
+              ? null
+              : ClipperLookReferenceFetcher(_source),
+          // The video's channel (wave 86), for a
+          // style's title card.
+          sourceAuthor: sourceAuthor,
+          // The video's view count (wave 88), for the
+          // Fact card's count-up.
+          sourceViewCount: downloaded.viewCount,
           useLabel: 'Save to Gallery',
           usedLabel: 'Saved',
           closeOnUse: false,
@@ -716,9 +911,7 @@ class _ClipperScreenState extends State<ClipperScreen> {
             // sheet's row (the sheet names it there).
             await _saver.saveToGallery(
               made.filePath,
-              made.title.isEmpty
-                  ? 'PlayCut clip'
-                  : made.title,
+              made.title.isEmpty ? 'PlayCut clip' : made.title,
             );
           },
         ),
@@ -734,6 +927,9 @@ class _ClipperScreenState extends State<ClipperScreen> {
           _landed = downloaded;
           _phase = _ClipperPhase.downloaded;
         });
+        // The download is written into the home's
+        // record (wave 90), like a plain landing.
+        unawaited(_recordDownload(downloaded, author: sourceAuthor));
       }
       return;
     }
@@ -753,17 +949,33 @@ class _ClipperScreenState extends State<ClipperScreen> {
         sourceDuration: downloaded.duration,
         sourceWidth: downloaded.width,
         sourceHeight: downloaded.height,
-        introText: 'Your download is ready. This finds '
+        introText:
+            'Your download is ready. This finds '
             'its strongest moments and turns the ones '
             'you pick into short 9:16 clips, each with '
             'its title and captions. It runs on this '
             'phone \u2014 nothing is uploaded. The '
             'downloaded video is not changed.',
         service: service,
-        sessionStore: widget.directClipSessionStore ??
+        sessionStore:
+            widget.directClipSessionStore ??
             createDefaultDirectClipSessionStore(),
         // The My Brand kit (wave 84), loaded above.
         brandKit: kit,
+        // The matched looks (wave 89): the shelf, the
+        // reader, and the link fetcher over this
+        // door's own source.
+        lookStore: widget.lookStore,
+        lookService: widget.lookService,
+        lookReferenceFetcher: widget.lookStore == null
+            ? null
+            : ClipperLookReferenceFetcher(_source),
+        // The video's channel (wave 86), for a style's
+        // title card.
+        sourceAuthor: sourceAuthor,
+        // The video's view count (wave 88), for the
+        // Fact card's count-up.
+        sourceViewCount: downloaded.viewCount,
         useLabel: 'Open in editor',
         closeOnUse: true,
         onUseClip: (made) async {
@@ -785,6 +997,263 @@ class _ClipperScreenState extends State<ClipperScreen> {
               width: made.width,
               height: made.height,
             ),
+    );
+  }
+
+  // ---- the downloads record and Batch Clips (wave 90) --
+
+  // Reads the home's downloads memory: the
+  // remembered list, and whether a batch still waits
+  // to be finished. A store that cannot be read
+  // reads as an empty list and no batch — the home
+  // simply stands without them.
+  Future<void> _loadDownloads() async {
+    // The standing records (the store prunes the
+    // gone-file ones itself).
+    List<DownloadRecord> records = const [];
+    try {
+      records = await _libraryStore.load();
+    } catch (_) {
+      records = const [];
+    }
+    // A waiting batch: a stored batch with work left.
+    var waiting = false;
+    try {
+      final session = await _batchStore.load();
+      waiting = session?.hasUnfinished ?? false;
+    } catch (_) {
+      waiting = false;
+    }
+    if (!mounted) return;
+    setState(() {
+      _downloads = records;
+      _batchWaiting = waiting;
+      // Ticks for records that left the list go too,
+      // and an empty list ends the tick mode.
+      _batchPicked.removeWhere(
+        (path) => !records.any((record) => record.filePath == path),
+      );
+      if (records.isEmpty) _batchSelect = false;
+    });
+  }
+
+  // Writes a landed download into the home's record
+  // and reads the list back. Best-effort, like every
+  // memory here: a store that cannot write leaves
+  // the download landed and the list unchanged.
+  Future<void> _recordDownload(ClipperResult result, {String? author}) async {
+    try {
+      await _libraryStore.record(
+        DownloadRecord(
+          filePath: result.filePath,
+          title: result.title,
+          duration: result.duration,
+          width: result.width,
+          height: result.height,
+          author: author,
+          viewCount: result.viewCount,
+          landedAtMs: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+    } catch (_) {
+      // A record that cannot be written is not
+      // written (see the note above).
+    }
+    await _loadDownloads();
+  }
+
+  // A made clip's Gallery save, the home's standing
+  // hand (the batch screen's Save buttons run it):
+  // the saver's own words answer, and a failure
+  // throws its real reason up to the caller.
+  Future<void> _saveClipToGallery(MadeClip made) async {
+    await _saver.saveToGallery(
+      made.filePath,
+      made.title.isEmpty ? 'PlayCut clip' : made.title,
+    );
+  }
+
+  // The batch settings pass over [picked] (the
+  // downloads list's ticked records): the Make Clips
+  // sheet's batch variant collects the one settings
+  // pass, and the batch screen then runs it. A sheet
+  // closed without its Make button starts nothing.
+  Future<void> _openBatchSettings(List<DownloadRecord> picked) async {
+    // The service (the entry only stands when one
+    // was handed in, but stay safe).
+    final service = widget.directClipService;
+    if (service == null || picked.isEmpty) return;
+    // The My Brand kit, loaded fresh for this pass
+    // (the Make Clips habit).
+    BrandKit? kit;
+    try {
+      kit = await widget.brandStore?.load();
+    } catch (_) {
+      kit = null;
+    }
+    if (!mounted) return;
+    // The batch's videos, in the list's order, from
+    // the ticked records.
+    final videos = [
+      for (final record in picked)
+        BatchClipVideo(
+          sourcePath: record.filePath,
+          title: record.title,
+          duration: record.duration,
+          width: record.width,
+          height: record.height,
+          author: record.author,
+          viewCount: record.viewCount,
+        ),
+    ];
+    // The settings pass itself.
+    final settings = await showModalBottomSheet<BatchClipSettings>(
+      context: context,
+      isScrollControlled: true,
+      enableDrag: false,
+      builder: (sheetContext) => DirectClipsSheet.batch(
+        videos: videos,
+        introText:
+            'These settings are used for '
+            'every video in the batch: each '
+            'video\u2019s strongest moments become '
+            '9:16 clips in this style, one video at '
+            'a time. It runs on this phone \u2014 '
+            'nothing is uploaded. The videos '
+            'themselves are not changed.',
+        service: service,
+        brandKit: kit,
+        // The matched looks (wave 89): the shelf and
+        // the reader ride to the batch pass too (a
+        // saved look is a style like any other); the
+        // match row itself does not stand in a batch.
+        lookStore: widget.lookStore,
+        lookService: widget.lookService,
+        lookReferenceFetcher: widget.lookStore == null
+            ? null
+            : ClipperLookReferenceFetcher(_source),
+      ),
+    );
+    if (!mounted || settings == null) return;
+    // The tick mode is left behind: the batch is set.
+    setState(() => _batchSelect = false);
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => BatchClipsScreen(
+          videos: videos,
+          settings: settings,
+          service: service,
+          sessionStore: widget.directClipSessionStore,
+          batchStore: widget.batchSessionStore,
+          brandKit: kit,
+          lookStore: widget.lookStore,
+          onUseClip: _saveClipToGallery,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    // Back on the home: the batch's standing is read
+    // again (a drained batch retires the resume row;
+    // an interrupted one raises it).
+    unawaited(_loadDownloads());
+  }
+
+  // The resume row's push: the remembered batch
+  // stands as it was left — finished work finished,
+  // interrupted work waiting — and its Carry on
+  // restarts it. A record that went (cleared
+  // elsewhere) simply retires the row.
+  Future<void> _openRestoredBatch() async {
+    // The service (the row only stands on the home,
+    // which has one, but stay safe).
+    final service = widget.directClipService;
+    if (service == null) return;
+    // The remembered batch.
+    BatchClipSession? session;
+    try {
+      session = await _batchStore.load();
+    } catch (_) {
+      session = null;
+    }
+    if (!mounted) return;
+    if (session == null) {
+      setState(() => _batchWaiting = false);
+      return;
+    }
+    // The My Brand kit, loaded fresh (the Make
+    // Clips habit): a restored My Brand batch wears
+    // what the kit holds NOW.
+    BrandKit? kit;
+    try {
+      kit = await widget.brandStore?.load();
+    } catch (_) {
+      kit = null;
+    }
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => BatchClipsScreen.restored(
+          session: session!,
+          service: service,
+          sessionStore: widget.directClipSessionStore,
+          batchStore: widget.batchSessionStore,
+          brandKit: kit,
+          lookStore: widget.lookStore,
+          onUseClip: _saveClipToGallery,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    // Back on the home: the batch's standing is read
+    // again.
+    unawaited(_loadDownloads());
+  }
+
+  // A landed download's Cover Maker (wave 87): pushes
+  // the cover editor over the downloaded file — its
+  // own title standing in the field, the brand kit's
+  // look when a kit stands (loaded fresh, the Make
+  // Clips habit), the standing accent otherwise. The
+  // video itself is never changed.
+  Future<void> _openCover(ClipperResult landed) async {
+    // The frame-grabbing service (the button only
+    // stands when one was handed in, but stay safe).
+    final service = widget.directClipService;
+    if (service == null) return;
+    // The My Brand kit, loaded fresh for this visit
+    // (the Make Clips habit: the cover wears what the
+    // kit holds NOW; an unreadable store hands no kit).
+    BrandKit? kit;
+    try {
+      kit = await widget.brandStore?.load();
+    } catch (_) {
+      kit = null;
+    }
+    if (!mounted) return;
+    // The cover working half: the one handed in, or
+    // the platform one built from this screen's seams.
+    final coverService =
+        widget.coverService ??
+        AppCoverService(grabFrame: service.grabFrame, saver: _saver);
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => CoverEditor(
+          videoPath: landed.filePath,
+          videoDuration: landed.duration,
+          // A downloaded video has no moment: its own
+          // title is the default (the defaulting rule).
+          defaultTitle: coverDefaultTitle(
+            momentTitle: '',
+            videoTitle: landed.title,
+          ),
+          // The kit's accent when a kit stands, else
+          // the standing yellow (no style stands on
+          // this home — the helper's own order).
+          accentArgb: coverAccentArgb(brandKit: kit),
+          brandKit: kit,
+          coverService: coverService,
+        ),
+      ),
     );
   }
 
@@ -841,14 +1310,13 @@ class _ClipperScreenState extends State<ClipperScreen> {
             // What this door does, in one tight line.
             Text(
               widget.embedded
-                  ? 'Paste a YouTube link, or pick a video '
-                      'from this phone, and make short clips '
-                      'from it.'
+                  ? 'Paste a YouTube video or channel link, '
+                        'or pick a video from this phone, and '
+                        'make short clips from it.'
                   : 'Paste a YouTube link and the video becomes a '
-                      'new project.',
-              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                  ),
+                        'new project.',
+              style: Theme.of(context).textTheme.bodyMedium
+                  ?.copyWith(color: scheme.onSurfaceVariant),
             ),
             const SizedBox(height: 16),
             // The link field: the theme's filled soft
@@ -898,8 +1366,11 @@ class _ClipperScreenState extends State<ClipperScreen> {
             // soft error-tinted surface with its icon.
             if (_error.isNotEmpty) ...[
               const SizedBox(height: 12),
-              _buildNotice(context, _error,
-                  key: const ValueKey<String>('clipper-error')),
+              _buildNotice(
+                context,
+                _error,
+                key: const ValueKey<String>('clipper-error'),
+              ),
             ],
             const SizedBox(height: 16),
             // The Fetch button: a spinner stands in its
@@ -909,15 +1380,12 @@ class _ClipperScreenState extends State<ClipperScreen> {
               child: FilledButton(
                 // A key so tests can press the very button.
                 key: const ValueKey<String>('clipper-fetch'),
-                onPressed:
-                    _phase == _ClipperPhase.fetching ? null : _fetch,
+                onPressed: _phase == _ClipperPhase.fetching ? null : _fetch,
                 child: _phase == _ClipperPhase.fetching
                     ? const SizedBox(
                         width: 20,
                         height: 20,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2.5,
-                        ),
+                        child: CircularProgressIndicator(strokeWidth: 2.5),
                       )
                     : const Row(
                         mainAxisSize: MainAxisSize.min,
@@ -934,8 +1402,7 @@ class _ClipperScreenState extends State<ClipperScreen> {
             // The confirm card, once a fetch has landed.
             // (On the home, a landed download replaces it
             // with the landed panel below.)
-            if (_info != null &&
-                _phase != _ClipperPhase.downloaded) ...[
+            if (_info != null && _phase != _ClipperPhase.downloaded) ...[
               const SizedBox(height: 24),
               _buildConfirmCard(context),
             ],
@@ -944,15 +1411,15 @@ class _ClipperScreenState extends State<ClipperScreen> {
             // Clips — no link, no download. It stands
             // under the fetch half while the screen is
             // not standing on a landed download.
-            if (widget.embedded &&
-                _phase != _ClipperPhase.downloaded) ...[
+            if (widget.embedded && _phase != _ClipperPhase.downloaded) ...[
               const SizedBox(height: 12),
               SizedBox(
                 width: double.infinity,
                 child: OutlinedButton(
                   // A key so tests can press the very button.
                   key: const ValueKey<String>('clipper-pick-video'),
-                  onPressed: _phase == _ClipperPhase.fetching ||
+                  onPressed:
+                      _phase == _ClipperPhase.fetching ||
                           _phase == _ClipperPhase.downloading
                       ? null
                       : _pickVideo,
@@ -979,6 +1446,28 @@ class _ClipperScreenState extends State<ClipperScreen> {
               const SizedBox(height: 24),
               _buildLandedPanel(context),
             ],
+            // A waiting batch's resume row (wave 90):
+            // a batch a closed app left unfinished
+            // offers its way back, over the downloads
+            // list it was picked from.
+            if (widget.embedded &&
+                _batchWaiting &&
+                _phase != _ClipperPhase.fetching &&
+                _phase != _ClipperPhase.downloading) ...[
+              const SizedBox(height: 24),
+              _buildBatchResumeRow(context),
+            ],
+            // Your downloads (wave 90): every download
+            // the home remembers, each with its own
+            // Make clips — and the batch tick mode
+            // that feeds Batch Clips.
+            if (widget.embedded &&
+                _downloads.isNotEmpty &&
+                _phase != _ClipperPhase.fetching &&
+                _phase != _ClipperPhase.downloading) ...[
+              const SizedBox(height: 24),
+              _buildDownloadsSection(context),
+            ],
           ],
         ),
       ),
@@ -1001,24 +1490,24 @@ class _ClipperScreenState extends State<ClipperScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             // The downloaded video's name.
-            Text(
-              landed.title,
-              style: Theme.of(context).textTheme.titleMedium,
-            ),
+            Text(landed.title, style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 4),
             // Where it stands, in plain words.
-            const Text(
-              'Downloaded — it is saved on this phone.',
-            ),
+            const Text('Downloaded — it is saved on this phone.'),
             const SizedBox(height: 16),
             // The main next step: its clips.
             SizedBox(
               width: double.infinity,
               child: FilledButton(
-                key: const ValueKey<String>(
-                    'clipper-downloaded-make-clips'),
-                onPressed: () =>
-                    _openMakeClips(landed, landed.title),
+                key: const ValueKey<String>('clipper-downloaded-make-clips'),
+                onPressed: () => _openMakeClips(
+                  landed,
+                  landed.title,
+                  // The landed download is the fetched
+                  // video's own (the home's standing), so
+                  // its channel is the fetched facts'.
+                  sourceAuthor: _info?.author,
+                ),
                 child: const Text('Make clips from this video'),
               ),
             ),
@@ -1032,6 +1521,21 @@ class _ClipperScreenState extends State<ClipperScreen> {
                 child: const Text('Save the video to Gallery'),
               ),
             ),
+            // The video's cover (wave 87): its own
+            // picture and title as a still — offered
+            // while the frame-grabbing service stands
+            // (the same condition as Make clips).
+            if (widget.directClipService != null) ...[
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton(
+                  key: const ValueKey<String>('clipper-downloaded-cover'),
+                  onPressed: () => _openCover(landed),
+                  child: const Text('Make a cover'),
+                ),
+              ),
+            ],
             // The save's outcome, when one has been tried.
             if (_saveNote.isNotEmpty) ...[
               const SizedBox(height: 8),
@@ -1047,6 +1551,178 @@ class _ClipperScreenState extends State<ClipperScreen> {
               onPressed: _startOver,
               child: const Text('Start over'),
             ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // The waiting batch's resume row (wave 90): the
+  // plain fact that a batch was left unfinished, and
+  // its way back in.
+  Widget _buildBatchResumeRow(BuildContext context) {
+    return Card(
+      key: const ValueKey<String>('clipper-batch-resume-card'),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Row(
+          children: [
+            // The batch glyph.
+            const Icon(Icons.movie_creation_outlined),
+            const SizedBox(width: 12),
+            // The fact, in plain words.
+            const Expanded(
+              child: Text('A batch of clips was left unfinished.'),
+            ),
+            // The way back in.
+            FilledButton.tonal(
+              key: const ValueKey<String>('clipper-batch-resume'),
+              onPressed: () => unawaited(_openRestoredBatch()),
+              child: const Text('Resume'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // The "Your downloads" section (wave 90): the
+  // remembered downloads' rows, the batch tick
+  // mode's controls, and — while the mode stands —
+  // the button that carries the ticked set into the
+  // batch settings pass.
+  Widget _buildDownloadsSection(BuildContext context) {
+    return Column(
+      key: const ValueKey<String>('clipper-downloads'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // The section's head: its name, and the tick
+        // mode's door (or its way out).
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Your downloads',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ),
+            if (_batchSelect)
+              TextButton(
+                key: const ValueKey<String>('clipper-batch-mode-off'),
+                onPressed: () => setState(() {
+                  _batchSelect = false;
+                  _batchPicked.clear();
+                }),
+                child: const Text('Cancel'),
+              )
+            else if (widget.directClipService != null)
+              TextButton(
+                key: const ValueKey<String>('clipper-batch-mode'),
+                onPressed: () => setState(() => _batchSelect = true),
+                child: const Text('Make clips in batch'),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        // One row per remembered download.
+        for (var i = 0; i < _downloads.length; i++) ...[
+          _buildDownloadRow(context, i),
+          const SizedBox(height: 8),
+        ],
+        // The tick mode's own button: the ticked set
+        // goes to the batch settings pass.
+        if (_batchSelect)
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton(
+              key: const ValueKey<String>('clipper-batch-make'),
+              onPressed: _batchPicked.isEmpty
+                  ? null
+                  : () => unawaited(
+                      _openBatchSettings([
+                        for (final record in _downloads)
+                          if (_batchPicked.contains(record.filePath)) record,
+                      ]),
+                    ),
+              child: Text(
+                'Make clips from ${_batchPicked.length} '
+                'video${_batchPicked.length == 1 ? '' : 's'}',
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  // One remembered download's row: its tick while
+  // the batch mode stands, its title and facts, and
+  // — outside the mode — its own Make clips, the
+  // single flow over this very file.
+  Widget _buildDownloadRow(BuildContext context, int index) {
+    // The record this row speaks for.
+    final record = _downloads[index];
+    return Card(
+      key: ValueKey<String>('clipper-download-$index'),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Row(
+          children: [
+            // The batch tick, while the mode stands.
+            if (_batchSelect)
+              Material(
+                type: MaterialType.transparency,
+                child: Checkbox(
+                  key: ValueKey<String>('clipper-download-tick-$index'),
+                  value: _batchPicked.contains(record.filePath),
+                  onChanged: (ticked) {
+                    setState(() {
+                      if (ticked ?? false) {
+                        _batchPicked.add(record.filePath);
+                      } else {
+                        _batchPicked.remove(record.filePath);
+                      }
+                    });
+                  },
+                ),
+              ),
+            // The title and the facts.
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    record.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '${formatClipperLength(record.duration)} \u00b7 '
+                    '${record.width}x${record.height}',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
+            // Its own Make clips, outside the mode.
+            if (!_batchSelect && widget.directClipService != null)
+              OutlinedButton(
+                key: ValueKey<String>('clipper-download-make-clips-$index'),
+                onPressed: () => _openMakeClips(
+                  ClipperResult(
+                    filePath: record.filePath,
+                    title: record.title,
+                    duration: record.duration,
+                    width: record.width,
+                    height: record.height,
+                    viewCount: record.viewCount,
+                  ),
+                  record.title,
+                  sourceAuthor: record.author,
+                ),
+                child: const Text('Make clips'),
+              ),
           ],
         ),
       ),
@@ -1073,11 +1749,7 @@ class _ClipperScreenState extends State<ClipperScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // The notice's icon.
-          Icon(
-            Icons.error_outline,
-            size: 18,
-            color: scheme.onErrorContainer,
-          ),
+          Icon(Icons.error_outline, size: 18, color: scheme.onErrorContainer),
           const SizedBox(width: 8),
           // The words themselves.
           Expanded(
@@ -1175,8 +1847,7 @@ class _ClipperScreenState extends State<ClipperScreen> {
                   child: Container(
                     // A key so tests can find the badge
                     // itself.
-                    key: const ValueKey<String>(
-                        'clipper-duration-badge'),
+                    key: const ValueKey<String>('clipper-duration-badge'),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 7,
                       vertical: 3,
@@ -1229,23 +1900,19 @@ class _ClipperScreenState extends State<ClipperScreen> {
                         height: 28,
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .primaryContainer,
+                          color: Theme.of(context).colorScheme.primaryContainer,
                           shape: BoxShape.circle,
                         ),
                         child: Text(
                           // The channel's initial, upper-cased
                           // (the first character, surrogate-
                           // safe through its rune).
-                          String.fromCharCode(
-                            info.author.trim().runes.first,
-                          ).toUpperCase(),
+                          String.fromCharCode(info.author.trim().runes.first)
+                              .toUpperCase(),
                           style: TextStyle(
                             fontSize: 13,
                             fontWeight: FontWeight.w700,
-                            color:
-                                Theme.of(context).colorScheme.primary,
+                            color: Theme.of(context).colorScheme.primary,
                           ),
                         ),
                       ),
@@ -1256,9 +1923,7 @@ class _ClipperScreenState extends State<ClipperScreen> {
                           info.author,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context)
-                              .textTheme
-                              .bodyMedium
+                          style: Theme.of(context).textTheme.bodyMedium
                               ?.copyWith(
                                 color: Theme.of(context)
                                     .colorScheme
@@ -1334,11 +1999,11 @@ class _ClipperScreenState extends State<ClipperScreen> {
                   Text(
                     _stage == ClipperDownloadStage.merging
                         ? (_progress == null
-                            ? 'Merging…'
-                            : 'Merging… ${(_progress! * 100).round()}%')
+                              ? 'Merging…'
+                              : 'Merging… ${(_progress! * 100).round()}%')
                         : (_progress == null
-                            ? 'Downloading…'
-                            : 'Downloading… ${(_progress! * 100).round()}%'),
+                              ? 'Downloading…'
+                              : 'Downloading… ${(_progress! * 100).round()}%'),
                   ),
                   const SizedBox(height: 12),
                   // The working Cancel.
@@ -1358,8 +2023,11 @@ class _ClipperScreenState extends State<ClipperScreen> {
                   // failed): the same soft notice the
                   // fetch failures wear.
                   if (_downloadNote.isNotEmpty) ...[
-                    _buildNotice(context, _downloadNote,
-                        key: const ValueKey<String>('clipper-note')),
+                    _buildNotice(
+                      context,
+                      _downloadNote,
+                      key: const ValueKey<String>('clipper-note'),
+                    ),
                     const SizedBox(height: 12),
                   ],
                   // Download: the file lands in a new
@@ -1395,8 +2063,7 @@ class _ClipperScreenState extends State<ClipperScreen> {
                       child: OutlinedButton(
                         // A key so tests can press the very
                         // button.
-                        key: const ValueKey<String>(
-                            'clipper-make-clips'),
+                        key: const ValueKey<String>('clipper-make-clips'),
                         onPressed: () => _startDownload(makeClips: true),
                         child: const Row(
                           mainAxisSize: MainAxisSize.min,
@@ -1444,9 +2111,8 @@ class _ClipperScreenState extends State<ClipperScreen> {
         // The picker's label.
         Text(
           'Quality',
-          style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
+          style: Theme.of(context).textTheme.titleSmall
+              ?.copyWith(fontWeight: FontWeight.w700),
         ),
         const SizedBox(height: 8),
         // One row per option, tallest first (the list's
@@ -1484,9 +2150,7 @@ class _ClipperScreenState extends State<ClipperScreen> {
         decoration: BoxDecoration(
           // The pick stands on the accent-tinted surface;
           // the rest on the theme's soft surface.
-          color: selected
-              ? scheme.primaryContainer
-              : scheme.surfaceContainer,
+          color: selected ? scheme.primaryContainer : scheme.surfaceContainer,
           borderRadius: BorderRadius.circular(AppSpacing.controlRadius),
           // The pick wears the accent's hairline.
           border: Border.all(
@@ -1509,9 +2173,8 @@ class _ClipperScreenState extends State<ClipperScreen> {
             // The height in strong type ("1080p").
             Text(
               option.heightLabel,
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
+              style: Theme.of(context).textTheme.titleMedium
+                  ?.copyWith(fontWeight: FontWeight.w700),
             ),
             const SizedBox(width: 10),
             // The finished file's facts as one quiet line:
@@ -1520,13 +2183,12 @@ class _ClipperScreenState extends State<ClipperScreen> {
               child: Text(
                 option.sizeBytes > 0
                     ? '${option.container.toUpperCase()} · '
-                        'about ${formatBytes(option.sizeBytes)}'
+                          'about ${formatBytes(option.sizeBytes)}'
                     : option.container.toUpperCase(),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                    ),
+                style: Theme.of(context).textTheme.bodyMedium
+                    ?.copyWith(color: scheme.onSurfaceVariant),
               ),
             ),
           ],
@@ -1574,9 +2236,9 @@ class _SpecChip extends StatelessWidget {
           Text(
             label,
             style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  fontWeight: FontWeight.w600,
-                  color: scheme.onSurface,
-                ),
+              fontWeight: FontWeight.w600,
+              color: scheme.onSurface,
+            ),
           ),
         ],
       ),
