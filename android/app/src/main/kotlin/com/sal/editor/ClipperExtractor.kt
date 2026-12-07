@@ -29,6 +29,9 @@
 //   method "extract", argument {"videoId": "<11 chars>"}
 //   success: {"title", "author", "durationSeconds",
 //             "thumbnailUrl", "streams": [ {stream map}, ... ]}
+//   method "extractChannel", argument {"url": "<channel URL>"}
+//   success: {"name", "avatarUrl", "subscriberCount",
+//             "videos": [ {video item map}, ... ]}
 //   failure: a PlatformException whose CODE names the
 //   failure ("unavailable", "ageRestricted", "liveStream",
 //   "paid", "geoBlocked", "captcha", "network",
@@ -64,6 +67,7 @@ import org.schabi.newpipe.extractor.exceptions.SignInConfirmNotBotException
 import org.schabi.newpipe.extractor.exceptions.YoutubeMusicPremiumContentException
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
+import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.StreamType
 import org.schabi.newpipe.extractor.stream.VideoStream
 import java.util.concurrent.TimeUnit
@@ -217,6 +221,143 @@ object ClipperExtractor {
         }
     }
 
+    // Answers one "extractChannel" channel call for the
+    // channel [url] names (wave 86): the channel's facts
+    // and its recent videos, on the same background lane
+    // and under the same named errors as "extract" (see
+    // the file header). The payload:
+    //   {"name", "avatarUrl", "subscriberCount",
+    //    "videos": [ {"url", "title", "durationSeconds",
+    //                 "viewCount", "thumbnailUrl",
+    //                 "live", "short"}, ... ]}
+    // A count the extractor could not state is -1 (Dart
+    // shows no count rather than a wrong one); a live
+    // item's length is its stated -1, with "live"
+    // carrying the reason.
+    fun extractChannel(url: String?, result: MethodChannel.Result) {
+        // No URL, no extraction: a named refusal, never
+        // a crash on an empty question.
+        if (url.isNullOrEmpty()) {
+            result.error("unavailable", "No channel link was given", null)
+            return
+        }
+        executor.execute {
+            try {
+                // The extraction itself (may throw — mapped
+                // to its named error just below).
+                val payload = extractChannelBlocking(url)
+                mainHandler.post { result.success(payload) }
+            } catch (error: Throwable) {
+                // The failure's named code and real words.
+                val code = errorCodeFor(error)
+                val message = error.message ?: error.toString()
+                mainHandler.post { result.error(code, message, null) }
+            }
+        }
+    }
+
+    // The channel extraction itself, on the background
+    // lane: fetch the channel's page of facts through
+    // the extractor, then read its VIDEOS tab's first
+    // page of items — the recent videos the channel
+    // screen lists. Facts a read cannot state are read
+    // under their own guards (the video path's
+    // thumbnail habit): a missing avatar or a hidden
+    // subscriber count must never fail the whole fetch.
+    private fun extractChannelBlocking(url: String): Map<String, Any?> {
+        ensureInitialized()
+        // The YouTube service and this channel's
+        // extractor, addressed by the URL Dart built
+        // (handle, /channel/, /c/ and /user/ forms all
+        // resolve through the service's link handler).
+        val service = NewPipe.getService(ServiceList.YouTube.serviceId)
+        val extractor = service.getChannelExtractor(url)
+        // The fetch: this is the call that refuses the
+        // unreachable ones (a terminated channel, a link
+        // that names nothing) — its exceptions are
+        // mapped by errorCodeFor.
+        extractor.fetchPage()
+
+        // The channel's picture: the widest avatar the
+        // extractor offered, or "" when it offered none
+        // (the header then shows the name's initial).
+        val avatarUrl = try {
+            extractor.avatars.maxByOrNull { it.width }?.url ?: ""
+        } catch (ignored: Exception) {
+            ""
+        }
+        // The subscriber count, or -1 when the channel
+        // hides it / the extractor could not state it.
+        val subscriberCount = try {
+            extractor.subscriberCount
+        } catch (ignored: Exception) {
+            -1L
+        }
+
+        // The videos tab: the channel's tabs as link
+        // handlers — the one whose content filters name
+        // "videos" is the recent-videos list. A channel
+        // whose tabs cannot be read answers with an
+        // empty list (Dart says so plainly) rather than
+        // failing the facts that DID land.
+        val tabs = try {
+            extractor.tabs
+        } catch (ignored: Exception) {
+            emptyList()
+        }
+        val videosTab = tabs.firstOrNull {
+            it.contentFilters.contains("videos")
+        } ?: tabs.firstOrNull { it.url.contains("/videos") }
+
+        // The tab's first page of items, as plain maps:
+        // stream items only (a stray channel or playlist
+        // entry is not a downloadable video), capped at
+        // the page the extractor answered (and never
+        // more than 30 rows — one screen's worth).
+        val videos = ArrayList<Map<String, Any?>>()
+        if (videosTab != null) {
+            val tabExtractor = service.getChannelTabExtractor(videosTab)
+            tabExtractor.fetchPage()
+            for (item in tabExtractor.initialPage.items) {
+                if (item !is StreamInfoItem) continue
+                // The item's picture: the widest thumbnail
+                // offered, or "" (the row then shows its
+                // placeholder).
+                val thumbnailUrl = try {
+                    item.thumbnails.maxByOrNull { it.width }?.url ?: ""
+                } catch (ignored: Exception) {
+                    ""
+                }
+                // Whether the item is a broadcast rather
+                // than a finished video.
+                val streamType = item.streamType
+                videos.add(
+                    mapOf(
+                        "url" to (item.url ?: ""),
+                        "title" to (item.name ?: ""),
+                        // Seconds; a live item states -1.
+                        "durationSeconds" to item.duration,
+                        // -1 when YouTube states none.
+                        "viewCount" to item.viewCount,
+                        "thumbnailUrl" to thumbnailUrl,
+                        "live" to (streamType == StreamType.LIVE_STREAM ||
+                            streamType == StreamType.AUDIO_LIVE_STREAM),
+                        "short" to item.isShortFormContent
+                    )
+                )
+                if (videos.size >= 30) break
+            }
+        }
+
+        // The payload Dart's fetchChannel reads.
+        return mapOf(
+            "name" to (extractor.name ?: ""),
+            "avatarUrl" to avatarUrl,
+            "subscriberCount" to subscriberCount,
+            "videos" to videos
+        )
+    }
+
     // The extraction itself, on the background lane: fetch
     // the video's page of facts through the extractor, then
     // read off everything Dart's confirm card and quality
@@ -274,11 +415,15 @@ object ClipperExtractor {
         // The payload Dart's fetchInfo reads. Length is in
         // seconds; a video whose length the extractor could
         // not state answers 0, which Dart shows as "no
-        // length" rather than a wrong one.
+        // length" rather than a wrong one. The view count
+        // (wave 88) rides along for the Fact card: the
+        // extractor's own -1 for an unstated count, which
+        // Dart carries as "no count" the same way.
         return mapOf(
             "title" to (extractor.name ?: ""),
             "author" to (extractor.uploaderName ?: ""),
             "durationSeconds" to maxOf(0L, extractor.length),
+            "viewCount" to extractor.viewCount,
             "thumbnailUrl" to thumbnailUrl,
             "streams" to streams
         )
