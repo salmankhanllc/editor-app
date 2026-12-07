@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The PlayCut adaptive icon (wave 86's rename): the yellow
+     cut-play mark (@mipmap/ic_launcher_foreground, the mark lifted
+     from the brand master) over the icon's own black
+     (@color/ic_launcher_background). Android 8+ launchers mask
+     this pair into their own shape; older Android keeps using the
+     legacy mipmap PNGs, which carry the same design full-bleed. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@mipmap/ic_launcher_foreground" />
+</adaptive-icon>
