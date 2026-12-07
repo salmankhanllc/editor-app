@@ -177,6 +177,44 @@ Future<Map<String, dynamic>> _channelExtract(String videoId) async {
   return payload;
 }
 
+// Answers the extraction payload for one CHANNEL: the
+// plain map the "editor/clipper" channel answers for
+// its "extractChannel" method (name, avatarUrl,
+// subscriberCount, and the videos list of plain item
+// maps — see ClipperExtractor.kt). The production
+// answer asks the platform (see
+// _channelExtractChannel); tests inject a fabricated
+// payload, so no test ever needs a phone or the
+// network.
+typedef ClipperChannelExtract = Future<Map<String, dynamic>> Function(
+  String channelUrl,
+);
+
+// The production channel extraction (see
+// [ClipperChannelExtract]): asks the platform channel
+// to run NewPipeExtractor on the channel the URL
+// names. Its failures arrive with the same named
+// codes as the video path's, and clipperExceptionFor
+// gives them the same plain words.
+Future<Map<String, dynamic>> _channelExtractChannel(
+  String channelUrl,
+) async {
+  // The channel's answer (null only when the platform
+  // had nothing to say at all — answered as a failed
+  // fetch below, never as an empty channel).
+  final payload = await _clipperChannel.invokeMapMethod<String, dynamic>(
+    'extractChannel',
+    {'url': channelUrl},
+  );
+  if (payload == null) {
+    throw const ClipperException(
+      ClipperErrorKind.unavailable,
+      'This channel could not be fetched.',
+    );
+  }
+  return payload;
+}
+
 // Builds the confirm card's facts from one extraction
 // payload (fix #2): the payload's stream maps become
 // candidate facts (see _candidateFromStreamMap), the pure
@@ -218,13 +256,76 @@ ClipperVideoInfo clipperInfoFromExtractPayload(
   // not stated; the card then shows no length rather than
   // a wrong one).
   final seconds = (payload['durationSeconds'] as num?)?.toInt() ?? 0;
+  // The view count (-1 = not stated → null, the
+  // channel payload's own shape, wave 88): the Fact
+  // card counts up to it, and an unstated count must
+  // never become a stated one.
+  final views = (payload['viewCount'] as num?)?.toInt() ?? -1;
   return ClipperVideoInfo(
     videoId: videoId,
     title: payload['title'] as String? ?? '',
     author: payload['author'] as String? ?? '',
     duration: Duration(seconds: seconds),
+    viewCount: views >= 0 ? views : null,
     thumbnailUrl: payload['thumbnailUrl'] as String? ?? '',
     options: options,
+  );
+}
+
+// Builds the channel screen's facts from one channel
+// extraction payload (wave 86): the channel's own
+// facts ride along, and each video item map becomes a
+// [ClipperChannelVideo] — its watch URL read by the
+// one video-id parser, so an item whose URL names no
+// video (a stray playlist or channel entry in the
+// list) is skipped, never offered as a download that
+// cannot start. A count the extractor could not state
+// (its -1) becomes null — the screen shows no count
+// rather than a wrong one; a length it could not
+// state (a live item) becomes zero, with the item's
+// live flag carrying the reason.
+ClipperChannelInfo clipperChannelFromExtractPayload(
+  Map<String, dynamic> payload,
+) {
+  // The videos, in the payload's own order.
+  final videos = <ClipperChannelVideo>[];
+  // The payload's video list (absent = none listed).
+  final rawVideos = payload['videos'];
+  if (rawVideos is List) {
+    for (final raw in rawVideos) {
+      if (raw is! Map) continue;
+      // The item as a plain map.
+      final map = raw.cast<String, dynamic>();
+      // The item's video id, from its watch URL (null =
+      // not a video at all: skipped, see the note above).
+      final videoId =
+          extractYouTubeVideoId(map['url'] as String? ?? '');
+      if (videoId == null) continue;
+      // The length, in the seconds the extractor
+      // stated (a live item states none: -1, or 0 —
+      // both become zero here).
+      final seconds = (map['durationSeconds'] as num?)?.toInt() ?? 0;
+      // The view count (-1 = not stated → null).
+      final views = (map['viewCount'] as num?)?.toInt() ?? -1;
+      videos.add(ClipperChannelVideo(
+        videoId: videoId,
+        title: map['title'] as String? ?? '',
+        duration: Duration(seconds: seconds > 0 ? seconds : 0),
+        viewCount: views >= 0 ? views : null,
+        thumbnailUrl: map['thumbnailUrl'] as String? ?? '',
+        isLive: map['live'] as bool? ?? false,
+      ));
+    }
+  }
+  // The subscriber count (-1 = hidden or unstated →
+  // null, the header then shows no count).
+  final subscribers =
+      (payload['subscriberCount'] as num?)?.toInt() ?? -1;
+  return ClipperChannelInfo(
+    name: payload['name'] as String? ?? '',
+    avatarUrl: payload['avatarUrl'] as String? ?? '',
+    subscriberCount: subscribers >= 0 ? subscribers : null,
+    videos: videos,
   );
 }
 
@@ -437,6 +538,12 @@ class YoutubeClipperSource implements ClipperSource {
   // with no phone and no network.
   final ClipperExtract? _extractOverride;
 
+  // The injected CHANNEL extraction answer (wave 86;
+  // null = ask the platform channel — see
+  // _channelPayload). Tests inject a fabricated channel
+  // payload, the fetchInfo override's twin.
+  final ClipperChannelExtract? _channelExtractOverride;
+
   // The stall watchdog's patience for downloads: how long
   // a wait with no bytes may run before the attempt is
   // aborted as stalled (20 s in the app; tests shrink it
@@ -454,6 +561,7 @@ class YoutubeClipperSource implements ClipperSource {
     http.Client Function()? httpClientFactory,
     ClipperUrlRefetch? urlRefetch,
     ClipperExtract? extract,
+    ClipperChannelExtract? channelExtract,
     Duration stallTimeout = const Duration(seconds: 20),
     Duration retryBackoff = const Duration(milliseconds: 250),
   })  : _filesDirOverride = filesDirPath,
@@ -461,6 +569,7 @@ class YoutubeClipperSource implements ClipperSource {
         _httpClientFactory = httpClientFactory ?? http.Client.new,
         _urlRefetchOverride = urlRefetch,
         _extractOverride = extract,
+        _channelExtractOverride = channelExtract,
         _stallWatchdog = stallTimeout,
         _retryPauseUnit = retryBackoff;
 
@@ -553,6 +662,40 @@ class YoutubeClipperSource implements ClipperSource {
       rethrow;
     } catch (error) {
       // The channel's or the network's words, named.
+      throw clipperExceptionFor(error);
+    }
+  }
+
+  // The channel extraction payload for [channelUrl]
+  // (wave 86): the injected answer wins (tests);
+  // production asks the platform channel, which runs
+  // NewPipeExtractor's channel path on the phone (see
+  // _channelExtractChannel and ClipperExtractor.kt).
+  Future<Map<String, dynamic>> _channelPayload(String channelUrl) {
+    // The injected answer wins (tests).
+    final override = _channelExtractOverride;
+    if (override != null) return override(channelUrl);
+    return _channelExtractChannel(channelUrl);
+  }
+
+  @override
+  Future<ClipperChannelInfo> fetchChannel(String channelUrl) async {
+    try {
+      // The channel extraction: the channel's facts and
+      // its videos tab, through the same engine and the
+      // same named failures as the video path.
+      final payload = await _channelPayload(channelUrl);
+      // The payload as the screen's facts (an item
+      // whose URL names no video is skipped there —
+      // see clipperChannelFromExtractPayload).
+      return clipperChannelFromExtractPayload(payload);
+    } on ClipperException {
+      // One of ours: untouched.
+      rethrow;
+    } catch (error) {
+      // The channel's or the network's words, named by
+      // the one mapper — the same voice as the video
+      // path (see clipperExceptionFor).
       throw clipperExceptionFor(error);
     }
   }
