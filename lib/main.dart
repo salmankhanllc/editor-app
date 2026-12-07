@@ -1,6 +1,9 @@
 // main.dart — app entry point.
 //
-// "Cutroom" is a clipper (wave 85's pivot): paste a
+// "PlayCut" is a clipper (wave 85's pivot; renamed
+// from Cutroom in wave 86 — the label and icon only;
+// the package, the update line and every on-disk
+// format kept their names): paste a
 // YouTube link or pick a video from the phone, and
 // the app finds its strongest moments and makes
 // short 9:16 clips from them — on the phone, nothing
@@ -150,7 +153,7 @@ class _EditorAppState extends State<EditorApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Cutroom',
+      title: 'PlayCut',
       // No debug banner ribbon (Wave 21): it only ever showed
       // in debug builds, and the design screenshots are captured
       // in one — the ribbon is not part of the design.
