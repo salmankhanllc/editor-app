@@ -299,10 +299,15 @@ void main() {
 
     // The export call among a render's runner calls: the
     // one carrying the filter graph (the service tests'
-    // own finder).
+    // own finder). Since wave 89's strip-recipe
+    // correction the strip encode carries a graph too —
+    // it ends at its .apng, the export at the clip, which
+    // is what tells them apart.
     List<String> exportCallOf(FakeFfmpegRunner runner) {
       return runner.calls.firstWhere(
-        (args) => args.contains('-filter_complex'),
+        (args) =>
+            args.contains('-filter_complex') &&
+            args.last.endsWith('.mp4'),
       );
     }
 
