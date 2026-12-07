@@ -67,7 +67,7 @@ class LegalScreen extends StatelessWidget {
             trailing: const Icon(Icons.chevron_right),
             onTap: () => showLicensePage(
               context: context,
-              applicationName: 'Cutroom',
+              applicationName: 'PlayCut',
               applicationVersion: versionLabel,
             ),
           ),
@@ -86,7 +86,7 @@ class TermsScreen extends StatelessWidget {
     return const _LegalTextScreen(
       title: 'Terms of Service',
       paragraphs: [
-        'Cutroom is a video clipping app that runs on your '
+        'PlayCut is a video clipping app that runs on your '
             'phone: it fetches a video, finds its moments and '
             'makes short clips from them. By using it, you agree '
             'to these terms.',
@@ -121,7 +121,7 @@ class PrivacyScreen extends StatelessWidget {
     return const _LegalTextScreen(
       title: 'Privacy Policy',
       paragraphs: [
-        'Cutroom keeps your information on your phone. Your '
+        'PlayCut keeps your information on your phone. Your '
             'sounds, your brand kit, your settings and your '
             'account are stored only on this device, and are '
             'never uploaded anywhere.',
