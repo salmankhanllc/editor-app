@@ -3,7 +3,8 @@
 // Until wave 84 this file carried the four-tab editor
 // shell (Home / Templates / Library / Me) and every
 // door into the timeline editor. Wave 85 is sal's
-// pivot: Cutroom is a CLIPPER now — the heavy editor
+// pivot: the app (PlayCut since wave 86's rename) is
+// a CLIPPER now — the heavy editor
 // is gone, and the shell is four tabs around the one
 // job:
 //
@@ -42,6 +43,7 @@ import '../engine/sfx_preview.dart';
 import '../engine/sfx_service.dart';
 import '../settings/editor_defaults.dart';
 import '../storage/brand_store.dart';
+import '../storage/look_store.dart';
 import '../storage/media_saver.dart';
 import '../storage/my_sounds_store.dart';
 import '../storage/project_library.dart';
@@ -127,6 +129,9 @@ class _AppShellState extends State<AppShell> {
   // The stores the tabs share, all over the one
   // string store the app was handed.
   late final BrandStore _brandStore = BrandStore(widget.keyValueStore);
+  // The saved matched looks' shelf (wave 89), over
+  // the same string store.
+  late final LookStore _lookStore = LookStore(widget.keyValueStore);
   late final MySoundsStore _mySoundsStore =
       AppMySoundsStore(widget.keyValueStore);
   late final DefaultsStore _defaultsStore =
@@ -151,6 +156,7 @@ class _AppShellState extends State<AppShell> {
                 createDefaultDirectClipService(),
             directClipSessionStore: widget.directClipSessionStore,
             brandStore: _brandStore,
+            lookStore: _lookStore,
             probe: widget.probe,
             mediaSaver: widget.mediaSaver,
             videoPicker: widget.videoPicker,
