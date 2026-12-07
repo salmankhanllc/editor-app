@@ -82,6 +82,12 @@ String clipDisplayName(DateTime when) => _datedName(when, 'mp4', 'Clip');
 // what makes the Android side file it under the PNG type.
 String postImageDisplayName(DateTime when) => _datedName(when, 'png', 'Post');
 
+// The Cover Maker's name (wave 87):
+// "Editor_Cover_20261128_224501.png" — a made cover, saved
+// through the image route into the Pictures/Editor album
+// like every still this app saves.
+String coverDisplayName(DateTime when) => _datedName(when, 'png', 'Cover');
+
 // The shared date-based name builder behind the display names:
 // "Editor_<yyyyMMdd>_<HHmmss>.<extension>", with an optional
 // [infix] word between "Editor_" and the date ("Editor_Draft_…").
