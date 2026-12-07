@@ -41,8 +41,10 @@ import 'dart:ui' as ui;
 import 'package:characters/characters.dart';
 import 'package:flutter/painting.dart';
 
+import '../models/logo_settings.dart';
 import '../models/sticker_settings.dart';
 import '../models/title_settings.dart';
+import 'fact_card.dart';
 
 // Draws overlay PNGs (titles, stickers, badges). One instance is
 // reusable; every call writes a complete new file.
@@ -677,6 +679,737 @@ class TitlePngRenderer {
     outlinePainter.dispose();
     fillPainter.dispose();
     return path;
+  }
+
+  // Draws an opening TITLE CARD (wave 86, the Showcase
+  // style): a full-canvas transparent PNG carrying the
+  // SOURCE VIDEO'S OWN title in clean type — a short
+  // accent rule, the title itself in large quiet
+  // letters, and the channel's name beneath in small
+  // spaced capitals — centred a breath above the
+  // frame's middle, so the export can lay it over the
+  // clip's own (blur-filled) picture for its opening
+  // seconds. The words are the video's, handed in by
+  // the caller: this draws exactly what it is given
+  // and invents nothing — an empty author simply
+  // leaves the channel line off. Returns the path
+  // written, like every render here.
+  Future<String> renderTitleCard({
+    required String title,
+    required String author,
+    required int width,
+    required int height,
+    String? outputPath,
+    // The accent the rule wears (ARGB): the style's
+    // own colour — white for Showcase's clean look.
+    // Null draws the standing clipper yellow.
+    int? accentArgb,
+  }) async {
+    // The drawing's measures, all from the canvas
+    // width so the card scales with the export: the
+    // title's type at about a nineteenth of the width
+    // (57 px on the 1080-wide canvas — a heading, not
+    // a shout), the channel line at about half that,
+    // the rule a short bar a twentieth of the width.
+    final titleSize = width * 0.053;
+    final authorSize = width * 0.028;
+    final ruleWidth = width * 0.11;
+    final ruleHeight = (width * 0.006).clamp(3.0, 10.0);
+    // The text's measure: titles wrap inside 84% of
+    // the canvas, centred.
+    final textWidth = width * 0.84;
+    final textLeft = (width - textWidth) / 2;
+
+    // The title painter: clean type — semibold, white,
+    // a whisper of letter spacing, centred, wrapped.
+    final titlePainter = TextPainter(
+      text: TextSpan(
+        text: title,
+        style: TextStyle(
+          fontSize: titleSize,
+          fontWeight: FontWeight.w600,
+          color: const Color(0xFFFFFFFF),
+          letterSpacing: titleSize * 0.01,
+          height: 1.25,
+        ),
+      ),
+      textAlign: TextAlign.center,
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: textWidth);
+
+    // The channel painter, when a channel is known:
+    // small capitals, widely spaced, white at a softer
+    // strength — a credit line, not a second title.
+    final authorPainter = author.trim().isEmpty
+        ? null
+        : (TextPainter(
+            text: TextSpan(
+              text: author.trim().toUpperCase(),
+              style: TextStyle(
+                fontSize: authorSize,
+                fontWeight: FontWeight.w500,
+                color: const Color(0xB3FFFFFF),
+                letterSpacing: authorSize * 0.32,
+              ),
+            ),
+            textAlign: TextAlign.center,
+            textDirection: TextDirection.ltr,
+          )..layout(maxWidth: textWidth));
+
+    // The block's whole height: rule, a breath, the
+    // title's lines, a breath, the channel line when
+    // one stands. The block is centred on 48% of the
+    // frame height — a breath above the middle, where
+    // title cards rest.
+    final gapAfterRule = titleSize * 0.55;
+    final gapAfterTitle = titleSize * 0.5;
+    final blockHeight = ruleHeight +
+        gapAfterRule +
+        titlePainter.height +
+        (authorPainter == null
+            ? 0.0
+            : gapAfterTitle + authorPainter.height);
+    var y = height * 0.48 - blockHeight / 2;
+
+    // Draw: the rule first, then the title, then the
+    // channel line — each centred on the canvas.
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(
+          (width - ruleWidth) / 2,
+          y,
+          ruleWidth,
+          ruleHeight,
+        ),
+        Radius.circular(ruleHeight / 2),
+      ),
+      Paint()..color = Color(accentArgb ?? clipperAccentArgb),
+    );
+    y += ruleHeight + gapAfterRule;
+    titlePainter.paint(canvas, Offset(textLeft, y));
+    y += titlePainter.height;
+    if (authorPainter != null) {
+      y += gapAfterTitle;
+      authorPainter.paint(canvas, Offset(textLeft, y));
+    }
+    final picture = recorder.endRecording();
+
+    // Rasterise and write the PNG, the shared way.
+    return _encodeAndWrite(
+      picture,
+      width,
+      height,
+      outputPath,
+      'editor_title_card.png',
+    );
+  }
+
+  // Draws the END CARD (wave 89): a full-canvas
+  // closing card for a clip's last seconds — a solid
+  // near-black frame carrying the CREATOR'S OWN
+  // branding: the source video's CHANNEL name in
+  // clean type (the title card's own hand, at rest
+  // instead of over the picture), the accent rule
+  // above it, and the user's brand-kit logo above
+  // that when the kit holds one. There is NO PlayCut
+  // mark on it, ever: the card is the creator's
+  // sign-off, not the app's watermark (the fence in
+  // SPEC.md — the app never marks its clips). The
+  // words and the logo are exactly what the caller
+  // hands in: an empty channel name leaves the name
+  // off (the logo then stands alone), and a logo
+  // file that cannot be read is skipped, never
+  // fatal — the cover's logo rule. Returns the path
+  // written, like every render here.
+  Future<String> renderEndCard({
+    required String channelName,
+    required String? logoPath,
+    required int width,
+    required int height,
+    String? outputPath,
+    // The accent the rule wears (ARGB): the accent
+    // in force for the clip (the kit's, the style's).
+    // Null draws the standing clipper yellow.
+    int? accentArgb,
+  }) async {
+    // The drawing's measures, from the canvas width
+    // like the title card's: the name's type a
+    // heading's size, the rule a short bar, the logo
+    // at most a third of the width.
+    final nameSize = width * 0.055;
+    final ruleWidth = width * 0.11;
+    final ruleHeight = (width * 0.006).clamp(3.0, 10.0);
+    final textWidth = width * 0.84;
+    final textLeft = (width - textWidth) / 2;
+
+    // The logo, decoded first (its drawn height
+    // shapes the block): the kit's own file, drawn
+    // whole at its own aspect. A file that cannot be
+    // read draws nothing (see the header).
+    ui.Image? logoImage;
+    if (logoPath != null) {
+      try {
+        final logoBytes = await File(logoPath).readAsBytes();
+        final logoCodec = await ui.instantiateImageCodec(logoBytes);
+        logoImage = (await logoCodec.getNextFrame()).image;
+      } catch (_) {
+        // The logo is skipped (see the header).
+        logoImage = null;
+      }
+    }
+    final logoWidth = logoImage == null ? 0.0 : width * 0.34;
+    final logoHeight = logoImage == null
+        ? 0.0
+        : logoWidth * logoImage.height / logoImage.width;
+
+    // The channel painter, when a channel is known:
+    // clean semibold white, centred, wrapped — the
+    // title card's credit hand at heading size. An
+    // unknown channel leaves the painter null and
+    // the logo stands alone.
+    final name = channelName.trim();
+    final namePainter = name.isEmpty
+        ? null
+        : (TextPainter(
+            text: TextSpan(
+              text: name,
+              style: TextStyle(
+                fontSize: nameSize,
+                fontWeight: FontWeight.w600,
+                color: const Color(0xFFFFFFFF),
+                letterSpacing: nameSize * 0.01,
+                height: 1.25,
+              ),
+            ),
+            textAlign: TextAlign.center,
+            textDirection: TextDirection.ltr,
+          )..layout(maxWidth: textWidth));
+
+    // The block's whole height: the logo, a breath,
+    // the rule, a breath, the name — centred on the
+    // frame's middle, where a sign-off rests.
+    final gapAfterLogo = nameSize * 0.8;
+    final gapAfterRule = nameSize * 0.55;
+    final blockHeight = logoHeight +
+        (logoImage != null && namePainter != null ? gapAfterLogo : 0.0) +
+        (namePainter != null ? ruleHeight + gapAfterRule : 0.0) +
+        (namePainter?.height ?? 0.0);
+    var y = height / 2 - blockHeight / 2;
+
+    // Draw: the solid frame first, then the block —
+    // logo, rule, name, each centred on the canvas.
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    );
+    canvas.drawRect(
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+      Paint()..color = const Color(0xFF111111),
+    );
+    if (logoImage != null) {
+      canvas.drawImageRect(
+        logoImage,
+        Rect.fromLTWH(
+          0,
+          0,
+          logoImage.width.toDouble(),
+          logoImage.height.toDouble(),
+        ),
+        Rect.fromLTWH(
+          (width - logoWidth) / 2,
+          y,
+          logoWidth,
+          logoHeight,
+        ),
+        Paint()..filterQuality = ui.FilterQuality.high,
+      );
+      y += logoHeight;
+      if (namePainter != null) y += gapAfterLogo;
+      logoImage.dispose();
+    }
+    if (namePainter != null) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(
+            (width - ruleWidth) / 2,
+            y,
+            ruleWidth,
+            ruleHeight,
+          ),
+          Radius.circular(ruleHeight / 2),
+        ),
+        Paint()..color = Color(accentArgb ?? clipperAccentArgb),
+      );
+      y += ruleHeight + gapAfterRule;
+      namePainter.paint(canvas, Offset(textLeft, y));
+    }
+    final picture = recorder.endRecording();
+
+    // Rasterise and write the PNG, the shared way.
+    return _encodeAndWrite(
+      picture,
+      width,
+      height,
+      outputPath,
+      'editor_end_card.png',
+    );
+  }
+
+  // Draws ONE FRAME of the animated FACT CARD (wave
+  // 88, engine/fact_card.dart): a band-sized PNG —
+  // the export frame's width, the card's own height —
+  // holding the fact card at the instant [state]
+  // describes: the dark panel with its accent rule,
+  // the source video's own title as its heading, and
+  // the fact rows standing at that instant (their
+  // labels in small capitals, their values bold, a
+  // counting fact's number mid-climb). The card's
+  // whole fade and rise ride IN the pixels (the panel
+  // is composited at the state's solidity, lowered
+  // by the state's shift), so the strip the frames
+  // join into needs no graph-side animation at all —
+  // the export simply lays the strip down for the
+  // card's window (the caption strip's economy, one
+  // band input for the whole animation). The words
+  // are the facts the caller handed in — this draws
+  // exactly what [data] holds and invents nothing.
+  // Returns the path written, like every render here.
+  Future<String> renderFactCardFrame({
+    required FactCardData data,
+    required FactCardFrameState state,
+    required int width,
+    String? outputPath,
+    // The accent the rule wears (ARGB): the style's
+    // own colour, or the brand kit's when one stands
+    // (the render's accent-in-force rule). Null draws
+    // the standing clipper yellow.
+    int? accentArgb,
+  }) async {
+    // The card's measurements at this width (the one
+    // source the drawing and the placement both read).
+    final metrics = FactCardMetrics(width);
+    final hasTitle = data.titleLine != null;
+    // The panel's and the band's sizes, whole pixels.
+    final panelWidth = metrics.panelWidth.round();
+    final panelHeight = metrics
+        .panelHeight(rowCount: data.rows.length, hasTitle: hasTitle)
+        .round();
+    final bandHeight = metrics
+        .bandHeight(rowCount: data.rows.length, hasTitle: hasTitle)
+        .round();
+
+    // A colour at a fraction of its own strength: the
+    // rows fade in with their alpha scaled (drawn over
+    // the panel in the same picture, so a faded row
+    // blends into the panel exactly as a fade should).
+    Color faded(int argb, double strength) => Color.fromRGBO(
+          (argb >> 16) & 0xFF,
+          (argb >> 8) & 0xFF,
+          argb & 0xFF,
+          ((argb >> 24) & 0xFF) / 255 * strength,
+        );
+
+    // ---- the card itself, drawn on its own canvas --
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, panelWidth.toDouble(), panelHeight.toDouble()),
+    );
+    // The panel: the Clipper box's near-black, a
+    // breath off solid, its corners rounded like the
+    // heading box's.
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(0, 0, panelWidth.toDouble(), panelHeight.toDouble()),
+        Radius.circular(width * 0.018),
+      ),
+      Paint()..color = const Color(0xF2111111),
+    );
+    // The text's measure: the panel less its padding.
+    final textWidth = panelWidth - metrics.padX * 2;
+    // The heading block, when the card carries a
+    // title: the accent rule, then the title itself —
+    // ONE line, ellipsised by the layout when the
+    // video's title runs long (the card never wraps
+    // its heading into a paragraph).
+    var rowsTop = metrics.padTop;
+    if (hasTitle) {
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(
+            metrics.padX,
+            metrics.padTop,
+            metrics.ruleWidth,
+            metrics.ruleHeight,
+          ),
+          Radius.circular(metrics.ruleHeight / 2),
+        ),
+        Paint()..color = Color(accentArgb ?? clipperAccentArgb),
+      );
+      final titlePainter = TextPainter(
+        text: TextSpan(
+          text: data.titleLine,
+          style: TextStyle(
+            fontFamily: 'Inter',
+            fontSize: metrics.titleSize,
+            fontWeight: FontWeight.w600,
+            color: const Color(0xFFFFFFFF),
+            letterSpacing: metrics.titleSize * 0.01,
+          ),
+        ),
+        textAlign: TextAlign.left,
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+        ellipsis: '\u2026',
+      )..layout(maxWidth: textWidth);
+      titlePainter.paint(
+        canvas,
+        Offset(
+          metrics.padX,
+          metrics.padTop + metrics.ruleHeight + metrics.gapAfterRule,
+        ),
+      );
+      titlePainter.dispose();
+      // The rows start under the heading block.
+      rowsTop += metrics.ruleHeight +
+          metrics.gapAfterRule +
+          metrics.titleLineHeight +
+          metrics.gapAfterTitle;
+    }
+    // The rows standing at this instant: each at ITS
+    // OWN height (its index in the card's list — a
+    // row that appears late never pulls the rows
+    // above it down), its label left, its value
+    // right, both faded by the row's own solidity.
+    for (final row in state.rows) {
+      // This row's vertical span and centre.
+      final rowTop = rowsTop + row.index * metrics.rowHeight;
+      final rowCentre = rowTop + metrics.rowHeight / 2;
+      // The label: small capitals, softly lit.
+      final labelPainter = TextPainter(
+        text: TextSpan(
+          text: row.fact.label,
+          style: TextStyle(
+            fontFamily: 'Inter',
+            fontSize: metrics.labelSize,
+            fontWeight: FontWeight.w600,
+            color: faded(0xB3FFFFFF, row.opacity),
+            letterSpacing: metrics.labelSize * 0.08,
+          ),
+        ),
+        textAlign: TextAlign.left,
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+        ellipsis: '\u2026',
+      )..layout(maxWidth: textWidth * 0.45);
+      labelPainter.paint(
+        canvas,
+        Offset(metrics.padX, rowCentre - labelPainter.height / 2),
+      );
+      labelPainter.dispose();
+      // The value: bold, right-aligned to the panel's
+      // padded edge.
+      final valuePainter = TextPainter(
+        text: TextSpan(
+          text: row.valueText,
+          style: TextStyle(
+            fontFamily: 'Inter',
+            fontSize: metrics.valueSize,
+            fontWeight: FontWeight.w700,
+            color: faded(0xFFFFFFFF, row.opacity),
+          ),
+        ),
+        textAlign: TextAlign.right,
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+        ellipsis: '\u2026',
+      )..layout(maxWidth: textWidth * 0.6);
+      valuePainter.paint(
+        canvas,
+        Offset(
+          // The value's right edge must land on the
+          // panel's padded right edge: the painter is
+          // placed by its OWN measured width, so the
+          // edge holds whether the painter's box fills
+          // its share or shrinks to the words.
+          metrics.padX + textWidth - valuePainter.width,
+          rowCentre - valuePainter.height / 2,
+        ),
+      );
+      valuePainter.dispose();
+    }
+    final cardPicture = recorder.endRecording();
+
+    // ---- the band: the card composited at its state -
+    // Rasterise the card, then lay it into the band
+    // at its margin, lowered by the state's remaining
+    // slide and faded by the state's solidity (the
+    // whole-image technique the title effects use: a
+    // white modulate scales the alpha, the colours
+    // ride untouched).
+    final cardImage = await cardPicture.toImage(panelWidth, panelHeight);
+    cardPicture.dispose();
+    final bandRecorder = ui.PictureRecorder();
+    final bandCanvas = Canvas(
+      bandRecorder,
+      Rect.fromLTWH(0, 0, width.toDouble(), bandHeight.toDouble()),
+    );
+    bandCanvas.drawImage(
+      cardImage,
+      Offset(metrics.marginX, state.yShiftPx),
+      Paint()
+        ..filterQuality = ui.FilterQuality.high
+        ..colorFilter = ColorFilter.mode(
+          Color.fromRGBO(255, 255, 255, state.opacity.clamp(0.0, 1.0)),
+          BlendMode.modulate,
+        ),
+    );
+    cardImage.dispose();
+    final picture = bandRecorder.endRecording();
+
+    // Rasterise and write the PNG, the shared way.
+    return _encodeAndWrite(
+      picture,
+      width,
+      bandHeight,
+      outputPath,
+      'editor_fact_card.png',
+    );
+  }
+
+  // Draws a COVER (wave 87, the Cover Maker): one frame
+  // of the video itself, filled onto the tall canvas,
+  // wearing the video's own title in the Clipper
+  // caption's bold letters over a darkened foot, an
+  // accent bar in the standing style's (or the brand
+  // kit's) colour, and — when the kit hands one in —
+  // the kit's logo in the kit's own corner, size and
+  // opacity. That is the whole cover: the video's own
+  // picture, its own title, its own brand — nothing is
+  // drawn that the video did not provide. An empty
+  // title draws the frame (and the logo) alone.
+  // Returns the path written, like every render here.
+  Future<String> renderCover({
+    required String framePath,
+    required String title,
+    required int width,
+    required int height,
+    String? outputPath,
+    // The accent the bar wears (ARGB): the style's or
+    // the kit's colour. Null draws the standing clipper
+    // yellow.
+    int? accentArgb,
+    // The brand kit's logo file, when the kit holds one
+    // and it is still on the phone (the caller checks);
+    // null draws no logo.
+    String? logoPath,
+    // The kit's own placing for its logo: its corner,
+    // its size as a percent of the canvas width, and
+    // its opacity (0–100). They speak only when a logo
+    // stands.
+    LogoPosition logoPosition = LogoPosition.bottomRight,
+    int logoSizePercent = 18,
+    int logoOpacity = 100,
+  }) async {
+    // Decode the frame (the codec reads whatever the
+    // grab wrote) — its pixels ARE the cover's picture.
+    final frameBytes = await File(framePath).readAsBytes();
+    final frameCodec = await ui.instantiateImageCodec(frameBytes);
+    final frameImage = (await frameCodec.getNextFrame()).image;
+
+    // Record the drawing on the tall canvas.
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(
+      recorder,
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+    );
+
+    // The frame, COVER-fit: scaled until it fills the
+    // canvas on both axes, centred, its overflow
+    // cropped — the source rectangle is the centred
+    // slice of the frame with the canvas's own aspect.
+    final canvasAspect = width / height;
+    final frameAspect = frameImage.width / frameImage.height;
+    final Rect sourceRect;
+    if (frameAspect > canvasAspect) {
+      // A wider frame: its sides are cropped.
+      final sliceWidth = frameImage.height * canvasAspect;
+      sourceRect = Rect.fromLTWH(
+        (frameImage.width - sliceWidth) / 2,
+        0,
+        sliceWidth,
+        frameImage.height.toDouble(),
+      );
+    } else {
+      // A taller frame: its top and foot are cropped.
+      final sliceHeight = frameImage.width / canvasAspect;
+      sourceRect = Rect.fromLTWH(
+        0,
+        (frameImage.height - sliceHeight) / 2,
+        frameImage.width.toDouble(),
+        sliceHeight,
+      );
+    }
+    canvas.drawImageRect(
+      frameImage,
+      sourceRect,
+      Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
+      Paint()..filterQuality = ui.FilterQuality.high,
+    );
+
+    // The title block, when the cover wears a title:
+    // a darkened foot so the letters read over any
+    // picture, the accent bar, then the title itself.
+    final words = title.trim();
+    if (words.isNotEmpty) {
+      // The scrim: a gradient over the frame's lower
+      // half, clear at its top, near-black at the foot.
+      final scrimTop = height * 0.45;
+      canvas.drawRect(
+        Rect.fromLTWH(0, scrimTop, width.toDouble(), height - scrimTop),
+        Paint()
+          ..shader = ui.Gradient.linear(
+            Offset(0, scrimTop),
+            Offset(0, height.toDouble()),
+            const [Color(0x00000000), Color(0xC7000000)],
+          ),
+      );
+      // The title's painters: the Clipper caption look
+      // (renderCaption's own technique) at cover size —
+      // Montserrat Black, uppercase, wrapped centred
+      // inside 88% of the width, the outline stroked
+      // black under the white fill. Up to three lines:
+      // a cover title that runs longer is cut by the
+      // layout, never shrunk to nothing.
+      final fontSize = width * 0.088;
+      final strokeWidth = fontSize * 0.12;
+      final textWidth = width * 0.88;
+      final metrics = TextStyle(
+        fontFamily: 'Montserrat',
+        fontWeight: FontWeight.w900,
+        fontSize: fontSize,
+        height: 1.12,
+      );
+      final upper = words.toUpperCase();
+      final outline = TextPainter(
+        text: TextSpan(
+          text: upper,
+          style: metrics.copyWith(
+            foreground: Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = strokeWidth
+              ..strokeJoin = StrokeJoin.round
+              ..color = const Color(0xFF000000),
+          ),
+        ),
+        textAlign: TextAlign.center,
+        textDirection: TextDirection.ltr,
+        maxLines: 3,
+      )..layout(maxWidth: textWidth);
+      final fill = TextPainter(
+        text: TextSpan(
+          text: upper,
+          style: metrics.copyWith(color: const Color(0xFFFFFFFF)),
+        ),
+        textAlign: TextAlign.center,
+        textDirection: TextDirection.ltr,
+        maxLines: 3,
+      )..layout(maxWidth: textWidth);
+      // The block stands at the frame's foot: the
+      // title's bottom rests at 90% of the height, the
+      // bar a breath above the title.
+      final titleBottom = height * 0.90;
+      final titleTop = titleBottom - fill.height;
+      final textLeft = (width - textWidth) / 2;
+      // The accent bar: centred, a sixth of the width,
+      // above the title with a gap of half the type.
+      final barWidth = width * 0.16;
+      final barHeight = (width * 0.009).clamp(6.0, 14.0);
+      final barTop = titleTop - fontSize * 0.5 - barHeight;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH((width - barWidth) / 2, barTop, barWidth, barHeight),
+          Radius.circular(barHeight / 2),
+        ),
+        Paint()..color = Color(accentArgb ?? clipperAccentArgb),
+      );
+      outline.paint(canvas, Offset(textLeft, titleTop));
+      fill.paint(canvas, Offset(textLeft, titleTop));
+      outline.dispose();
+      fill.dispose();
+    }
+
+    // The kit's logo, when one stands: decoded, drawn
+    // at the kit's corner with the kit's size and
+    // opacity, a margin of 4.5% of the width from the
+    // canvas edges. A logo file that cannot be read
+    // draws nothing — the cover stands without it,
+    // never broken over a missing piece.
+    if (logoPath != null) {
+      try {
+        final logoBytes = await File(logoPath).readAsBytes();
+        final logoCodec = await ui.instantiateImageCodec(logoBytes);
+        final logoImage = (await logoCodec.getNextFrame()).image;
+        // The logo's drawn size: its width the kit's
+        // percent of the canvas, its height following
+        // the logo's own aspect.
+        final logoWidth = width * logoSizePercent / 100;
+        final logoHeight = logoWidth * logoImage.height / logoImage.width;
+        final margin = width * 0.045;
+        // The corner's origin for the logo's rectangle.
+        final (logoX, logoY) = switch (logoPosition) {
+          LogoPosition.topLeft => (margin, margin),
+          LogoPosition.topRight => (width - margin - logoWidth, margin),
+          LogoPosition.bottomLeft => (
+              margin,
+              height - margin - logoHeight,
+            ),
+          LogoPosition.bottomRight => (
+              width - margin - logoWidth,
+              height - margin - logoHeight,
+            ),
+        };
+        canvas.drawImageRect(
+          logoImage,
+          Rect.fromLTWH(
+            0,
+            0,
+            logoImage.width.toDouble(),
+            logoImage.height.toDouble(),
+          ),
+          Rect.fromLTWH(logoX, logoY, logoWidth, logoHeight),
+          Paint()
+            ..filterQuality = ui.FilterQuality.high
+            // The kit's opacity: a white modulate at the
+            // chosen strength (the echo effect's own
+            // technique) — 100 leaves the logo whole.
+            ..colorFilter = ColorFilter.mode(
+              Color.fromRGBO(255, 255, 255, logoOpacity.clamp(0, 100) / 100),
+              BlendMode.modulate,
+            ),
+        );
+        logoImage.dispose();
+      } catch (_) {
+        // The logo is skipped (see the note above).
+      }
+    }
+    frameImage.dispose();
+    final picture = recorder.endRecording();
+
+    // Rasterise and write the PNG, the shared way.
+    return _encodeAndWrite(
+      picture,
+      width,
+      height,
+      outputPath,
+      'editor_cover.png',
+    );
   }
 
   // Draws NOTHING: a fully transparent PNG of exactly
