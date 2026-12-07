@@ -128,28 +128,57 @@ void main() {
   });
 
   group('captionStripArgs', () {
-    test('the encode: concat in, padded RGBA frames at '
-        'the strip rate, APNG out, capped at the total',
+    test('the encode: each segment a looped input held '
+        'for its length, padded RGBA frames joined by '
+        'the concat filter at the strip rate, APNG out',
         () {
+      // Wave 89: the recipe is looped inputs + the
+      // concat FILTER — the concat demuxer mistimed
+      // image segments on the shipped ffmpeg (see
+      // captionStripArgs' own note).
       final args = captionStripArgs(
-        listPath: '/work/captions.txt',
+        segments: const [('/work/a.png', 2000), ('/work/b.png', 3000)],
         width: 1080,
         height: 132,
-        total: const Duration(seconds: 45),
         outputPath: '/work/captions.apng',
       );
       expect(args, [
-        '-f', 'concat',
-        '-safe', '0',
-        '-i', '/work/captions.txt',
-        '-vf', 'format=rgba,pad=1080:132:0:0:color=0x00000000',
-        '-r', '10',
-        '-vsync', 'cfr',
+        '-loop', '1', '-framerate', '100', '-t', '2.000', '-i',
+        '/work/a.png',
+        '-loop', '1', '-framerate', '100', '-t', '3.000', '-i',
+        '/work/b.png',
+        '-filter_complex',
+        '[0:v]format=rgba,pad=1080:132:0:0:color=0x00000000[s0];'
+            '[1:v]format=rgba,pad=1080:132:0:0:color=0x00000000[s1];'
+            '[s0][s1]concat=n=2:v=1:a=0,fps=10[vout]',
+        '-map', '[vout]',
         '-c:v', 'apng',
         '-pix_fmt', 'rgba',
-        '-t', '45.000',
         '/work/captions.apng',
       ]);
+    });
+
+    test('holds round to the input rate\'s frame: a '
+        'sub-frame hold becomes one 10 ms frame, never '
+        'a runaway input', () {
+      // Measured in wave 89: a looped input held under
+      // one frame never ends on the shipped ffmpeg (a
+      // 2 ms caption gap hung the encode), and at the
+      // 25 fps image rate a 100 ms hold stretched to
+      // 120 ms. At 100 fps the rounding costs at most
+      // 5 ms a segment.
+      List<String> argsFor(int holdMs) => captionStripArgs(
+            segments: [('/work/a.png', holdMs)],
+            width: 1080,
+            height: 132,
+            outputPath: '/work/captions.apng',
+          );
+      String heldFor(int holdMs) =>
+          argsFor(holdMs)[argsFor(holdMs).indexOf('-t') + 1];
+      expect(heldFor(100), '0.100');
+      expect(heldFor(353), '0.350');
+      expect(heldFor(2), '0.010');
+      expect(heldFor(2000), '2.000');
     });
   });
 
@@ -189,4 +218,5 @@ void main() {
       expect(await pngSizeOf('${dir.path}/nope.png'), isNull);
     });
   });
+
 }
