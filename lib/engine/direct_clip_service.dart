@@ -70,6 +70,67 @@
 // sound through the builder's standing music mix. A kit
 // piece whose file has left the phone is skipped, never
 // fatal — the logo's rule in the editor, carried here.
+//
+//   Cut the Pauses (wave 87): when the sheet's toggle
+// stands, the render first hears the moment's long
+// silences (engine/silence_finder.dart) and cuts them
+// out into a jump-cut file (engine/clip_tightener.dart),
+// then renders THAT file with the moment remapped
+// through the cut map — words inside a cut pause drop,
+// later words shift — so the captions stay in sync.
+// Tightening always frames the full frame: the face
+// bake works on the untightened window's timing, so
+// the two never combine. With the toggle off, nothing
+// in this file's render changes at all.
+//
+//   The Fact Card (wave 88): when the sheet's toggle
+// stands, the render also builds the animated fact
+// card (engine/fact_card.dart) — the showcase
+// samples' spec card, carrying only facts the app
+// truly knows about the source video (its title,
+// channel, view count, length, frame size, and this
+// moment's place in it), its view count counting up
+// — drawn frame by frame and composited into ONE
+// band-sized animated strip, the caption strip's own
+// economy, which the export lays over its window as
+// one extra input. Its window is computed on the
+// length the viewer sees (the tightened length when
+// the pauses were cut), so the card describes the
+// clip it actually stands in.
+//
+//   The Hook Teaser (wave 89): when the sheet's
+// toggle stands, the render first cuts the moment's
+// peak — its loudest two seconds — into a teaser
+// file that PLAYS THE PEAK FIRST and then the whole
+// moment (engine/clip_teaser.dart), and renders THAT
+// file with the moment remapped (its start at zero,
+// its peak and words shifted by the teaser length),
+// so every timing — the captions, the title's
+// window, the fact card's, the zoom's punch — speaks
+// teaser time honestly: nothing stands over the
+// teaser itself, and the moment's beats land a
+// teaser-length later, the peak included at its
+// natural place. The teaser is cut AFTER any
+// tightening, from the timeline the viewer will
+// actually hear. With the toggle off — or on but
+// with no honest span to tease from — the render is
+// exactly the one from before the toggle existed.
+//
+//   The End Card (wave 89): when the sheet's toggle
+// stands and the card has something honest to carry
+// — the source video's CHANNEL name, or the user's
+// brand-kit logo while its file is still on the
+// phone — the export renders to a scratch file and
+// the render then appends a two-second closing card
+// (the title renderer's end-card hand: the channel's
+// name and the kit's logo on a solid frame — the
+// CREATOR'S sign-off, never a PlayCut mark) as a
+// short segment joined by one concat. The finished
+// clip is longer by exactly the card's length, and
+// its probed facts say so. A toggle standing over a
+// video with neither name nor logo makes no card —
+// the sheet disables its toggle in that case before
+// any render is asked.
 
 import 'dart:io';
 
@@ -85,10 +146,14 @@ import '../models/direct_clip.dart';
 import '../models/facecam_box.dart';
 import '../models/project.dart';
 import '../models/title_settings.dart';
+import '../models/video_filter.dart';
 import '../storage/brand_store.dart';
 import 'caption_recognizer.dart';
+import 'clip_teaser.dart';
+import 'clip_tightener.dart';
 import 'direct_clip_moments.dart';
 import 'face_finder.dart';
+import 'fact_card.dart';
 import 'ffmpeg_command_builder.dart';
 import 'ffmpeg_kit_runner.dart';
 import 'ffmpeg_runner.dart';
@@ -96,6 +161,7 @@ import 'layout_geometry.dart';
 import 'layout_service.dart';
 import 'media_probe.dart';
 import 'moment_finder.dart';
+import 'silence_finder.dart';
 import 'title_png.dart';
 
 /// A Direct Clips failure with the real reason in
@@ -140,6 +206,32 @@ class DirectClipToken {
 /// Progress as the work reports it: a 0.0–1.0 fraction
 /// of the whole job, and the stage's plain-words name.
 typedef DirectClipProgress = void Function(double fraction, String stage);
+
+/// Where a Direct Clip's captions STAND on the frame
+/// (wave 90): the sheet's captions choice, handed to
+/// every render. The placement moves the caption BAND
+/// and nothing else — the strip's states, their
+/// timings and the words are exactly the ones the
+/// standing render draws; only the band's top on the
+/// finished frame changes.
+enum DirectClipCaptionPlacement {
+  /// The standing place: just under the title on the
+  /// full frame, just under the seam on the face
+  /// split — the place captions have always stood.
+  /// A render handed this (or nothing) builds
+  /// byte-for-byte the arguments it built before the
+  /// choice existed.
+  standard,
+
+  /// The band centred on the frame's own middle —
+  /// the current short-form look. It stands only on
+  /// the full-frame framing: on the face split the
+  /// middle of the frame is where the face stands,
+  /// so a split clip keeps the split's own caption
+  /// place (the sheet's choice line says so in the
+  /// open, before any render is asked).
+  centre,
+}
 
 /// What every Direct Clips service must be able to do.
 abstract class DirectClipService {
@@ -206,6 +298,89 @@ abstract class DirectClipService {
   /// When both are handed in, the kit's accent wins
   /// over the style's (the kit is the user's own
   /// colour, chosen over any preset).
+  ///
+  /// [sourceTitle] and [sourceAuthor] (wave 86) are
+  /// the SOURCE VIDEO'S OWN title and its channel's
+  /// name, when the caller knows them: a style with a
+  /// title card (Showcase) opens the clip with them.
+  /// Null/empty = not known — the card then simply
+  /// does not stand; no words are ever invented for
+  /// it. They change nothing for a style without a
+  /// card.
+  ///
+  /// [tightenPauses] (wave 87) is the sheet's "Cut the
+  /// pauses" choice: when it stands, the moment's long
+  /// silences are found and cut out first (a jump-cut
+  /// file the rest of the render then treats as its
+  /// source), and every timing — the captions' words,
+  /// the peak, the length — is remapped through the
+  /// cut map so the finished clip stays in sync.
+  /// Tightening always frames the FULL frame (the cut
+  /// is made on the window itself; the face split's
+  /// bake works on the untightened window's timing, so
+  /// the two never combine — the sheet says so on the
+  /// toggle's own line). False — the default, and every
+  /// caller that does not pass it — renders exactly as
+  /// before the toggle existed.
+  ///
+  /// [factCard] (wave 88) is the sheet's "Fact card"
+  /// choice: when it stands, the clip carries the
+  /// animated fact card (engine/fact_card.dart) — the
+  /// source video's own known facts in an animated
+  /// card early in the clip, the view count counting
+  /// up. The facts are the ones this render is handed:
+  /// [sourceTitle] and [sourceAuthor] (above), the
+  /// source's length and this moment's place in it,
+  /// the downloaded file's probed frame size, and
+  /// [sourceViewCount] — the view count the extractor
+  /// stated for the source video, or null when it
+  /// stated none (the card then simply carries no
+  /// views row; no count is ever invented). A card
+  /// that cannot stand — fewer than two known facts,
+  /// or a clip too short to hold one — does not ride,
+  /// and the render is otherwise unchanged: the sheet
+  /// disables its toggle in the too-few-facts case
+  /// before any render is asked. False — the default,
+  /// and every caller that does not pass it — renders
+  /// exactly as before the card existed.
+  ///
+  /// [hookTeaser] (wave 89) is the sheet's "Hook
+  /// teaser" choice: when it stands, the clip opens
+  /// with the moment's peak (its loudest two seconds)
+  /// as a teaser, then plays the whole moment from
+  /// its start — the peak shown twice, the clip
+  /// longer by the teaser's length. Every timing in
+  /// the render accounts for the shift (see the file
+  /// header). A moment with no honest teaser span
+  /// (barely longer than the teaser itself) renders
+  /// unteased. False — the default — renders exactly
+  /// as before the toggle existed.
+  ///
+  /// [endCard] (wave 89) is the sheet's "End card"
+  /// choice: when it stands, the clip ends with a
+  /// two-second closing card carrying the source
+  /// video's channel ([sourceAuthor]) and the brand
+  /// kit's logo when one stands — the creator's own
+  /// branding, never the app's mark. The clip grows
+  /// by the card's length. A render handed neither a
+  /// channel name nor a kit logo makes no card (the
+  /// sheet disables its toggle in that case before
+  /// any render is asked). False — the default —
+  /// renders exactly as before the toggle existed.
+  ///
+  /// [captionPlacement] (wave 90) is the sheet's
+  /// captions choice: where the caption band stands
+  /// on the finished frame (see
+  /// [DirectClipCaptionPlacement]). It is placement
+  /// only — the strip's states and timings are the
+  /// standing ones, so the tightening and teaser
+  /// shifts above are untouched by it. The centre
+  /// place stands only on the full-frame framing;
+  /// a clip the face reading splits keeps the
+  /// split's own caption place (the sheet says so
+  /// on the choice's line). The default — and every
+  /// caller that does not pass it — renders exactly
+  /// as before the choice existed.
   Future<MadeClip> render({
     required String sourcePath,
     required int sourceWidth,
@@ -217,6 +392,15 @@ abstract class DirectClipService {
     required DirectClipProgress onProgress,
     BrandKit? brandKit,
     ClipStyle? style,
+    String? sourceTitle,
+    String? sourceAuthor,
+    bool tightenPauses = false,
+    bool factCard = false,
+    int? sourceViewCount,
+    bool hookTeaser = false,
+    bool endCard = false,
+    DirectClipCaptionPlacement captionPlacement =
+        DirectClipCaptionPlacement.standard,
   });
 
   /// Stops an in-flight analysis's listening NOW (the
@@ -246,6 +430,7 @@ DirectClipService createDefaultDirectClipService({
   CaptionRecognizer? recognizer,
   FaceFinder? faceFinder,
   ClipLayoutService? layoutService,
+  SilenceFinder? silenceFinder,
 }) {
   // The runner the stages share (the recogniser's chunk
   // extractions ride it too, like the captions sheet's).
@@ -257,10 +442,18 @@ DirectClipService createDefaultDirectClipService({
     recognizer:
         recognizer ?? createDefaultCaptionRecognizer(runner: sharedRunner),
     faceFinder: faceFinder ?? createDefaultFaceFinder(),
-    layoutService: layoutService ??
-        AppClipLayoutService(runner: sharedRunner, probe: probe ?? createDefaultProbe()),
-    runCanceller:
-        (!kIsWeb && Platform.isAndroid) ? cancelAllFfmpegKitSessions : null,
+    layoutService:
+        layoutService ??
+        AppClipLayoutService(
+          runner: sharedRunner,
+          probe: probe ?? createDefaultProbe(),
+        ),
+    // The pause listener (wave 87): the platform's own,
+    // like every other seam here.
+    silenceFinder: silenceFinder ?? createDefaultSilenceFinder(),
+    runCanceller: (!kIsWeb && Platform.isAndroid)
+        ? cancelAllFfmpegKitSessions
+        : null,
   );
 }
 
@@ -289,6 +482,11 @@ class AppDirectClipService implements DirectClipService {
 
   /// The Layout baker the face path stacks through.
   final ClipLayoutService layoutService;
+
+  /// The pause listener (wave 87): hears a moment's
+  /// long silences when the render is asked to cut the
+  /// pauses (see the abstract render's note).
+  final SilenceFinder silenceFinder;
 
   /// Draws the title and caption PNGs (the export's own
   /// renderer — a clip's overlays are drawn by the same
@@ -325,11 +523,18 @@ class AppDirectClipService implements DirectClipService {
     required this.recognizer,
     required this.faceFinder,
     required this.layoutService,
+    // The pause listener (wave 87) defaults to the
+    // platform's own, so a construction that predates
+    // the toggle (the tests' many) needs no new seam;
+    // a test that exercises tightening hands its fake
+    // in here.
+    SilenceFinder? silenceFinder,
     TitlePngRenderer? titleRenderer,
     Future<String?> Function()? filesDirPath,
     this.runCanceller,
-  })  : titleRenderer = titleRenderer ?? TitlePngRenderer(),
-        _filesDirOverride = filesDirPath;
+  }) : silenceFinder = silenceFinder ?? createDefaultSilenceFinder(),
+       titleRenderer = titleRenderer ?? TitlePngRenderer(),
+       _filesDirOverride = filesDirPath;
 
   /// The app's private files folder, asked from the
   /// platform. A platform that cannot answer answers
@@ -427,7 +632,8 @@ class AppDirectClipService implements DirectClipService {
         case 'noWords':
           // The video simply holds no words the listener
           // could hear: loudness alone, said plainly.
-          speechNote = 'No words could be heard in this '
+          speechNote =
+              'No words could be heard in this '
               'video, so these moments are picked from '
               'loudness alone.';
         case 'noService':
@@ -438,7 +644,8 @@ class AppDirectClipService implements DirectClipService {
           // The phone could not listen: the recogniser's
           // own words (the language-pack wording lives
           // there), then the fallback's plain statement.
-          speechNote = '${e.message} These moments are '
+          speechNote =
+              '${e.message} These moments are '
               'picked from loudness alone.';
         default:
           // A real failure (the audio could not be
@@ -486,28 +693,30 @@ class AppDirectClipService implements DirectClipService {
     // The frame's path: stamped, so two grabs never
     // overwrite each other (a row's thumbnail may still
     // be standing when the render grabs its own).
-    final outputPath = '${folder.path}/frame_'
+    final outputPath =
+        '${folder.path}/frame_'
         '${DateTime.now().millisecondsSinceEpoch}.jpg';
     // The grab: seek to the moment, take one frame —
     // scaled down to the asked cap when one is given
     // (the scale keeps the frame's shape and never
     // grows it: the long side is capped, the short side
     // follows).
-    final result = await runner.run(
-      [
-        '-ss', FfmpegCommandBuilder.seconds(at),
-        '-i', videoPath,
-        '-frames:v', '1',
-        '-q:v', '3',
-        if (maxLongSide != null) ...[
-          '-vf',
-          "scale=w='if(gt(iw,ih),min($maxLongSide,iw),-2)'"
-              ":h='if(gt(iw,ih),-2,min($maxLongSide,ih))'",
-        ],
-        outputPath,
+    final result = await runner.run([
+      '-ss',
+      FfmpegCommandBuilder.seconds(at),
+      '-i',
+      videoPath,
+      '-frames:v',
+      '1',
+      '-q:v',
+      '3',
+      if (maxLongSide != null) ...[
+        '-vf',
+        "scale=w='if(gt(iw,ih),min($maxLongSide,iw),-2)'"
+            ":h='if(gt(iw,ih),-2,min($maxLongSide,ih))'",
       ],
-      outputPath: outputPath,
-    );
+      outputPath,
+    ], outputPath: outputPath);
     if (!result.success) {
       throw DirectClipException(result.errorMessage);
     }
@@ -526,6 +735,15 @@ class AppDirectClipService implements DirectClipService {
     required DirectClipProgress onProgress,
     BrandKit? brandKit,
     ClipStyle? style,
+    String? sourceTitle,
+    String? sourceAuthor,
+    bool tightenPauses = false,
+    bool factCard = false,
+    int? sourceViewCount,
+    bool hookTeaser = false,
+    bool endCard = false,
+    DirectClipCaptionPlacement captionPlacement =
+        DirectClipCaptionPlacement.standard,
   }) async {
     // The clips' home (and the scratch's parent).
     final folder = await _clipsFolder();
@@ -559,6 +777,14 @@ class AppDirectClipService implements DirectClipService {
         outputPath: outputPath,
         brandKit: brandKit,
         style: style,
+        sourceTitle: sourceTitle,
+        sourceAuthor: sourceAuthor,
+        tightenPauses: tightenPauses,
+        factCard: factCard,
+        sourceViewCount: sourceViewCount,
+        hookTeaser: hookTeaser,
+        endCard: endCard,
+        captionPlacement: captionPlacement,
       );
     } finally {
       // The scratch goes, spent either way.
@@ -574,7 +800,19 @@ class AppDirectClipService implements DirectClipService {
   // render, which owns the folder and its cleanup).
   // [brandKit] is the My Brand kit the clip wears (wave
   // 84 — see the abstract render's note), or null for a
-  // plain clip.
+  // plain clip. [sourceTitle] / [sourceAuthor] are the
+  // source video's own facts for a style's title card
+  // (wave 86 — see the abstract render's note).
+  // [tightenPauses] is the Cut the Pauses choice (wave
+  // 87 — see the abstract render's note). [factCard]
+  // and [sourceViewCount] are the Fact card choice and
+  // its counting fact (wave 88 — see the same note).
+  // [hookTeaser] and [endCard] are the Hook teaser and
+  // End card choices (wave 89 — see the same note).
+  // [captionPlacement] is the captions choice (wave
+  // 90 — see the same note): it moves only where the
+  // caption band stands, decided once the framing
+  // below is known.
   Future<MadeClip> _renderInner({
     required String sourcePath,
     required int sourceWidth,
@@ -588,7 +826,85 @@ class AppDirectClipService implements DirectClipService {
     required String outputPath,
     required BrandKit? brandKit,
     required ClipStyle? style,
+    required String? sourceTitle,
+    required String? sourceAuthor,
+    required bool tightenPauses,
+    required bool factCard,
+    required int? sourceViewCount,
+    required bool hookTeaser,
+    required bool endCard,
+    required DirectClipCaptionPlacement captionPlacement,
   }) async {
+    // ---- Cut the Pauses (wave 87) -------------------
+    // When the toggle stands, the moment is tightened
+    // FIRST: its long silences are cut into a new file,
+    // and the render then works on THAT file with a
+    // remapped moment (its start at zero, its words and
+    // peak in tightened time — see _tightenMoment). The
+    // framing below therefore never runs the face path
+    // for a tightened clip (the toggle's own line in
+    // the sheet says the pauses are cut on the full
+    // frame). With the toggle off — or on but with no
+    // pause long enough to cut — the three render
+    // values below are the caller's own, untouched, and
+    // the render is exactly the one from before the
+    // toggle existed.
+    var renderSourcePath = sourcePath;
+    var renderSourceDuration = sourceDuration;
+    var renderMoment = moment;
+    var tightened = false;
+    if (tightenPauses) {
+      onProgress(0.02, 'Cutting the pauses…');
+      final cut = await _tightenMoment(
+        sourcePath: sourcePath,
+        moment: moment,
+        work: work,
+        token: token,
+      );
+      if (cut != null) {
+        renderSourcePath = cut.filePath;
+        renderSourceDuration = cut.moment.length;
+        renderMoment = cut.moment;
+        tightened = true;
+      }
+      if (token.isCancelled) throw const DirectClipCancelled();
+    }
+
+    // ---- the Hook Teaser (wave 89) ------------------
+    // When the toggle stands, the moment is teased
+    // NEXT — after any tightening, so the teaser is
+    // cut from the timeline the viewer will actually
+    // hear: its peak's two seconds are placed in
+    // front of the whole moment in a new file, and
+    // the render then works on THAT file with a
+    // remapped moment (its start at zero, its peak
+    // and words shifted by the teaser length — see
+    // _teaserMoment). Every timing below — the
+    // captions, the title's window, the fact card's,
+    // the zoom's punch — is computed from the
+    // remapped moment, so they all speak teaser time
+    // honestly. With the toggle off — or on but with
+    // no honest span to tease from — the three render
+    // values are untouched, exactly as before the
+    // toggle existed.
+    var teaserLength = Duration.zero;
+    if (hookTeaser) {
+      onProgress(0.025, 'Cutting the teaser…');
+      final teased = await _teaserMoment(
+        sourcePath: renderSourcePath,
+        moment: renderMoment,
+        work: work,
+        token: token,
+      );
+      if (teased != null) {
+        renderSourcePath = teased.filePath;
+        renderSourceDuration = teased.moment.length;
+        renderMoment = teased.moment;
+        teaserLength = teased.teaserLength;
+      }
+      if (token.isCancelled) throw const DirectClipCancelled();
+    }
+
     // ---- the framing: face split or full frame --------
     // The face reading stands only when the frame's
     // size is known and the source is not already tall
@@ -606,14 +922,33 @@ class AppDirectClipService implements DirectClipService {
     // full-frame because the reader FAILED must not
     // look the same as one where no face stood.
     var faceCheckFailed = false;
+    // Whether the picked style keeps the full frame
+    // (wave 86): its layout says so, OR it zooms — a
+    // zoom moves the whole picture, and on the baked
+    // face split it would drag the seam (and the title
+    // standing on it) across the frame, so a zooming
+    // style frames full-frame whatever its layout word
+    // says. (The built-in zoom styles both name
+    // fullFrame as well; this keeps the promise for
+    // any style defined later.)
+    final styleKeepsFullFrame =
+        style?.layout == ClipLayoutPreference.fullFrame ||
+        (style?.zoom ?? ClipZoomKind.none) != ClipZoomKind.none;
     if (sourceWidth > 0 &&
         sourceHeight > 0 &&
         !layoutIsAlreadyTall(sourceWidth, sourceHeight) &&
+        // A tightened clip (wave 87) never runs the
+        // reading either: the cut was made on the full
+        // frame, and the bake's timing is the
+        // untightened window's — tighten wins, and the
+        // framing choice is the toggle's, not a
+        // failure, so the flag below stays down.
+        !tightened &&
         // A style that asks for the full frame always
         // (wave 85's Clean) never runs the reading at
         // all: the framing is its choice, not a
         // failure, so the flag below stays down.
-        style?.layout != ClipLayoutPreference.fullFrame) {
+        !styleKeepsFullFrame) {
       if (_faceReaderBroken) {
         // The reader already failed in this batch: it
         // is not asked again (see the field's note).
@@ -629,8 +964,8 @@ class AppDirectClipService implements DirectClipService {
         String? framePath;
         try {
           framePath = await grabFrame(
-            videoPath: sourcePath,
-            at: moment.peakAt,
+            videoPath: renderSourcePath,
+            at: renderMoment.peakAt,
             maxLongSide: 480,
           );
           // The reading itself. A reader that cannot
@@ -699,9 +1034,9 @@ class AppDirectClipService implements DirectClipService {
       onProgress(0.14, 'Cutting the moment…');
       final windowPath = '${work.path}/window.mp4';
       final cut = await runner.run(
-        windowCutArgs(sourcePath, moment, windowPath),
+        windowCutArgs(renderSourcePath, renderMoment, windowPath),
         outputPath: windowPath,
-        totalDuration: moment.length,
+        totalDuration: renderMoment.length,
       );
       if (!cut.success) {
         throw DirectClipException(cut.errorMessage);
@@ -715,7 +1050,7 @@ class AppDirectClipService implements DirectClipService {
           sourcePath: windowPath,
           sourceWidth: sourceWidth,
           sourceHeight: sourceHeight,
-          sourceDuration: moment.length,
+          sourceDuration: renderMoment.length,
           box: faceBox,
         );
       } on LayoutException catch (e) {
@@ -734,10 +1069,10 @@ class AppDirectClipService implements DirectClipService {
       titleCentreFraction = seam;
       captionsTopFraction = seam + 0.055;
     } else {
-      clipPath = sourcePath;
-      clipSourceDuration = sourceDuration;
-      trimStart = moment.start;
-      trimEnd = moment.end;
+      clipPath = renderSourcePath;
+      clipSourceDuration = renderSourceDuration;
+      trimStart = renderMoment.start;
+      trimEnd = renderMoment.end;
       faceLayout = false;
       // The title takes its standing top place (the
       // position's own y — no fraction named), and the
@@ -756,6 +1091,40 @@ class AppDirectClipService implements DirectClipService {
     // else the picked style's, else null — the
     // renderer's standing yellow.
     final accentArgb = brandKit?.accent?.argb ?? style?.accentArgb;
+    // The opening title card (wave 86), when the
+    // picked style wears one AND the source video's
+    // own title is known: the card PNG — the video's
+    // title and its channel in clean type, drawn by
+    // the title renderer at the canvas's own size —
+    // and the overlay the export lays over the first
+    // seconds. An unknown source title (a picked file
+    // whose name the caller did not hand in) leaves
+    // the card off entirely: the style never invents
+    // words for it. The card is a full-canvas overlay,
+    // so it stands on either framing path unchanged.
+    TitleCardOverlay? titleCard;
+    if ((style?.titleCard ?? false) &&
+        (sourceTitle?.trim().isNotEmpty ?? false)) {
+      final cardPath = await titleRenderer.renderTitleCard(
+        title: sourceTitle!.trim(),
+        author: sourceAuthor ?? '',
+        width: layoutOutWidth,
+        height: layoutOutHeight,
+        outputPath: '${work.path}/title_card.png',
+        // The card's rule wears the accent in force,
+        // like every other accent piece of the clip.
+        accentArgb: accentArgb,
+      );
+      titleCard = TitleCardOverlay(
+        pngPath: cardPath,
+        seconds: titleCardSeconds,
+        // The teaser's shift (wave 89): the card
+        // stands over the moment's own opening, past
+        // the teaser (0 — the standing spelling —
+        // when no teaser stands).
+        shiftSeconds: teaserLength.inMilliseconds / 1000,
+      );
+    }
     // The title: the user's words in the style the
     // user picked, standing for as long as the style
     // says. An empty title draws nothing (the moment
@@ -786,6 +1155,20 @@ class AppDirectClipService implements DirectClipService {
         position: TitlePosition.top,
         timing: titleSettings.timing,
         yFraction: titleCentreFraction,
+        // While a title card stands (wave 86), the
+        // moment's own title waits for the card to
+        // leave: it appears at the card's end instead
+        // of fighting the card for the opening frame.
+        startSeconds: titleCard == null ? 0 : titleCardSeconds,
+        // While a Hook Teaser stands (wave 89), the
+        // title's whole window shifts by the teaser
+        // length: the title names the MOMENT, and the
+        // moment only starts when the teaser ends —
+        // no title stands over the teaser itself, and
+        // a hook title still stands its full measure
+        // over the moment (see TitleOverlay
+        // .shiftSeconds in the builder).
+        shiftSeconds: teaserLength.inMilliseconds / 1000,
       );
     }
     // The captions: the moment's heard cues, re-based
@@ -799,8 +1182,8 @@ class AppDirectClipService implements DirectClipService {
     // as separate export inputs were the memory bomb
     // the wave 82 audit measured).
     final shifted = [
-      for (final segment in moment.segments)
-        segment.shifted(-moment.start),
+      for (final segment in renderMoment.segments)
+        segment.shifted(-renderMoment.start),
     ];
     final cues = groupCaptionCues(shifted, timelineStart: Duration.zero);
     final captionSettings = CaptionSettings(
@@ -811,18 +1194,48 @@ class AppDirectClipService implements DirectClipService {
         size: style?.captionSize ?? CaptionSize.large,
       ),
     );
+    // The captions choice (wave 90): the centre place
+    // stands only on the full-frame framing — on the
+    // face split the frame's middle is where the face
+    // stands, so a split clip keeps the split's own
+    // caption place (the sheet's choice line says so
+    // in the open). The strip build below measures
+    // its own band and centres it when this stands;
+    // the strip's states and timings are the standing
+    // ones either way — placement only.
+    final centreCaptions =
+        captionPlacement == DirectClipCaptionPlacement.centre && !faceLayout;
     final captionStrip = await _captionStrip(
       captions: captionSettings,
-      momentLength: moment.length,
+      momentLength: renderMoment.length,
       timelineLength: trimEnd - trimStart,
       workDir: work.path,
       topFraction: captionsTopFraction,
+      centreBand: centreCaptions,
       // The accent in force (see the title above): the
       // lit word wears it instead of the standing
       // yellow, when a kit or a style named one.
       highlightArgb: accentArgb,
     );
     if (token.isCancelled) throw const DirectClipCancelled();
+    // The centred band's FOOT on the finished frame
+    // (wave 90), measured from the strip file itself
+    // (its canvas IS the band) and the place the
+    // strip will stand at: the fact card below reads
+    // it so the card and a centred band never stand
+    // on each other. A strip whose size cannot be
+    // read leaves it null — the card then keeps its
+    // standing place, and nothing fails over a
+    // measurement.
+    double? captionsFootFraction;
+    if (centreCaptions && captionStrip != null) {
+      final stripSize = await pngSizeOf(captionStrip.filePath);
+      if (stripSize != null) {
+        captionsFootFraction =
+            (captionStrip.topFraction ?? captionsTopFraction) +
+            stripSize.$2 / layoutOutHeight;
+      }
+    }
 
     // ---- the brand the clip wears (wave 84) ---------
     // The kit's logo, in the kit's own placing, when the
@@ -859,6 +1272,108 @@ class AppDirectClipService implements DirectClipService {
     }
 
     // ---- the export itself ----------------------------
+    // The style's zoom (wave 86), when it names one:
+    // spelled by the builder's factories from the
+    // moment's own facts — the gentle push-in over the
+    // moment's whole length, or the punch at the
+    // moment's peak, whose clip-local second is the
+    // peak's source second minus the moment's start
+    // (the export's clock starts at the moment). It
+    // only ever stands on the full-frame path: a
+    // zooming style never runs the face reading (see
+    // styleKeepsFullFrame above), so faceLayout is
+    // false whenever a zoom is spelled — the guard
+    // here keeps that true even if the framing rules
+    // above ever change.
+    ClipZoom? clipZoom;
+    if (!faceLayout) {
+      clipZoom = switch (style?.zoom ?? ClipZoomKind.none) {
+        ClipZoomKind.none => null,
+        ClipZoomKind.gentle => ClipZoom.gentle(span: renderMoment.length),
+        ClipZoomKind.punch => ClipZoom.punch(
+          // The peak's clip-local second, pinned
+          // inside the moment (a peak the finder
+          // placed at an edge stays at that edge).
+          // A tightened render's peak already speaks
+          // tightened time (wave 87): the remap moved
+          // it with the words.
+          atSeconds:
+              ((renderMoment.peakAt - renderMoment.start).inMilliseconds / 1000)
+                  .clamp(0, renderMoment.length.inMilliseconds / 1000),
+        ),
+      };
+    }
+    // ---- the fact card (wave 88) --------------------
+    // When the sheet's Fact card toggle stands, the
+    // card is built HERE — after the framing and the
+    // tightening have settled — because its window is
+    // computed on the length the VIEWER sees (the
+    // trim's length: the tightened length when the
+    // pauses were cut, so the card describes the
+    // tightened clip) and its place from the framing
+    // this render chose. A card that cannot stand
+    // (too few known facts, a clip too short) simply
+    // does not ride — see _factCardOverlay and the
+    // abstract render's note.
+    FactCardOverlay? factCardOverlay;
+    if (factCard) {
+      factCardOverlay = await _factCardOverlay(
+        sourcePath: sourcePath,
+        sourceWidth: sourceWidth,
+        sourceHeight: sourceHeight,
+        sourceDuration: sourceDuration,
+        sourceTitle: sourceTitle,
+        sourceAuthor: sourceAuthor,
+        sourceViewCount: sourceViewCount,
+        moment: moment,
+        clipSeconds: (trimEnd - trimStart).inMilliseconds / 1000,
+        hookTitle:
+            (style?.titleTiming ?? TitleTiming.wholeVideo) ==
+            TitleTiming.first5s,
+        styleHasTitleCard: style?.titleCard ?? false,
+        faceLayout: faceLayout,
+        captionsTopFraction: captionsTopFraction,
+        // The centred caption band's foot (wave 90),
+        // when one stands and could be measured: the
+        // card starts below it (see _factCardOverlay).
+        captionsFootFraction: captionsFootFraction,
+        accentArgb: accentArgb,
+        work: work,
+        // The Hook Teaser's length (wave 89): the
+        // card's window shifts by it, so the card
+        // stands over the moment — never over the
+        // teaser in front of it — while its "moment
+        // at" fact still names the moment's place in
+        // the SOURCE (see _factCardOverlay).
+        teaserSeconds: teaserLength.inMilliseconds / 1000,
+      );
+      if (token.isCancelled) throw const DirectClipCancelled();
+    }
+    // ---- the End Card's standing (wave 89) --------
+    // Whether this render ends with the closing
+    // card: the toggle stands AND the card has
+    // something honest to carry — the source video's
+    // channel name, or the kit's logo while its file
+    // is still on the phone (a vanished file skips
+    // the logo, never the clip — the brand rule).
+    // Decided here, before the export, because a
+    // standing card sends the export to a scratch
+    // file first: the card is appended to it below,
+    // and only the joined file takes the clip's own
+    // path. A toggle standing over a video with
+    // neither name nor logo makes no card at all —
+    // the sheet disables its toggle in that case
+    // before any render is asked.
+    final endCardChannel = (sourceAuthor ?? '').trim();
+    final endCardLogoPath = brandKit?.logoPath;
+    final endCardLogoStands =
+        endCardLogoPath != null && File(endCardLogoPath).existsSync();
+    final endCardStands =
+        endCard && (endCardChannel.isNotEmpty || endCardLogoStands);
+    // Where the export itself lands: the clip's own
+    // path, or the scratch when a card will be
+    // appended to it.
+    final exportPath = endCardStands ? '${work.path}/main.mp4' : outputPath;
     // A one-clip project on the tall canvas: the clip
     // (the baked layout, or the source windowed by its
     // trim), the blurred fill behind a full frame (a
@@ -889,6 +1404,14 @@ class AppDirectClipService implements DirectClipService {
       title: titleSettings,
       captions: captionSettings,
       evenOutLoudness: true,
+      // The style's grade (wave 86), when it names
+      // one: the standing filter slot wearing the
+      // style's preset (Showcase's soft clean grade).
+      // No grade named: the standing empty settings,
+      // the picture exactly as filmed.
+      filter: style?.grade == null
+          ? const FilterSettings()
+          : FilterSettings(preset: style!.grade!),
       // The kit's default track (wave 84), or no music
       // at all — the plain AudioSettings — when no kit
       // (or no track) stands.
@@ -896,22 +1419,52 @@ class AppDirectClipService implements DirectClipService {
     );
     final args = FfmpegCommandBuilder().build(
       project: project,
-      outputPath: outputPath,
+      outputPath: exportPath,
       title: titleOverlay,
       captionStrip: captionStrip,
       // The kit's logo (wave 84), or none.
       logo: brandLogo,
+      // The style's zoom and title card (wave 86), or
+      // neither — every older render's arguments stay
+      // exactly as they were.
+      zoom: clipZoom,
+      titleCard: titleCard,
+      // The fact card (wave 88), when the sheet's
+      // toggle stood and a card could stand — one
+      // extra input, or nothing at all.
+      factCard: factCardOverlay,
     );
     onProgress(0.58, 'Making the clip…');
     final result = await runner.run(
       args,
-      outputPath: outputPath,
-      totalDuration: moment.length,
-      onProgress: (made) =>
-          onProgress(0.58 + 0.4 * made, 'Making the clip…'),
+      outputPath: exportPath,
+      totalDuration: renderMoment.length,
+      onProgress: (made) => onProgress(0.58 + 0.4 * made, 'Making the clip…'),
     );
     if (!result.success) {
       throw DirectClipException(result.errorMessage);
+    }
+    // ---- the End Card itself (wave 89) ------------
+    // The export stands in the scratch; the closing
+    // card is drawn, held as a short segment, and
+    // joined onto its end — the finished file at the
+    // clip's own path is then longer by exactly the
+    // card's length, and the probe below reads that
+    // truth for the result. A card step that fails
+    // fails the clip with ffmpeg's own words: a clip
+    // promised a card must not silently ship without
+    // one (the fact card strip's honesty rule).
+    if (endCardStands) {
+      onProgress(0.99, 'Adding the end card…');
+      await _appendEndCard(
+        mainPath: exportPath,
+        outputPath: outputPath,
+        channelName: endCardChannel,
+        logoPath: endCardLogoStands ? endCardLogoPath : null,
+        accentArgb: accentArgb,
+        work: work,
+      );
+      if (token.isCancelled) throw const DirectClipCancelled();
     }
     // The finished file's true facts, for the result.
     final MediaInfo info;
@@ -935,6 +1488,472 @@ class AppDirectClipService implements DirectClipService {
       faceLayout: faceLayout,
       faceCheckFailed: faceCheckFailed,
     );
+  }
+
+  // The Hook Teaser (wave 89): cuts [moment]'s peak
+  // span out of [sourcePath] and places it in front
+  // of the whole window in a new file in [work], and
+  // answers that file plus the moment REMAPPED onto
+  // it — its start at zero, its length grown by the
+  // teaser, its peak and every heard word shifted by
+  // the teaser length (engine/clip_teaser.dart) — so
+  // the render that follows treats the teaser file
+  // exactly the way it treats any source, and every
+  // timing it builds speaks teaser time. Null when
+  // the moment holds no honest teaser span (barely
+  // longer than the teaser itself): the render then
+  // proceeds unteased, the honest answer for a
+  // moment with nothing to tease with.
+  Future<({String filePath, ClipMoment moment, Duration teaserLength})?>
+  _teaserMoment({
+    required String sourcePath,
+    required ClipMoment moment,
+    required Directory work,
+    required DirectClipToken token,
+  }) async {
+    // The teaser's span: the peak's neighbourhood,
+    // in window-local time (the span's home ground).
+    final span = teaserSpanFor(
+      momentLength: moment.length,
+      peakLocal: moment.peakAt - moment.start,
+    );
+    if (span == null) return null;
+    // Whether the source carries sound decides the
+    // cut graph's shape (the tightener's own probe
+    // habit: a concat with an audio leg needs an
+    // audio stream to exist; a probe that cannot
+    // answer leaves the standing assumption — the
+    // analysis heard this source's loudness, so it
+    // HAS sound).
+    var hasAudio = true;
+    try {
+      hasAudio = (await probe.probe(sourcePath)).hasAudio;
+    } catch (_) {
+      // The assumption stands (see above).
+    }
+    // The cut itself: teaser span, then the whole
+    // window, joined into one continuous file in the
+    // render's scratch.
+    final teaserPath = '${work.path}/teaser.mp4';
+    final cutResult = await runner.run(
+      teaserCutArgs(
+        sourcePath: sourcePath,
+        windowStart: moment.start,
+        teaser: span,
+        windowLength: moment.length,
+        hasAudio: hasAudio,
+        outputPath: teaserPath,
+      ),
+      outputPath: teaserPath,
+      totalDuration: moment.length + span.length,
+    );
+    if (!cutResult.success) {
+      throw DirectClipException(cutResult.errorMessage);
+    }
+    if (token.isCancelled) throw const DirectClipCancelled();
+    // The moment, re-based onto the teaser file (see
+    // the header): its words and peak ride the shift.
+    return (
+      filePath: teaserPath,
+      moment: teaserRemapMoment(moment, teaserLength: span.length),
+      teaserLength: span.length,
+    );
+  }
+
+  // Cut the Pauses (wave 87): hears [moment]'s long
+  // silences, cuts them out of the window into a new
+  // file in [work], and answers that file plus the
+  // moment REMAPPED onto it — its start at zero, its
+  // length the tightened length, its peak and every
+  // heard word moved through the cut map (engine/
+  // clip_tightener.dart), so the render that follows
+  // treats the tightened file exactly the way it
+  // treats any source and the caption strip is built
+  // from the remapped timings, never the originals.
+  // Null when the moment holds no pause long enough
+  // to cut: the render then proceeds untightened, the
+  // honest answer for a moment with no dead air. A
+  // moment that is ALL pause refuses in plain words —
+  // there would be nothing left to make a clip from.
+  Future<({String filePath, ClipMoment moment})?> _tightenMoment({
+    required String sourcePath,
+    required ClipMoment moment,
+    required Directory work,
+    required DirectClipToken token,
+  }) async {
+    // Hear the window's silences. A listener that
+    // cannot answer fails the clip with its own words:
+    // silently rendering untightened under a toggle
+    // that promises tightened would be a lie.
+    final List<SilenceSpan> heard;
+    try {
+      heard = await silenceFinder.findSilences(
+        sourcePath: sourcePath,
+        windowStart: moment.start,
+        windowLength: moment.length,
+      );
+    } catch (e) {
+      throw DirectClipException(
+        'The pauses in this moment could not be heard: $e',
+      );
+    }
+    if (token.isCancelled) throw const DirectClipCancelled();
+    // The cut map: the heard pauses normalised, the
+    // spans that survive, and the effective removals
+    // the remap must use (the pauses plus any speech
+    // slivers the cut folds away — see the tightener).
+    final removed = normaliseRemovedSpans(heard, windowLength: moment.length);
+    if (removed.isEmpty) return null;
+    final kept = keptSpans(windowLength: moment.length, removed: removed);
+    if (kept.isEmpty) {
+      throw const DirectClipException(
+        'This moment is all pause — once the pauses '
+        'are cut, nothing is left to make a clip from.',
+      );
+    }
+    final effective = effectiveRemovedSpans(
+      windowLength: moment.length,
+      removed: removed,
+    );
+    final newLength = tightenedLength(
+      windowLength: moment.length,
+      removed: removed,
+    );
+    // Whether the source carries sound decides the cut
+    // graph's shape (a concat with an audio leg needs
+    // an audio stream to exist). The probe answers; a
+    // probe that cannot answer leaves the standing
+    // assumption — moments are picked from loudness, so
+    // the source the analysis heard HAS sound.
+    var hasAudio = true;
+    try {
+      hasAudio = (await probe.probe(sourcePath)).hasAudio;
+    } catch (_) {
+      // The assumption stands (see above).
+    }
+    // The cut itself: the kept spans joined into one
+    // continuous file, in the render's scratch.
+    final tightenedPath = '${work.path}/tightened.mp4';
+    final cutResult = await runner.run(
+      tightenCutArgs(
+        sourcePath: sourcePath,
+        windowStart: moment.start,
+        kept: kept,
+        hasAudio: hasAudio,
+        outputPath: tightenedPath,
+      ),
+      outputPath: tightenedPath,
+      totalDuration: newLength,
+    );
+    if (!cutResult.success) {
+      throw DirectClipException(cutResult.errorMessage);
+    }
+    if (token.isCancelled) throw const DirectClipCancelled();
+    // The moment, re-based onto the tightened file:
+    // its segments first shifted into window-local
+    // time (the map's home ground), then remapped
+    // through it; its peak remapped the same way.
+    final localSegments = [
+      for (final segment in moment.segments) segment.shifted(-moment.start),
+    ];
+    final remappedMoment = ClipMoment(
+      start: Duration.zero,
+      end: newLength,
+      peakAt: remapTime(moment.peakAt - moment.start, effective),
+      peakDb: moment.peakDb,
+      louderDb: moment.louderDb,
+      score: moment.score,
+      segments: remapSegments(localSegments, removed: effective),
+      title: moment.title,
+    );
+    return (filePath: tightenedPath, moment: remappedMoment);
+  }
+
+  // The Fact card (wave 88): builds the animated fact
+  // card for this render — the fact pool from the
+  // facts in hand, its window on the clip the viewer
+  // sees, its frames drawn by the title renderer and
+  // composited into ONE band-sized animated strip by
+  // the caption strip's own encode (see
+  // engine/fact_card.dart for the pool, the window
+  // rules and the animation states). Answers the
+  // builder's overlay value, or null when no card
+  // stands: fewer than two known facts, or a window
+  // the clip cannot hold (see the abstract render's
+  // note for why neither is an error).
+  Future<FactCardOverlay?> _factCardOverlay({
+    // The downloaded file itself: the frame size on
+    // the card is read from ITS probe, the ground
+    // truth of the file on the phone.
+    required String sourcePath,
+    // The size the render was handed, standing in
+    // when the probe cannot answer.
+    required int sourceWidth,
+    required int sourceHeight,
+    required Duration sourceDuration,
+    required String? sourceTitle,
+    required String? sourceAuthor,
+    required int? sourceViewCount,
+    // The moment as the caller named it — NOT the
+    // tightened remap: the card's "moment at" fact
+    // names the moment's place in the SOURCE video,
+    // which is a fact about the source and does not
+    // move when the pauses are cut.
+    required ClipMoment moment,
+    // The length of the clip the viewer will see
+    // (the tightened length when tightened): the
+    // window is computed in THIS timeline.
+    required double clipSeconds,
+    // The style's timing shapes: a five-second hook
+    // title the card must wait out, and whether a
+    // title card opens the clip (the fact card then
+    // starts only after it has left).
+    required bool hookTitle,
+    required bool styleHasTitleCard,
+    // The framing this render settled on, and where
+    // its captions stand: the card's place is chosen
+    // clear of both (see the placement below).
+    required bool faceLayout,
+    required double captionsTopFraction,
+    // The caption band's FOOT on the finished frame
+    // (wave 90), when the caller measured one — the
+    // centred place on the full frame, whose band
+    // stands lower than the standing place's: the
+    // card then starts below the band instead of at
+    // its standing place. Null = no centred band (or
+    // an unmeasurable one): the standing place rules.
+    required double? captionsFootFraction,
+    // The accent in force (the kit's, the style's, or
+    // null for the standing yellow): the card's rule
+    // wears it, like every other accent piece.
+    required int? accentArgb,
+    required Directory work,
+    // The Hook Teaser's length in seconds (wave 89):
+    // the card's window shifts by it (the window is
+    // measured over the moment, not over the teaser
+    // in front of it). Zero when no teaser stands.
+    required double teaserSeconds,
+  }) async {
+    // The frame size, from the downloaded file's own
+    // probe. A probe that cannot answer leaves the
+    // handed-in size standing — both describe the
+    // same file, and a card must never fail a render
+    // over a fact it can still state honestly.
+    var factWidth = sourceWidth;
+    var factHeight = sourceHeight;
+    try {
+      final info = await probe.probe(sourcePath);
+      if (info.width > 0 && info.height > 0) {
+        factWidth = info.width;
+        factHeight = info.height;
+      }
+    } catch (_) {
+      // The handed-in size stands (see above).
+    }
+    // The pool: only facts with values (engine/
+    // fact_card.dart) — and under two of them, no
+    // card stands at all.
+    final data = buildFactCardData(
+      title: sourceTitle,
+      author: sourceAuthor,
+      viewCount: sourceViewCount,
+      sourceDuration: sourceDuration,
+      sourceWidth: factWidth,
+      sourceHeight: factHeight,
+      momentStart: moment.start,
+    );
+    if (!data.canRender) return null;
+    // The window: the card's start pushed past a
+    // title card's end (the style's card stands for
+    // titleCardSeconds) and past a hook title's five
+    // seconds, and shifted by the Hook Teaser's
+    // length (wave 89 — the card stands over the
+    // moment, never over the teaser); null when the
+    // clip cannot hold a card.
+    final window = factCardWindow(
+      clipSeconds: clipSeconds,
+      hookTitle: hookTitle,
+      titleCardEndSeconds: styleHasTitleCard ? titleCardSeconds : 0,
+      extraStartSeconds: teaserSeconds,
+    );
+    if (window == null) return null;
+    final lifeSeconds = window.end - window.start;
+    final lifeMs = (lifeSeconds * 1000).round();
+
+    // The frames: one per tick of the strip's rate,
+    // each drawn at its own instant of the card's
+    // life by the title renderer. The frame count is
+    // the life at ten frames a second, rounded up —
+    // the last frame takes the life's remainder.
+    final frameCount = (lifeSeconds * captionStripFps).ceil().clamp(1, 1 << 30);
+    final framePaths = <String>[];
+    for (var k = 0; k < frameCount; k++) {
+      final state = factCardFrameAt(
+        data,
+        k / captionStripFps,
+        lifeSeconds: lifeSeconds,
+        width: layoutOutWidth,
+      );
+      final framePath = await titleRenderer.renderFactCardFrame(
+        data: data,
+        state: state,
+        width: layoutOutWidth,
+        outputPath: '${work.path}/fact_frame_$k.png',
+        accentArgb: accentArgb,
+      );
+      framePaths.add(framePath);
+    }
+
+    // The strip's band: the card's own height at the
+    // export width (the metrics the drawing used).
+    final bandHeight = FactCardMetrics(layoutOutWidth)
+        .bandHeight(
+          rowCount: data.rows.length,
+          hasTitle: data.titleLine != null,
+        )
+        .round();
+
+    // The strip's segments: each frame for its tick,
+    // the last for the life's remainder (the strip
+    // encode's own shape — see captionStripArgs).
+    final tickMs = 1000 ~/ captionStripFps;
+    final segments = <(String, int)>[
+      for (var k = 0; k < frameCount; k++)
+        (
+          framePaths[k],
+          k < frameCount - 1 ? tickMs : lifeMs - tickMs * (frameCount - 1),
+        ),
+    ];
+
+    // The encode: one pass, the frames composited at
+    // the band's own size and rate — the strip
+    // encode's argument list, read whole.
+    final stripPath = '${work.path}/fact_card.apng';
+    final result = await runner.run(
+      captionStripArgs(
+        segments: segments,
+        width: layoutOutWidth,
+        height: bandHeight,
+        outputPath: stripPath,
+      ),
+      outputPath: stripPath,
+      totalDuration: Duration(milliseconds: lifeMs),
+    );
+    if (!result.success) {
+      // The card could not be drawn together: name
+      // it with ffmpeg's own words, the caption
+      // strip's honesty rule — a clip promised a
+      // card must not silently ship without one.
+      throw DirectClipException(result.errorMessage);
+    }
+
+    // The card's place: the lower-middle of the
+    // frame, where the showcase samples' cards rest
+    // — clear of the title at the top and of the
+    // caption band under it. On the face path the
+    // captions stand under the seam, so the card
+    // starts below them instead; either way its foot
+    // is pinned inside the frame.
+    var topFraction = 0.56;
+    if (faceLayout) {
+      // The captions' foot: their top plus the band a
+      // large caption line stands in, and a breath.
+      final belowCaptions = captionsTopFraction + 0.185;
+      if (belowCaptions > topFraction) topFraction = belowCaptions;
+    } else if (captionsFootFraction != null) {
+      // The centred band's foot (wave 90), measured
+      // by the caller from the strip itself, and a
+      // breath: the card starts below the band it
+      // would otherwise stand on.
+      final belowCaptions = captionsFootFraction + 0.03;
+      if (belowCaptions > topFraction) topFraction = belowCaptions;
+    }
+    final bandFraction = bandHeight / layoutOutHeight;
+    if (topFraction + bandFraction > 0.97) {
+      topFraction = 0.97 - bandFraction;
+    }
+    return FactCardOverlay(
+      filePath: stripPath,
+      startSeconds: window.start,
+      seconds: lifeSeconds,
+      topFraction: topFraction,
+    );
+  }
+
+  // The End Card (wave 89): appends the closing card
+  // to the finished export at [mainPath] and writes
+  // the joined file to [outputPath]. The card PNG is
+  // drawn by the title renderer (the channel's name
+  // and the kit's logo — the creator's own branding),
+  // held as a short video segment of exactly
+  // [endCardSeconds], then joined to the export by
+  // one concat that normalises both halves to the
+  // same rate, format and sound rate first — so the
+  // finished file plays as one continuous clip,
+  // longer by the card's length. Any step's failure
+  // is the clip's failure, in ffmpeg's own words
+  // (see the caller's note).
+  Future<void> _appendEndCard({
+    required String mainPath,
+    required String outputPath,
+    required String channelName,
+    required String? logoPath,
+    required int? accentArgb,
+    required Directory work,
+  }) async {
+    // Whether the export carries sound decides the
+    // segment's and the concat's shape (the
+    // tightener's probe habit; a probe that cannot
+    // answer leaves the standing assumption — a
+    // direct clip's export is made from a moment the
+    // analysis heard, so it HAS sound).
+    var hasAudio = true;
+    try {
+      hasAudio = (await probe.probe(mainPath)).hasAudio;
+    } catch (_) {
+      // The assumption stands (see above).
+    }
+    // The card's picture: the title renderer's
+    // end-card hand, at the canvas's own size.
+    final cardPng = await titleRenderer.renderEndCard(
+      channelName: channelName,
+      logoPath: logoPath,
+      width: layoutOutWidth,
+      height: layoutOutHeight,
+      outputPath: '${work.path}/end_card.png',
+      accentArgb: accentArgb,
+    );
+    // The card as a short video segment: the still,
+    // held for the card's seconds (with silence
+    // under it when the clip carries sound, so the
+    // concat's audio leg has something to join).
+    final segmentPath = '${work.path}/end_card.mp4';
+    final segment = await runner.run(
+      endCardSegmentArgs(
+        pngPath: cardPng,
+        hasAudio: hasAudio,
+        outputPath: segmentPath,
+      ),
+      outputPath: segmentPath,
+      totalDuration: Duration(milliseconds: (endCardSeconds * 1000).round()),
+    );
+    if (!segment.success) {
+      throw DirectClipException(segment.errorMessage);
+    }
+    // The join: the export, then the card, into the
+    // finished file at the clip's own path.
+    final joined = await runner.run(
+      endCardConcatArgs(
+        mainPath: mainPath,
+        cardPath: segmentPath,
+        hasAudio: hasAudio,
+        outputPath: outputPath,
+      ),
+      outputPath: outputPath,
+    );
+    if (!joined.success) {
+      throw DirectClipException(joined.errorMessage);
+    }
   }
 
   // The clip's captions as ONE pre-rendered strip
@@ -967,6 +1986,14 @@ class AppDirectClipService implements DirectClipService {
     required Duration timelineLength,
     required String workDir,
     required double topFraction,
+    // The centre choice (wave 90): when it stands,
+    // the band is centred on the frame instead of
+    // standing at [topFraction] — the top is computed
+    // from the measured band height below (see
+    // effectiveTopFraction). Placement only: the
+    // states, their windows and the encode are the
+    // standing ones.
+    required bool centreBand,
     // The My Brand accent (wave 84): the lit word's
     // colour, when the kit names one. Null draws the
     // standing accent yellow.
@@ -976,9 +2003,7 @@ class AppDirectClipService implements DirectClipService {
     if (!captions.hasCaptions) return null;
     // The lines that will show, in order, windows
     // pinned to the moment.
-    final lines = captions.linesForDuration(
-      momentLength.inMilliseconds / 1000,
-    );
+    final lines = captions.linesForDuration(momentLength.inMilliseconds / 1000);
     if (lines.isEmpty) return null;
 
     // The states, in the lines' order: each line's
@@ -1052,6 +2077,20 @@ class AppDirectClipService implements DirectClipService {
       if (size.$2 > stripHeight) stripHeight = size.$2;
     }
 
+    // The band's place on the finished frame (wave
+    // 90): the caller's standing top — or, when the
+    // centre choice stands, the top that centres THIS
+    // band on the frame: half the frame's height
+    // minus half the band's, as a fraction of the
+    // frame. The band's height is its tallest state's
+    // (measured just above), so the centre is the
+    // band's own, not a guess.
+    final effectiveTopFraction = centreBand
+        ? (((layoutOutHeight - stripHeight) / 2) / layoutOutHeight)
+              .clamp(0.0, 1.0)
+              .toDouble()
+        : topFraction;
+
     // The blank the strip's quiet stretches show,
     // drawn by the renderer like every other state.
     final gapPath = await titleRenderer.renderBlank(
@@ -1069,38 +2108,18 @@ class AppDirectClipService implements DirectClipService {
     );
     if (segments.isEmpty) return null;
 
-    // The concat list the encode reads: each segment's
-    // file and its length, then the last file named
-    // once more with no length — the concat demuxer
-    // only honours the final entry's length when the
-    // file is listed again after it (measured on the
-    // real ffmpeg; the encode's own -t cap keeps the
-    // repeated tail from stretching the strip).
-    final listPath = '$workDir/captions.txt';
-    final list = StringBuffer();
-    for (final segment in segments) {
-      list
-        ..writeln("file '${segment.$1}'")
-        ..writeln(
-          'duration '
-          '${FfmpegCommandBuilder.seconds(
-            Duration(milliseconds: segment.$2),
-          )}',
-        );
-    }
-    list.writeln("file '${segments.last.$1}'");
-    await File(listPath).writeAsString(list.toString());
-
     // The encode: one pass, the states composited at
-    // the strip's own size and rate.
+    // the strip's own size and rate — each segment a
+    // looped input held for its length (see
+    // captionStripArgs for why the recipe is the
+    // filter, not the demuxer).
     final stripPath = '$workDir/captions.apng';
     final totalMs = segments.fold<int>(0, (sum, s) => sum + s.$2);
     final result = await runner.run(
       captionStripArgs(
-        listPath: listPath,
+        segments: segments,
         width: stripWidth,
         height: stripHeight,
-        total: Duration(milliseconds: totalMs),
         outputPath: stripPath,
       ),
       outputPath: stripPath,
@@ -1111,7 +2130,9 @@ class AppDirectClipService implements DirectClipService {
     }
     return CaptionStripOverlay(
       filePath: stripPath,
-      topFraction: topFraction,
+      // The place decided above (wave 90): the
+      // standing top, or the centred one.
+      topFraction: effectiveTopFraction,
     );
   }
 }
@@ -1153,6 +2174,121 @@ List<String> windowCutArgs(
 /// shortest stand, and the strip stays a tenth the size
 /// of a full-rate copy of the band.
 const int captionStripFps = 10;
+
+/// The strip encode's INPUT rate (wave 89): the rate
+/// the segment stills are looped at before the concat
+/// filter brings the joined stream down to
+/// [captionStripFps]. High enough that rounding a
+/// hold to its frames costs at most 5 ms (see
+/// captionStripArgs for the measurements that set it).
+const int stripInputFps = 100;
+
+/// How long a style's opening title card stands (wave
+/// 86), in seconds: long enough to read the video's
+/// title and its channel, short enough that the clip
+/// itself is already moving under it — the showcase
+/// edits' own measure. The moment's title takes over
+/// at exactly this second (see the render).
+const double titleCardSeconds = 2.0;
+
+/// How long the End Card stands (wave 89), in
+/// seconds: long enough to read the channel's name
+/// and take in the logo, short enough to be a
+/// sign-off rather than a second video. The finished
+/// clip grows by exactly this much (the toggle's own
+/// line in the sheet says so).
+const double endCardSeconds = 2.0;
+
+/// The end card segment's argument list (wave 89):
+/// the drawn card PNG held as a still for exactly
+/// [endCardSeconds] at the tall canvas's rate and
+/// format — and, when the clip carries sound, a
+/// silent audio leg of the same length (anullsrc at
+/// the app's standing 44.1 kHz), so the concat below
+/// has two whole halves to join. A fresh encode at
+/// the app's standing intermediate quality (the
+/// window cut's recipe).
+List<String> endCardSegmentArgs({
+  required String pngPath,
+  required bool hasAudio,
+  required String outputPath,
+}) {
+  // The card's length, in the builder's seconds
+  // format.
+  final length = FfmpegCommandBuilder.seconds(
+    Duration(milliseconds: (endCardSeconds * 1000).round()),
+  );
+  return [
+    // The still, looped for exactly the card's length.
+    '-loop', '1',
+    '-t', length,
+    '-i', pngPath,
+    // The silence, of exactly the same length, when
+    // sound rides (see the header).
+    if (hasAudio) ...[
+      '-f',
+      'lavfi',
+      '-t',
+      length,
+      '-i',
+      'anullsrc=r=44100:cl=stereo',
+    ],
+    // The segment encode: the canvas's rate and
+    // format, the intermediate recipe.
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '18',
+    '-pix_fmt', 'yuv420p',
+    '-r', '30',
+    if (hasAudio) ...['-c:a', 'aac', '-b:a', '160k'],
+    outputPath,
+  ];
+}
+
+/// The end card join's argument list (wave 89): the
+/// finished export and the card segment, each
+/// normalised to the same frame rate, pixel format,
+/// sample aspect and (when sound rides) sample rate,
+/// then joined by one concat into the finished file
+/// — so the two halves play as one continuous clip
+/// whatever rates the source gave the export. A
+/// fresh encode at the app's standing intermediate
+/// quality (the window cut's recipe), fast-started
+/// like every file the app writes.
+List<String> endCardConcatArgs({
+  required String mainPath,
+  required String cardPath,
+  required bool hasAudio,
+  required String outputPath,
+}) {
+  // The graph: both pictures normalised alike, both
+  // sounds resampled alike, then the concat.
+  final graph = StringBuffer()
+    ..write('[0:v]setsar=1,fps=30,format=yuv420p[v0];')
+    ..write('[1:v]setsar=1,fps=30,format=yuv420p[v1];');
+  if (hasAudio) {
+    graph
+      ..write('[0:a]aresample=44100[a0];')
+      ..write('[1:a]aresample=44100[a1];')
+      ..write('[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]');
+  } else {
+    graph.write('[v0][v1]concat=n=2:v=1:a=0[outv]');
+  }
+  return [
+    '-i', mainPath,
+    '-i', cardPath,
+    // The join graph (see above).
+    '-filter_complex', graph.toString(),
+    '-map', '[outv]',
+    if (hasAudio) ...['-map', '[outa]'],
+    // The finished encode, the intermediate recipe.
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18',
+    if (hasAudio) ...['-c:a', 'aac', '-b:a', '160k'],
+    // Fast start, like every file the app writes.
+    '-movflags', '+faststart',
+    outputPath,
+  ];
+}
 
 /// One drawn caption state for the strip (wave 83): the
 /// PNG the renderer drew (a line, or a line with one
@@ -1230,9 +2366,7 @@ List<(String, int)> captionStripSegments({
   }
   if (reach <= 0) return const [];
   final tickMs = 1000 ~/ captionStripFps;
-  final total = reach % tickMs == 0
-      ? reach
-      : reach + (tickMs - reach % tickMs);
+  final total = reach % tickMs == 0 ? reach : reach + (tickMs - reach % tickMs);
 
   // The walk: a blank wherever no state stands, each
   // state for its visible stretch.
@@ -1263,50 +2397,102 @@ List<(String, int)> captionStripSegments({
   return segments;
 }
 
-/// The caption strip encode's argument list (wave 83):
-/// the concat list at [listPath] (the states and blanks
-/// with their lengths, written by the service) read as
-/// one timed stream, every frame normalised to the
-/// strip's [width]x[height] — states are padded UNDER
-/// their words with transparency, so a shorter state's
-/// letters keep the strip's top — converted to the
-/// strip's frame rate ON THE OUTPUT side (the fps
-/// FILTER drops the demuxer's early frames, measured on
-/// the real ffmpeg; the output rate with cfr sync
-/// honours every segment's span), encoded as an
-/// animated PNG with its alpha kept whole (the sticker
-/// encode's codec, wave 78 — the app's proven alpha
-/// carrier), and capped at exactly [total] (the concat
-/// demuxer's repeated last entry would otherwise
-/// stretch the tail past it, measured the same way).
+/// The strip encode's argument list (wave 83; the
+/// recipe corrected in wave 89): each segment's PNG
+/// enters as its own looped input, held for exactly
+/// its length, the inputs are padded to the strip's
+/// [width]x[height] — states are padded UNDER their
+/// words with transparency, so a shorter state's
+/// letters keep the strip's top — and joined by the
+/// concat FILTER at the strip's frame rate, encoded
+/// as an animated PNG with its alpha kept whole (the
+/// sticker encode's codec, wave 78 — the app's proven
+/// alpha carrier).
+///
+/// Why not the concat DEMUXER (the wave 83 recipe)?
+/// Measured on the shipped ffmpeg in wave 89: a list
+/// stated as 4 s + 4 s + 6 s landed its boundaries at
+/// ≈3.7 s and ≈7.7 s and its stream ran long, so the
+/// encode's -t cap cut real content off the tail —
+/// and in the export, the strip overlay's shortest=1
+/// then cut a captioned clip's VIDEO to the strip's
+/// shortened stream (a 14 s clip measured 8.8 s of
+/// video).
+///
+/// The recipe's own rules, also measured in wave 89:
+/// the looped inputs run at [stripInputFps] and each
+/// hold is rounded to that rate's nearest frame
+/// (10 ms), because a looped input can only hold for
+/// whole input frames — at the image rate of 25 the
+/// rounding stretched every 100 ms fact-card tick to
+/// 120 ms (a 2 s strip ran 2.4 s), and a hold under
+/// one frame at ANY rate never ends on this ffmpeg
+/// (a tightened caption list's 2 ms gap hung the
+/// encode outright; rounded to 10 ms it simply
+/// becomes part of the state beside it, which at the
+/// strip's 10 fps is what would show anyway). At
+/// 100 fps the three hard cases measure exact:
+/// twenty 100 ms holds give twenty frames, a
+/// 1000/2/1000 ms list gives its twenty frames, and
+/// 4 s + 4 s + 6 s lands its boundaries at 4.0 and
+/// 8.0 with the full 140 frames. The inputs are the
+/// strip's own small stills in this one small encode
+/// — never the export graph the wave 82 audit
+/// measured — so the input count costs nothing the
+/// audit cared about.
 List<String> captionStripArgs({
-  required String listPath,
+  required List<(String, int)> segments,
   required int width,
   required int height,
-  required Duration total,
   required String outputPath,
 }) {
-  return [
-    // The states' list, read as one timed stream
-    // (absolute paths inside it need the safe flag).
-    '-f', 'concat',
-    '-safe', '0',
-    '-i', listPath,
-    // Every frame the strip's own size, its words at
-    // the top: RGBA first (the pad's transparency is an
-    // alpha, not a colour), then the pad under them.
-    '-vf', 'format=rgba,pad=$width:$height:0:0:color=0x00000000',
-    // The strip's rate, set where the frames leave
-    // (see the note above), held constant.
-    '-r', '$captionStripFps',
-    '-vsync', 'cfr',
+  // One looped input per segment, each held for its
+  // length rounded to the input rate's frame (see
+  // the doc above): at 100 fps a frame is 10 ms, so
+  // the rounding costs at most 5 ms a segment — and
+  // guarantees no hold is ever under one frame.
+  final args = <String>[];
+  for (final segment in segments) {
+    final frames = (segment.$2 * stripInputFps + 500) ~/ 1000;
+    args.addAll([
+      '-loop',
+      '1',
+      '-framerate',
+      '$stripInputFps',
+      '-t',
+      FfmpegCommandBuilder.seconds(
+        Duration(
+          milliseconds: (frames < 1 ? 1 : frames) * (1000 ~/ stripInputFps),
+        ),
+      ),
+      '-i',
+      segment.$1,
+    ]);
+  }
+  // The join: every input normalised (RGBA, padded
+  // to the strip's canvas under its words), then the
+  // concat filter in order, then the strip's rate.
+  final filter = StringBuffer();
+  for (var i = 0; i < segments.length; i++) {
+    filter.write(
+      '[$i:v]format=rgba,pad=$width:$height:0:0:'
+      'color=0x00000000[s$i];',
+    );
+  }
+  filter.write([for (var i = 0; i < segments.length; i++) '[s$i]'].join());
+  filter.write(
+    'concat=n=${segments.length}:v=1:a=0,'
+    'fps=$captionStripFps[vout]',
+  );
+  args.addAll([
+    '-filter_complex', filter.toString(),
+    '-map', '[vout]',
     // The animated PNG codec, its alpha kept whole.
     '-c:v', 'apng',
     '-pix_fmt', 'rgba',
-    // Exactly the strip's length, no tail past it.
-    '-t', FfmpegCommandBuilder.seconds(total),
     outputPath,
-  ];
+  ]);
+  return args;
 }
 
 /// A PNG's (width, height), read from its header
