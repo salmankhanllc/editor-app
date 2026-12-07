@@ -79,7 +79,8 @@ class _SoundsScreenState extends State<SoundsScreen> {
 
   // The effect renderer: the one handed in, or the
   // real one over the platform runner.
-  late final SfxService _sfxService = widget.sfxService ??
+  late final SfxService _sfxService =
+      widget.sfxService ??
       createDefaultSfxService(runner: createDefaultRunner());
 
   // The probe for picked files: the one handed in, or
@@ -155,13 +156,17 @@ class _SoundsScreenState extends State<SoundsScreen> {
         if (!mounted) return;
         setState(() {
           _adding = false;
-          _note = 'That file has no sound in it, so it '
+          _note =
+              'That file has no sound in it, so it '
               'was not added.';
         });
         return;
       }
-      final entries = await widget.mySoundsStore
-          .add(pick.path, pick.name, info.duration);
+      final entries = await widget.mySoundsStore.add(
+        pick.path,
+        pick.name,
+        info.duration,
+      );
       if (!mounted) return;
       setState(() {
         _adding = false;
@@ -282,10 +287,7 @@ class _SoundsScreenState extends State<SoundsScreen> {
           // The outcome line, when there is one.
           if (_note.isNotEmpty) ...[
             const SizedBox(height: 8),
-            Text(
-              _note,
-              key: const ValueKey<String>('sounds-note'),
-            ),
+            Text(_note, key: const ValueKey<String>('sounds-note')),
           ],
           const SizedBox(height: 24),
           // ---- Built-in effects ----------------------
@@ -337,9 +339,9 @@ class _SoundsScreenState extends State<SoundsScreen> {
       key: ValueKey<String>(rowKey),
       contentPadding: EdgeInsets.zero,
       leading: IconButton(
-        icon: Icon(isPlaying
-            ? Icons.stop_circle_outlined
-            : Icons.play_circle_outline),
+        icon: Icon(
+          isPlaying ? Icons.stop_circle_outlined : Icons.play_circle_outline,
+        ),
         onPressed: onPlay,
       ),
       title: Text(name),
