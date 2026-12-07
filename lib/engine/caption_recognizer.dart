@@ -624,7 +624,7 @@ String captionChannelErrorMessage(
     // not on the phone, and this app never downloads one.
     'languageNotDownloaded' =>
       '${language.label} is not downloaded on this phone. '
-          'Cutroom never downloads language packs — you can '
+          'PlayCut never downloads language packs — you can '
           'add ${language.label} in Android\u2019s speech '
           'settings, then try again.',
     // The phone's listener does not know the language.
