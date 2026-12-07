@@ -189,6 +189,31 @@ class TitleOverlay {
   // older build's arguments byte-identical.
   final double? yFraction;
 
+  // Direct Clips only (wave 86): the second the title
+  // APPEARS, when the render names one later than the
+  // clip's start — a Showcase clip's opening title card
+  // holds the frame first, and the moment's own title
+  // takes over when the card leaves. It speaks only in
+  // the PLAIN step (the same combination as [yFraction]:
+  // no animation, no motion track); 0 — the default —
+  // keeps the title standing from the first frame and
+  // every older build's arguments byte-identical.
+  final double startSeconds;
+
+  // Direct Clips only (wave 89): how far the title's
+  // whole TIMING WINDOW shifts later, when the clip's
+  // own content starts late — a Hook Teaser clip opens
+  // with the moment's peak, and the moment itself (the
+  // thing the title names) only starts when the teaser
+  // ends, so a timed title's window is measured from
+  // THERE: the title appears at the later of
+  // [startSeconds] and this shift, and a first-3s /
+  // first-5s title closes this many seconds past its
+  // standing close. It speaks only in the PLAIN step,
+  // like [startSeconds]; 0 — the default — keeps every
+  // older build's arguments byte-identical.
+  final double shiftSeconds;
+
   const TitleOverlay({
     required this.pngPath,
     required this.position,
@@ -199,6 +224,8 @@ class TitleOverlay {
     this.motionFrames = const [],
     this.motionStep = Duration.zero,
     this.yFraction,
+    this.startSeconds = 0,
+    this.shiftSeconds = 0,
   });
 }
 
@@ -535,6 +562,150 @@ class CaptionStripOverlay {
   });
 }
 
+// Everything the builder needs to ZOOM one clip's
+// picture (wave 86, the pro-finish styles): the zoom
+// factor as an ffmpeg expression over t (seconds from
+// the clip's start), composed by the factories below
+// from plain numbers. The builder spells it the proven
+// Slow Zoom way (see _effectChain): scale up per frame
+// (eval=frame), then a centre crop spelled from t and
+// the canvas alone brings every frame back to exactly
+// the canvas size — ONE scale and ONE crop inside the
+// clip's own segment chain, no new inputs, so the
+// graph's memory stays in the league the caption
+// strip set (the wave 83 discipline). A build names
+// a zoom only for a ONE-clip project (the Direct
+// Clips render is the only caller); build() refuses
+// it for a longer timeline rather than guessing
+// which clip it meant.
+class ClipZoom {
+  // The zoom factor expression over t, parentheses
+  // included, e.g. "(1+0.12*t/30)" — 1 is no zoom.
+  final String factor;
+
+  const ClipZoom(this.factor);
+
+  // A gentle punch-in across [span] (the clip's whole
+  // length): the factor grows linearly from 1 to
+  // 1 + [growth] (12% at the default) by the last
+  // frame — the showcase edits' slow push-in.
+  factory ClipZoom.gentle({
+    required Duration span,
+    double growth = 0.12,
+  }) {
+    // The span in fractional seconds (a zero-length
+    // span would divide by zero in the expression —
+    // the caller's clips are never empty, but the
+    // factory refuses to spell a broken one).
+    final spanSeconds = span.inMilliseconds / 1000;
+    final safeSpan = spanSeconds > 0 ? spanSeconds : 1.0;
+    return ClipZoom(
+      '(1+${FfmpegCommandBuilder._fractionText(growth)}*t/'
+      '${FfmpegCommandBuilder._fractionText(safeSpan)})',
+    );
+  }
+
+  // A quick punch AT [atSeconds] (the moment's peak,
+  // clip-local): the factor rises to 1 + [amount]
+  // (18% at the default) exactly at the peak and is
+  // back to 1 [halfWidthSeconds] either side of it —
+  // a triangle over t, spelled with max/abs the Rise
+  // animation's quoted-expression way.
+  factory ClipZoom.punch({
+    required double atSeconds,
+    double amount = 0.18,
+    double halfWidthSeconds = 0.45,
+  }) {
+    return ClipZoom(
+      '(1+${FfmpegCommandBuilder._fractionText(amount)}*'
+      'max(0,1-abs(t-${FfmpegCommandBuilder._fractionText(atSeconds)})/'
+      '${FfmpegCommandBuilder._fractionText(halfWidthSeconds)}))',
+    );
+  }
+}
+
+// Everything the builder needs to lay an opening
+// TITLE CARD over a clip (wave 86, the Showcase
+// style): ONE full-canvas PNG — the source video's
+// own title and its channel, drawn in clean type by
+// the title renderer over transparency — overlaid at
+// the frame's origin for the card's opening window
+// only. One input and one overlay step, like the
+// caption strip's economy: the card never multiplies
+// inputs however long its text runs. With no card
+// named, every build's arguments stay byte-identical
+// to the ones from before it existed.
+class TitleCardOverlay {
+  // Path of the full-canvas PNG holding the drawn
+  // card (drawn at the export's own canvas size).
+  final String pngPath;
+
+  // How long the card stands, in seconds from the
+  // clip's start (the Showcase card: 2).
+  final double seconds;
+
+  // How far the card's window is SHIFTED later, in
+  // seconds (wave 89): the Hook Teaser moves the
+  // whole moment — its card included — later by the
+  // teaser's length, so the card stands over the
+  // moment's own opening, never over the teaser. At
+  // the default 0 the card's window is spelled
+  // exactly as it always has been.
+  final double shiftSeconds;
+
+  const TitleCardOverlay({
+    required this.pngPath,
+    required this.seconds,
+    this.shiftSeconds = 0,
+  });
+}
+
+// Everything the builder needs to lay an animated
+// FACT CARD over a clip (wave 88): ONE pre-rendered
+// animated PNG holding the whole card animation —
+// the panel, its staggered fact rows, the counting
+// number — as timed frames at the band's own size,
+// standing in for any per-frame spelling. It exists
+// for the caption strip's reason (wave 83): the
+// animation is baked into ONE file by the Direct
+// Clips render (engine/fact_card.dart + the strip
+// encode), so the export reads ONE extra input and
+// runs ONE overlay step however long the card
+// stands. The step shifts the strip onto its window
+// (its first frame lands at [startSeconds]) and
+// enables it only inside that window — the placed
+// animated stickers' proven shape (wave 78). With
+// no card named, every build's arguments stay
+// byte-identical to the ones from before it existed.
+class FactCardOverlay {
+  // Path of the animated PNG file holding the drawn
+  // card (its frames span the card's window, its
+  // first frame at the window's start).
+  final String filePath;
+
+  // When the card appears, in seconds from the start
+  // of the project's timeline.
+  final double startSeconds;
+
+  // How long the card stands, in seconds from
+  // [startSeconds] — the strip file's own length.
+  final double seconds;
+
+  // The fraction of the frame's height the band's
+  // TOP sits at: the render places the card clear of
+  // the title and the caption band (see the Direct
+  // Clips service), in the lower-middle of the frame
+  // where the showcase samples' cards rest.
+  final double topFraction;
+
+  const FactCardOverlay({
+    required this.filePath,
+    required this.startSeconds,
+    required this.seconds,
+    required this.topFraction,
+  });
+}
+
 // Everything the builder needs to overlay ONE placed
 // animated sticker (wave 78): the placement's rendered
 // animated PNG file (an APNG the sticker service drew —
@@ -687,6 +858,18 @@ class FfmpegCommandBuilder {
     }
     return text;
   }
+
+  // When a title APPEARS on the timeline (wave 89):
+  // its named start second (wave 86's title-card
+  // delay — a MOMENT-anchored time: "2 s into the
+  // moment, when its card ends") PLUS its window
+  // shift (the Hook Teaser's late moment: the whole
+  // moment, card and title together, starts that
+  // much later in the clip). At the default shift of
+  // 0 the sum is the named start exactly as it always
+  // has been (see _titleOverlaySteps' plain step).
+  static double _titleAppearSeconds(TitleOverlay title) =>
+      title.startSeconds + title.shiftSeconds;
 
   // Formats a 0.0–1.0 volume for an ffmpeg volume filter: at most two
   // decimals and no trailing-zero dust (0.5 -> "0.5", 1 -> "1",
@@ -902,6 +1085,31 @@ class FfmpegCommandBuilder {
               yOverride: title.yFraction == null
                   ? null
                   : "'${_fractionText(title.yFraction!)}*H-h/2'",
+              // A named start second (wave 86: a Showcase
+              // title card holds the opening) replaces the
+              // timing's window with one that opens at
+              // that second: the whole-video timing then
+              // runs from there to the end, a timed title
+              // from there to its own close. Wave 89 adds
+              // the window SHIFT (a Hook Teaser clip's
+              // moment starts late — see TitleOverlay
+              // .shiftSeconds): the title appears at the
+              // later of the two, and a timed title's
+              // close moves out by the shift, so the
+              // title stands over the moment itself for
+              // its full measure. At both defaults (0)
+              // nothing is overridden and the statement
+              // is exactly as always.
+              enableOverride: _titleAppearSeconds(title) <= 0
+                  ? null
+                  : switch (title.timing) {
+                      TitleTiming.wholeVideo =>
+                        ":enable='gte(t,${_fractionText(_titleAppearSeconds(title))})'",
+                      TitleTiming.first3s =>
+                        ":enable='between(t,${_fractionText(_titleAppearSeconds(title))},${_fractionText(3 + title.shiftSeconds)})'",
+                      TitleTiming.first5s =>
+                        ":enable='between(t,${_fractionText(_titleAppearSeconds(title))},${_fractionText(5 + title.shiftSeconds)})'",
+                    },
             );
 
     // Motion, with its baked frames present: one step per frame,
@@ -1647,6 +1855,105 @@ class FfmpegCommandBuilder {
     ];
   }
 
+  // The overlay step for an opening title card (wave
+  // 86): ONE step, the shared PNG statement with both
+  // placements replaced — the card is drawn at the
+  // full canvas size, so its origin IS the frame's
+  // origin — and its enable window is the card's own
+  // opening stretch, spelled from its seconds. After
+  // the window the card is gone entirely: the looped
+  // input keeps feeding frames the overlay never
+  // shows, and :shortest=1 keeps the picture stream
+  // from being cut by them (the PNG statement's own
+  // rule).
+  List<String Function(String inLabel, String outLabel)>
+      _titleCardSteps({
+    required int firstIndex,
+    required TitleCardOverlay card,
+  }) {
+    return [
+      (inLabel, outLabel) => _pngOverlayStatement(
+            inLabel: inLabel,
+            pngIndex: firstIndex,
+            // Neither placement is consulted: both are
+            // overridden with the frame's origin (see
+            // the note above), and the timing's window
+            // is replaced by the card's own.
+            position: TitlePosition.center,
+            timing: TitleTiming.wholeVideo,
+            outLabel: outLabel,
+            xOverride: '0',
+            yOverride: '0',
+            // The card's window: from its shift (wave
+            // 89 — 0 on every standing path) for its
+            // seconds. At a 0 shift the spelling is
+            // the shipped one, byte for byte.
+            enableOverride: card.shiftSeconds <= 0
+                ? ":enable='between(t,0,${_fractionText(card.seconds)})'"
+                : ":enable='between(t,${_fractionText(card.shiftSeconds)},"
+                    "${_fractionText(card.shiftSeconds + card.seconds)})'",
+          ),
+    ];
+  }
+
+  // The overlay step for an animated FACT CARD (wave
+  // 88): ONE step, the placed animated stickers' shape
+  // restated for a band strip (wave 78's proven
+  // spelling): the strip's stream is normalised to
+  // RGBA and its timestamps SHIFTED so the animation's
+  // first frame lands at the card's start (setpts
+  // rebases the file to zero, then adds the start
+  // back) — then overlaid with the band's top at its
+  // named fraction of the frame, enabled only inside
+  // its window. The strip is drawn at the export's
+  // width, so the centre placement is the frame's own
+  // centre.
+  //
+  // The statement carries NO :shortest=1, for the
+  // stickers' measured reason: a shortest overlay
+  // input would END THE WHOLE VIDEO at the card's
+  // end. The input is capped at its window and looped
+  // on the input side (see build()), the enable window
+  // hides its repeated frames outside the window, and
+  // the joined video runs its full length.
+  List<String Function(String inLabel, String outLabel)>
+      _factCardSteps({
+    required int firstIndex,
+    required FactCardOverlay card,
+  }) {
+    return [
+      (inLabel, outLabel) {
+        // The window's two ends as ffmpeg time text
+        // (the seconds() three-decimal shape), computed
+        // once: the shift and the enable window must
+        // name the SAME moments.
+        final startText = seconds(
+          Duration(
+            milliseconds: (card.startSeconds * 1000).round(),
+          ),
+        );
+        final endText = seconds(
+          Duration(
+            milliseconds:
+                ((card.startSeconds + card.seconds) * 1000).round(),
+          ),
+        );
+        return // The strip's stream, prepared: RGBA,
+            // shifted onto its window (its label is its
+            // own — the graph may carry several prepared
+            // streams)...
+            '[$firstIndex:v]format=rgba,'
+            'setpts=PTS-STARTPTS+$startText/TB[factcard];'
+            // ...then overlaid at the band's place,
+            // inside its window only (no :shortest=1 —
+            // see the note above).
+            '[$inLabel][factcard]overlay=x=(W-w)/2:'
+            "y='${_fractionText(card.topFraction)}*H'"
+            ":enable='between(t,$startText,$endText)'[$outLabel]";
+      },
+    ];
+  }
+
   // The overlay steps for the placed animated stickers
   // (wave 78): ONE step per sticker, in the placements'
   // sorted order (a later placement draws over an earlier
@@ -1922,6 +2229,29 @@ class FfmpegCommandBuilder {
     return chain.isEmpty ? '' : ',$chain';
   }
 
+  // The filter chain (leading comma included) for a
+  // build-named style zoom (wave 86 — see [ClipZoom]):
+  // the Slow Zoom spelling, composed from the zoom's
+  // own factor expression instead of the effect's
+  // fixed growth — scale up per frame (eval=frame
+  // re-reads the size expressions; crop's cannot, so
+  // the crop's corner is spelled from t and the canvas
+  // alone, centre*(canvas*zoom) − canvas/2, exactly
+  // the spelling _effectChain's note proves). The
+  // movement applies to the segment's finished picture
+  // (after the fit, the look and the effect), and the
+  // crop returns every frame to exactly the canvas
+  // size, so the joined video's dimensions never move.
+  String _zoomChain(ClipZoom zoom, ({int width, int height}) size) {
+    // The factor expression the factories composed.
+    final z = zoom.factor;
+    return ",scale=w='iw*$z':h='ih*$z':eval=frame"
+        ',crop=${size.width}:${size.height}'
+        ":x='0.5*${size.width}*$z-${_fractionText(size.width / 2)}'"
+        ":y='0.5*${size.height}*$z-${_fractionText(size.height / 2)}'"
+        ',setsar=1';
+  }
+
   // The filter statements that finish the joined audio ([aclip] in,
   // [aout] out) for a project with background music and/or muted
   // original sound and/or placed sound effects. Only called when
@@ -2084,6 +2414,26 @@ class FfmpegCommandBuilder {
   // A build names one or the other; naming both is refused.
   // With no strip named, every argument stays byte-identical
   // to the builds from before the strip existed.
+  //
+  // [zoom] and [titleCard] (wave 86) are the pro-finish
+  // styles' two additions, in the same spirit: a [ClipZoom]
+  // moves the ONE clip's picture inside its own segment
+  // chain (no new inputs at all), and a [TitleCardOverlay]
+  // lays its full-canvas card over the opening seconds as
+  // ONE extra input after every other. Both default to
+  // null, and with both null every argument stays
+  // byte-identical to the builds from before they existed.
+  // A zoom names a movement for THE clip, so it is only
+  // defined for a one-clip project — build() refuses it
+  // for a longer timeline.
+  //
+  // [factCard] (wave 88) is the animated fact card: ONE
+  // pre-rendered band strip (engine/fact_card.dart) laid
+  // over its window as ONE extra input after even the
+  // title card's — the input order's last place, so no
+  // earlier input's index moves. Null — the default —
+  // keeps every argument byte-identical to the builds
+  // from before it existed.
   // Throws ArgumentError when the project has no clips — the UI disables
   // Export in that case, and this guard keeps the engine honest too.
   // Ignored clips (Clip.ignored) are simply absent from the
@@ -2108,6 +2458,9 @@ class FfmpegCommandBuilder {
     List<CaptionOverlay>? captions,
     CaptionStripOverlay? captionStrip,
     List<AnimatedStickerOverlay> animatedStickers = const [],
+    ClipZoom? zoom,
+    TitleCardOverlay? titleCard,
+    FactCardOverlay? factCard,
     ({int width, int height})? canvasSizeOverride,
     String? presetOverride,
   }) {
@@ -2148,6 +2501,20 @@ class FfmpegCommandBuilder {
         );
       }
       project = project.copyWith(clips: kept);
+    }
+
+    // A zoom (wave 86) is one clip's movement, spelled
+    // into that clip's segment chain: on a longer
+    // timeline it would be a guess which clip it meant,
+    // so it is refused, the no-clips guard's way. The
+    // count is the EXPORTED list's (after the ignored
+    // thinning above): a project that exports one clip
+    // may zoom it.
+    if (zoom != null && project.clips.length != 1) {
+      throw ArgumentError(
+        'Cannot export with a zoom on a multi-clip project: '
+        'a zoom belongs to a single clip.',
+      );
     }
 
     // The frame every segment is fitted into: the project's own
@@ -2490,6 +2857,55 @@ class FfmpegCommandBuilder {
     // occupy.
     final animatedStickerIndex = soundIndex + effectiveSounds.length;
 
+    // The title card's PNG (wave 86) becomes the input
+    // after the animated stickers' — LAST of all, so no
+    // earlier input's index moves (the title's and logo's
+    // rule). Like the title PNGs it is looped for the
+    // project's whole length: its overlay step's enable
+    // window shows it only over the opening seconds, and
+    // the loop keeps its stream from ever being the
+    // shorter one.
+    if (titleCard != null) {
+      args
+        ..addAll(['-loop', '1'])
+        ..addAll(['-t', seconds(project.totalDuration)])
+        ..addAll(['-i', titleCard.pngPath]);
+    }
+
+    // The title card input's index in the command, used
+    // by its overlay step below: the animated stickers'
+    // block index, plus however many inputs they occupy.
+    final titleCardIndex =
+        animatedStickerIndex + effectiveAnimatedStickers.length;
+
+    // The fact card's strip (wave 88) becomes the input
+    // after the title card's — LAST of all, so no
+    // earlier input's index moves (the title's and
+    // logo's rule). Like the placed animated stickers'
+    // files it is read looped and capped at its own
+    // window: the strip's frames ARE the window's
+    // animation, and its step shifts the loop onto the
+    // window and enables it only there, so the loop
+    // never shows outside it (see _factCardSteps).
+    if (factCard != null) {
+      // The window's length as ffmpeg time text.
+      final windowText = seconds(
+        Duration(
+          milliseconds: (factCard.seconds * 1000).round(),
+        ),
+      );
+      args
+        ..addAll(['-stream_loop', '-1'])
+        ..addAll(['-t', windowText])
+        ..addAll(['-i', factCard.filePath]);
+    }
+
+    // The fact card input's index in the command, used
+    // by its overlay step below: the title card's
+    // index, plus the title card input itself when
+    // there is one.
+    final factCardIndex = titleCardIndex + (titleCard != null ? 1 : 0);
+
     // True when any overlay still has to be laid over the joined
     // video: the joins then hand their video out as [vjoined] and
     // step 4's overlay chain produces the final [vout].
@@ -2499,7 +2915,9 @@ class FfmpegCommandBuilder {
         overlay != null ||
         effectiveCaptions.isNotEmpty ||
         captionStrip != null ||
-        effectiveAnimatedStickers.isNotEmpty;
+        effectiveAnimatedStickers.isNotEmpty ||
+        titleCard != null ||
+        factCard != null;
 
     // The finished video's exact length: the clips' total, minus one
     // transition length per join when transitions apply. The music
@@ -2663,6 +3081,13 @@ class FfmpegCommandBuilder {
       // This clip's effect chain ('' when it has none), applied
       // after the colour look — the filter step — in both paths.
       final effect = _effectChain(clip, size);
+      // This clip's style zoom (wave 86 — '' unless the
+      // build named one, and the guard above leaves at
+      // most one clip standing when one is named):
+      // appended right after the effect, the Slow Zoom's
+      // own landing, so the movement applies to the
+      // finished, graded picture.
+      final zoomPart = zoom == null ? '' : _zoomChain(zoom, size);
       // The part of the video chain every path shares: fit into the
       // canvas without distortion (the leftover filled per the
       // project's Background choice), apply speed (the constant
@@ -2700,7 +3125,7 @@ class FfmpegCommandBuilder {
           '[prs$i][org$i]blend=all_mode=normal'
           ':all_opacity=${_volumeText(look.intensity)}'
           '${adjustChain != null ? ',$adjustChain' : ''}'
-          '$effect$freezeVideo$settb[v$i];',
+          '$effect$zoomPart$freezeVideo$settb[v$i];',
         );
       } else {
         // The plain path: the project's colour look appended to the
@@ -2709,7 +3134,8 @@ class FfmpegCommandBuilder {
         // freeze hold. The fix stage rides between the fit and
         // the look: footage first, style second.
         final lookPart = lookChain != null ? ',$lookChain' : '';
-        filter.write('$base$fixPart$lookPart$effect$freezeVideo$settb[v$i];');
+        filter.write(
+            '$base$fixPart$lookPart$effect$zoomPart$freezeVideo$settb[v$i];');
       }
       // Audio: real track normalised (and tempo-shifted with the
       // video), or generated silence of exactly the clip's trim length
@@ -2860,7 +3286,8 @@ class FfmpegCommandBuilder {
     // order the inputs were added in step 1 (title first, sticker
     // second, logo after the music, the overlay next, the caption
     // PNGs, the placed sounds' files, the animated stickers'
-    // files last), and the
+    // files, the title card's PNG, and the fact card's strip
+    // last), and the
     // statements chain: the first consumes
     // [vjoined], each later one consumes the previous overlay's
     // output, and the last one names the final [vout]. The title
@@ -2881,6 +3308,18 @@ class FfmpegCommandBuilder {
           ..._titleOverlaySteps(
             firstIndex: project.clips.length,
             title: title,
+          ),
+        // The title card's step (wave 86), right after the
+        // title's: the card holds the opening seconds (its
+        // own enable window), and a Showcase moment title
+        // is delayed until the card leaves, so the two
+        // never fight over the frame. Its input is the
+        // LAST one (see step 1). The captions still draw
+        // over it — the words being said never hide.
+        if (titleCard != null)
+          ..._titleCardSteps(
+            firstIndex: titleCardIndex,
+            card: titleCard,
           ),
         // The sticker's step(s), starting at the input after the
         // title's input(s): one plain step, or one per baked frame
@@ -2926,6 +3365,20 @@ class FfmpegCommandBuilder {
             stickers: effectiveAnimatedStickers,
             size: size,
             totalDuration: project.totalDuration,
+          ),
+        // The fact card's step (wave 88), after the
+        // animated stickers and before the captions:
+        // the card is a band of facts about the video,
+        // laid over the picture in the lower-middle of
+        // the frame — placed clear of the caption band
+        // by the render (see FactCardOverlay), and the
+        // captions still draw over everything, the
+        // standing rule (the words being said never
+        // hide). Its input is the LAST one (see step 1).
+        if (factCard != null)
+          ..._factCardSteps(
+            firstIndex: factCardIndex,
+            card: factCard,
           ),
         // The captions' steps, LAST of all: a caption is the
         // words being said and must never hide behind the
