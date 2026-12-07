@@ -299,6 +299,12 @@ class ClipperVideoInfo {
   // the card then simply shows no length).
   final Duration duration;
 
+  // How many views YouTube states for the video, or
+  // null when it states none (wave 88) — the Fact
+  // card's counting fact. A hidden or unstated count
+  // is carried as null, never as a guess.
+  final int? viewCount;
+
   // A picture for the video (YouTube's own thumbnail URL).
   final String thumbnailUrl;
 
@@ -314,6 +320,7 @@ class ClipperVideoInfo {
     required this.title,
     required this.author,
     required this.duration,
+    this.viewCount,
     required this.thumbnailUrl,
     required this.options,
   });
@@ -321,6 +328,84 @@ class ClipperVideoInfo {
   // The option the card selects before the user picks:
   // the tallest (the list stands tallest-first).
   ClipperQualityOption get defaultOption => options.first;
+}
+
+// One video in a channel's recent list (wave 86): the
+// plain facts the channel screen's rows show and the
+// download queue works from. Everything here is the
+// extractor's own statement — a fact it could not
+// state is carried as its unknown shape (a zero
+// length for a live item, a null view count), never
+// as a guess.
+class ClipperChannelVideo {
+  // The YouTube video id the item names (derived from
+  // its watch URL by the one parser — see
+  // extractYouTubeVideoId).
+  final String videoId;
+
+  // The video's title, as YouTube names it.
+  final String title;
+
+  // The video's length (zero for a live or upcoming
+  // item, whose length does not exist yet).
+  final Duration duration;
+
+  // How many views YouTube states, or null when it
+  // states none — the row then shows no count rather
+  // than a wrong one.
+  final int? viewCount;
+
+  // A picture for the video (YouTube's own thumbnail
+  // URL; '' when the extractor offered none — the row
+  // then shows its placeholder).
+  final String thumbnailUrl;
+
+  // True when the item is broadcasting (or scheduled)
+  // rather than a finished video: it cannot be
+  // downloaded, and the channel screen says so on its
+  // row instead of offering it for the queue.
+  final bool isLive;
+
+  const ClipperChannelVideo({
+    required this.videoId,
+    required this.title,
+    required this.duration,
+    required this.viewCount,
+    required this.thumbnailUrl,
+    required this.isLive,
+  });
+}
+
+// What a channel fetch hands back (wave 86): the
+// channel's own facts for the channel screen's header,
+// plus its recent videos, newest first as the
+// extractor listed them.
+class ClipperChannelInfo {
+  // The channel's name, as YouTube names it.
+  final String name;
+
+  // The channel's picture (its avatar URL; '' when
+  // the extractor offered none — the header then
+  // shows the name's initial instead).
+  final String avatarUrl;
+
+  // How many subscribers YouTube states, or null
+  // when it states none (a hidden count is a fact,
+  // shown as no count rather than a wrong one).
+  final int? subscriberCount;
+
+  // The recent videos, in the extractor's own order
+  // (newest first on a channel's videos tab). May be
+  // empty — a channel whose videos could not be
+  // listed — which the screen says plainly.
+  final List<ClipperChannelVideo> videos;
+
+  const ClipperChannelInfo({
+    required this.name,
+    required this.avatarUrl,
+    required this.subscriberCount,
+    required this.videos,
+  });
 }
 
 // Which phase a running download stands in (wave 66): a
@@ -371,6 +456,15 @@ abstract class ClipperSource {
   // [ClipperException] naming the failure (unavailable,
   // age-restricted, live, network, no playable stream).
   Future<ClipperVideoInfo> fetchInfo(String videoId);
+
+  // Looks the CHANNEL [channelUrl] names up (wave 86):
+  // its facts and its recent videos, for the channel
+  // screen. The URL is the canonical one
+  // [extractYouTubeChannelUrl] built — the extractor
+  // is addressed by URL, like the video path. Throws
+  // a [ClipperException] naming the failure, the same
+  // voice as [fetchInfo].
+  Future<ClipperChannelInfo> fetchChannel(String channelUrl);
 
   // Starts downloading the quality [option] of [info] the
   // user picked. The download runs in the background of
@@ -453,6 +547,115 @@ String? extractYouTubeVideoId(String input) {
   // Every other YouTube page (a channel, a playlist, the
   // home page) names no single video.
   return null;
+}
+
+// A channel handle's shape: '@' then letters, digits,
+// dots, dashes and underscores (YouTube's own handle
+// alphabet).
+final RegExp _handleShape = RegExp(r'^@[A-Za-z0-9._-]+$');
+
+// A channel id's shape: 'UC' then 22 characters of the
+// video-id alphabet (24 in all).
+final RegExp _channelIdShape = RegExp(r'^UC[A-Za-z0-9_-]{22}$');
+
+// A legacy channel name's shape (/c/<name>, /user/<name>):
+// letters, digits, dots, dashes and underscores.
+final RegExp _legacyNameShape = RegExp(r'^[A-Za-z0-9._-]+$');
+
+// The canonical channel URL a pasted [input] names
+// (wave 86), or null when the input is not a YouTube
+// CHANNEL link. Accepted shapes (the tab sub-pages a
+// copied channel link often carries — /@name/videos,
+// /channel/UC…/shorts — name the same channel, so the
+// answer is the channel's own root URL):
+//   youtube.com/@handle
+//   youtube.com/channel/UC…
+//   youtube.com/c/<name>
+//   youtube.com/user/<name>
+// Surrounding spaces and a missing scheme are forgiven,
+// exactly as the video parser forgives them. youtu.be
+// names videos only, never a channel; a watch / shorts
+// link names a video, never a channel (the video parser
+// claims those first — see classifyYouTubeLink).
+String? extractYouTubeChannelUrl(String input) {
+  // The pasted text, tidied like the video parser's.
+  var text = input.trim();
+  if (text.isEmpty) return null;
+  // A schemeless paste gets the scheme the parser needs.
+  if (!text.contains('://')) text = 'https://$text';
+  // Parse it as a URL; text that is not a URL names
+  // nothing.
+  final uri = Uri.tryParse(text);
+  if (uri == null) return null;
+  // The host must be one of YouTube's own — and not
+  // youtu.be, which serves video ids only.
+  final host = uri.host.toLowerCase();
+  if (!_youTubeHosts.contains(host) || host == 'youtu.be') {
+    return null;
+  }
+  // The path's segments, without the empty ones.
+  final segments = [
+    for (final segment in uri.pathSegments)
+      if (segment.isNotEmpty) segment,
+  ];
+  if (segments.isEmpty) return null;
+  // The channel's root, in the link's own form: the
+  // answer is always the canonical root URL, so the
+  // extractor is asked for the channel itself, never
+  // for one of its tab pages.
+  final first = segments.first;
+  // youtube.com/@handle — the handle IS the first
+  // segment (further segments name its tabs).
+  if (first.startsWith('@')) {
+    if (!_handleShape.hasMatch(first)) return null;
+    return 'https://www.youtube.com/$first';
+  }
+  // The two-segment forms: the kind word, then the
+  // channel's own name or id.
+  if (segments.length >= 2) {
+    final second = segments[1];
+    switch (first) {
+      case 'channel':
+        if (!_channelIdShape.hasMatch(second)) return null;
+        return 'https://www.youtube.com/channel/$second';
+      case 'c':
+        if (!_legacyNameShape.hasMatch(second)) return null;
+        return 'https://www.youtube.com/c/$second';
+      case 'user':
+        if (!_legacyNameShape.hasMatch(second)) return null;
+        return 'https://www.youtube.com/user/$second';
+    }
+  }
+  // Every other YouTube page (a video, a playlist, the
+  // home page) names no channel.
+  return null;
+}
+
+// What a pasted link names (wave 86): the door's one
+// routing answer, so the screen never has to guess
+// which parser to believe.
+enum ClipperLinkKind {
+  // A single video (the standing door).
+  video,
+
+  // A channel (the channel screen and its queue).
+  channel,
+
+  // Neither — refused in plain words.
+  neither,
+}
+
+// Classifies a pasted [input]: a video link first (a
+// watch link on a channel's page still names its
+// video), then a channel link, then neither.
+ClipperLinkKind classifyYouTubeLink(String input) {
+  if (extractYouTubeVideoId(input) != null) {
+    return ClipperLinkKind.video;
+  }
+  if (extractYouTubeChannelUrl(input) != null) {
+    return ClipperLinkKind.channel;
+  }
+  return ClipperLinkKind.neither;
 }
 
 // Builds the confirm card's quality options from the
