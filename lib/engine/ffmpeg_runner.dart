@@ -92,21 +92,17 @@ class ProcessFfmpegRunner implements FfmpegRunner {
     // Collect it: progress comes from the "time=HH:MM:SS.xx" markers, and
     // on failure the tail of this text is the real error we show the user.
     final stderrBuffer = StringBuffer();
-    final stderrDone = process.stderr
-        .transform(utf8.decoder)
-        .listen((chunk) {
-          stderrBuffer.write(chunk);
-          if (onProgress != null && totalDuration != null) {
-            final t = _lastTimeMarker(stderrBuffer.toString());
-            if (t != null && totalDuration.inMilliseconds > 0) {
-              onProgress(
-                (t.inMilliseconds / totalDuration.inMilliseconds)
-                    .clamp(0.0, 1.0),
-              );
-            }
-          }
-        })
-        .asFuture<void>();
+    final stderrDone = process.stderr.transform(utf8.decoder).listen((chunk) {
+      stderrBuffer.write(chunk);
+      if (onProgress != null && totalDuration != null) {
+        final t = _lastTimeMarker(stderrBuffer.toString());
+        if (t != null && totalDuration.inMilliseconds > 0) {
+          onProgress(
+            (t.inMilliseconds / totalDuration.inMilliseconds).clamp(0.0, 1.0),
+          );
+        }
+      }
+    }).asFuture<void>();
 
     final exitCode = await process.exitCode;
     await stderrDone;
