@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The PlayCut icon's colours (wave 86): the adaptive icon's
+     background — the brand master's own black (#181818, sampled
+     from the icon's square), so the adaptive and legacy icons sit
+     on exactly the same ground. -->
+<resources>
+    <color name="ic_launcher_background">#181818</color>
+</resources>
