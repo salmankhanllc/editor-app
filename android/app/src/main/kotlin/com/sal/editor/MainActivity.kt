@@ -208,6 +208,13 @@ class MainActivity : FlutterActivity() {
                         call.argument<String>("videoId"),
                         result
                     )
+                    // Extract one CHANNEL's facts and its
+                    // recent videos (wave 86 — the channel
+                    // screen's list; same file, same codes).
+                    "extractChannel" -> ClipperExtractor.extractChannel(
+                        call.argument<String>("url"),
+                        result
+                    )
                     else -> result.notImplemented()
                 }
             }
