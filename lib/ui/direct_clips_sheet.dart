@@ -51,19 +51,71 @@
 // where it stopped. The store is best-effort: with no
 // store handed in (older tests) or a store that cannot
 // write, the sheet behaves exactly as it did before.
+//
+// Wave 87 adds two things: the "Cut the pauses" toggle
+// (the sheet's dead-air choice — persisted in the
+// session like the style, handed to every render, its
+// line carrying the honest trade: pauses are cut on
+// the full frame), and a finished clip's "Make a
+// cover" button, which pushes the Cover Maker
+// (ui/cover_editor.dart) over the clip.
+//
+// Wave 88 adds the "Fact card" toggle: the animated
+// card of the source video's OWN known facts (engine/
+// fact_card.dart), persisted like the pauses toggle
+// and handed to every render with the view count the
+// home knew. Its line is honest both ways: what the
+// card carries when it can stand, and — when this
+// video holds fewer than two known facts — the plain
+// words saying so, with the switch asleep.
+//
+// Wave 89 adds three things: the "Hook teaser" and
+// "End card" toggles (persisted like the others; the
+// teaser opens the clip with the moment's peak and
+// shifts everything after it, the card closes the
+// clip with the channel's own name and the kit's
+// logo — never a PlayCut mark), and the saved
+// MATCHED LOOKS in the style picker: rows beside the
+// shelf styles, selectable like any style, each with
+// its own small delete, and a "Match a look…" row
+// that pushes the match screen (ui/look_match_
+// screen.dart). The looks stand only while the home
+// hands a look store in.
+//
+// Wave 90 adds two things: the CAPTIONS choice (the
+// standing place, or the frame's centre — persisted
+// like the toggles, handed to every render as a
+// placement only; its line carries the face-split
+// rule in the open), and the sheet's BATCH VARIANT
+// (the DirectClipsSheet.batch constructor): the same
+// style picker, toggles, captions choice, language
+// and a per-video count, collected as ONE settings
+// pass over many videos and handed back to the
+// caller as a BatchClipSettings — no analysis, no
+// moment list, no title fields (a batch's titles are
+// the moments' own proposed words, and the batch
+// intro says so). The batch queue (engine/
+// batch_clip_queue.dart) does the rest.
 
 import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../engine/batch_clip_queue.dart';
 import '../engine/caption_recognizer.dart';
+import '../engine/cover_service.dart';
 import '../engine/direct_clip_moments.dart';
 import '../engine/direct_clip_service.dart';
 import '../engine/direct_clip_session.dart';
+import '../engine/look_service.dart';
 import '../models/clip_style.dart';
 import '../models/direct_clip.dart';
 import '../storage/brand_store.dart';
+import '../storage/look_store.dart';
+import '../storage/media_saver.dart';
+import 'cover_editor.dart';
+import 'look_match_screen.dart';
 
 /// The Make Clips sheet. See the header for what is
 /// handed in and how the two homes differ.
@@ -79,11 +131,21 @@ class DirectClipsSheet extends StatefulWidget {
     required this.service,
     this.sessionStore,
     this.brandKit,
+    this.lookStore,
+    this.lookService,
+    this.lookReferenceFetcher,
+    this.sourceAuthor,
+    this.sourceViewCount,
+    this.coverService,
     this.onClipMade,
     required this.useLabel,
     this.usedLabel = 'Added',
     required this.onUseClip,
     required this.closeOnUse,
+    // The batch variant's videos (wave 90): left
+    // null by every single-video visit (the named
+    // batch constructor is the one that fills it).
+    this.batchVideos,
   });
 
   /// The video's name, shown so the user knows whose
@@ -131,6 +193,50 @@ class DirectClipsSheet extends StatefulWidget {
   /// styles only, exactly as before.
   final BrandKit? brandKit;
 
+  /// The saved matched looks' shelf (wave 89), when
+  /// the home hands one in: the picker lists the
+  /// saved looks beside the shelf styles and offers
+  /// the "Match a look…" row. Null = no looks: the
+  /// picker stands exactly as before.
+  final LookStore? lookStore;
+
+  /// The look reader for the match screen (wave 89).
+  /// Null = the sheet builds the production reader
+  /// over the sheet's own service's frame grabber
+  /// (the cover service's defaulting habit).
+  final LookService? lookService;
+
+  /// The pasted-link fetcher for the match screen
+  /// (wave 89), when the home hands one in (the
+  /// clipper doors build it over their source). Null
+  /// = the match screen offers no link option.
+  final LookReferenceFetcher? lookReferenceFetcher;
+
+  /// The source video's channel (wave 86), when the
+  /// home knows it: handed to every render with the
+  /// video's own name ([videoName] is the title the
+  /// homes hand in), so a style with a title card
+  /// (Showcase) can name the video AND its channel.
+  /// Null = not known (a picked file): the card then
+  /// names the title alone.
+  final String? sourceAuthor;
+
+  /// The source video's view count (wave 88), when
+  /// the home knows it: the Fact card's counting
+  /// fact, handed to every render. Null = the
+  /// extractor stated none (the home's own fetch, or
+  /// a picked file): the card then carries no views
+  /// row — and when too few facts remain, no card at
+  /// all (see _factCardFactCount).
+  final int? sourceViewCount;
+
+  /// The Cover Maker's working half (wave 87), for a
+  /// finished clip's "Make a cover" button. Null = the
+  /// sheet builds the platform one from [service]'s
+  /// frame grabs and the real Gallery saver; tests
+  /// hand in a fake.
+  final CoverService? coverService;
+
   /// Told about every clip the moment it lands (wave
   /// 82): the editor home lands each finished clip in
   /// the timeline THERE AND THEN, so a clip made before
@@ -162,9 +268,57 @@ class DirectClipsSheet extends StatefulWidget {
   /// itself (the editor: more clips can be added).
   final bool closeOnUse;
 
+  /// The BATCH variant's videos (wave 90): non-null
+  /// turns the sheet into the one settings pass over
+  /// many videos (see the file header and the batch
+  /// constructor). Null — every single-video visit —
+  /// leaves the sheet exactly as it was.
+  final List<BatchClipVideo>? batchVideos;
+
+  /// The batch variant (wave 90): the settings pass
+  /// over [videos] — the style picker, the toggles,
+  /// the captions choice, the language and a
+  /// per-video count, with no analysis and no moment
+  /// list. The sheet pops with the collected
+  /// [BatchClipSettings]; the caller runs the batch.
+  /// The single-video fields stand at inert defaults
+  /// (no video is analysed here), and no session
+  /// store stands (a batch visit keeps no single
+  /// visit's memory — the batch queue keeps its own).
+  const DirectClipsSheet.batch({
+    super.key,
+    required List<BatchClipVideo> videos,
+    required this.introText,
+    required this.service,
+    this.brandKit,
+    this.lookStore,
+    this.lookService,
+    this.lookReferenceFetcher,
+  }) : batchVideos = videos,
+       videoName = '',
+       sourcePath = '',
+       sourceDuration = Duration.zero,
+       sourceWidth = 0,
+       sourceHeight = 0,
+       sessionStore = null,
+       sourceAuthor = null,
+       sourceViewCount = null,
+       coverService = null,
+       onClipMade = null,
+       useLabel = '',
+       usedLabel = 'Added',
+       onUseClip = _batchNoUse,
+       closeOnUse = false;
+
   @override
   State<DirectClipsSheet> createState() => _DirectClipsSheetState();
 }
+
+/// The batch variant's Use hand (wave 90): never
+/// called — a batch sheet makes no clips, so no
+/// clip's button can be tapped — but the field must
+/// hold a hand, and an honest one does nothing.
+Future<void> _batchNoUse(MadeClip clip) async {}
 
 // The sheet's state: the language standing, the
 // analysis in flight and its outcome, the picked list
@@ -190,6 +344,164 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
   // Whether the batch wears the user's kit: the
   // style standing on the brand choice.
   bool get _useBrand => _styleId == ClipStyle.brandId;
+
+  // The "Cut the pauses" standing (wave 87): when on,
+  // every render in the batch is handed the toggle and
+  // the service cuts each moment's long silences out
+  // (jump-cut, full frame — the toggle's own line says
+  // so). Starts OFF; a restored session's saved choice
+  // replaces it (see _restoreSession), and every flip
+  // is written into the session like the other choices.
+  bool _tightenPauses = false;
+
+  // The "Fact card" standing (wave 88): when on, every
+  // render in the batch is handed the toggle and the
+  // service lays the animated card of this video's own
+  // known facts over the clip. Starts OFF; a restored
+  // session's saved choice replaces it, like the
+  // pauses standing. The toggle can only stand while
+  // the video holds enough known facts (see
+  // _factCardAvailable) — its line says so when it
+  // cannot.
+  bool _factCard = false;
+
+  // The "Hook teaser" standing (wave 89): when on,
+  // every render in the batch opens with the
+  // moment's peak 2 s, then plays the moment whole.
+  // Starts OFF; a restored session's saved choice
+  // replaces it, like the others.
+  bool _hookTeaser = false;
+
+  // The "End card" standing (wave 89): when on,
+  // every render in the batch closes with a 2 s card
+  // of the channel's name (and the kit's logo while
+  // My Brand stands picked with one). Starts OFF;
+  // restored like the others. The toggle can only
+  // stand while the card would hold something (see
+  // _endCardAvailable) — its line says so when it
+  // cannot.
+  bool _endCard = false;
+
+  // The captions choice (wave 90): true while the
+  // captions stand in the frame's CENTRE, false at
+  // their standing place. Starts at the standing
+  // place; a restored session's saved choice
+  // replaces it, like the toggles, and every render
+  // is handed it as a placement only (the strip's
+  // timings never move with it).
+  bool _captionCentre = false;
+
+  // True while this sheet stands as the BATCH
+  // variant (wave 90): the one settings pass over
+  // many videos — no analysis, no list, no results;
+  // its Make button hands the collected settings
+  // back to the caller instead.
+  bool get _batchMode => widget.batchVideos != null;
+
+  // The saved matched looks (wave 89), loaded from
+  // the handed-in look store when the sheet opens —
+  // BEFORE the session restore, so a standing whose
+  // id is a look's resolves to it. Empty while no
+  // store was handed in.
+  List<SavedLook> _looks = const [];
+
+  // How many facts a Fact card over THIS video would
+  // carry (wave 88): the pool's own count, from the
+  // facts this sheet was handed — the video's title,
+  // its channel, its view count, its length, its
+  // frame size — plus the one fact every moment
+  // always holds, its place in the video. The render
+  // builds the true pool from the same facts (its
+  // frame size read from the file's probe, the same
+  // numbers for any real download); this count is
+  // the toggle's gate, so the two must agree.
+  int get _factCardFactCount {
+    // The moment's place: every moment has one.
+    var count = 1;
+    if (widget.videoName.trim().isNotEmpty) count++;
+    if ((widget.sourceAuthor ?? '').trim().isNotEmpty) count++;
+    if (widget.sourceViewCount != null) count++;
+    if (widget.sourceDuration > Duration.zero) count++;
+    if (widget.sourceWidth > 0 && widget.sourceHeight > 0) count++;
+    return count;
+  }
+
+  // True when a Fact card can stand over this video:
+  // at least two known facts (engine/fact_card.dart's
+  // rule — the same one the render stands on).
+  bool get _factCardAvailable => _factCardFactCount >= 2;
+
+  // Whether an End card over THIS video would hold
+  // anything (wave 89): the card carries the
+  // channel's name and the kit's logo, so it can
+  // stand while either stands — the channel name
+  // this sheet was handed, or a logo in the handed
+  // kit. Neither: the card would be an empty black
+  // frame, and the toggle sleeps with its line
+  // saying so (the Fact card gate's own pattern).
+  // In the batch variant (wave 90) the gate is the
+  // batch's: ANY video's channel name, or the kit's
+  // logo — a video with neither simply gets no card
+  // when the batch runs (the render's own rule).
+  bool get _endCardAvailable {
+    if (_batchMode) {
+      return widget.batchVideos!.any(
+            (video) => (video.author ?? '').trim().isNotEmpty,
+          ) ||
+          widget.brandKit?.logoPath != null;
+    }
+    return (widget.sourceAuthor ?? '').trim().isNotEmpty ||
+        widget.brandKit?.logoPath != null;
+  }
+
+  // The End card toggle's line (wave 90): what the
+  // card carries when it can stand, and the plain
+  // reason when it cannot — worded for one video, or
+  // for the batch's videos while the batch variant
+  // stands (a batch video with neither a channel
+  // name nor a logo gets no card; the line says so).
+  String get _endCardLine {
+    if (!_endCardAvailable) {
+      return _batchMode
+          ? 'Nothing to put on a card for these '
+                'videos — no channel names are known '
+                'and no brand logo stands.'
+          : 'Nothing to put on a card for '
+                'this video — no channel name is '
+                'known and no brand logo stands.';
+    }
+    if (_batchMode) {
+      return 'Each clip closes with a 2-second '
+          'card carrying its channel\u2019s name '
+          '(and your brand logo while My Brand is '
+          'picked) — the clip grows by those 2 '
+          'seconds. A video with neither gets no '
+          'card.';
+    }
+    return 'Each clip closes with a 2-second '
+        'card carrying the channel\u2019s '
+        'name (and your brand logo while '
+        'My Brand is picked) — the clip '
+        'grows by those 2 seconds.';
+  }
+
+  // The style the render (and the cover) runs with
+  // (wave 89): a built-in by id, a saved look's built
+  // style, or null while the standing is My Brand
+  // (the kit then rides instead, as it always has) or
+  // an id nothing answers to anymore (a look deleted
+  // elsewhere — the render falls back to the
+  // standing look, never a crash).
+  ClipStyle? _pickedStyle() {
+    // A built-in answers first.
+    final builtIn = ClipStyle.byId(_styleId);
+    if (builtIn != null) return builtIn;
+    // A saved look answers by its id.
+    for (final look in _looks) {
+      if (look.id == _styleId) return look.toStyle();
+    }
+    return null;
+  }
 
   // True while an analysis is listening.
   bool _analysing = false;
@@ -302,7 +614,31 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
     // this same video left in the store (see the file
     // header). Fire and forget: the sheet stands at
     // once, and the restore lands when it lands.
-    unawaited(_restoreSession());
+    // Wave 89: the looks load FIRST (a restored
+    // standing may name a look's id) — see
+    // _loadLooksThenRestore.
+    unawaited(_loadLooksThenRestore());
+  }
+
+  // Loads the saved looks (wave 89), then restores
+  // the session — the wave-82 restore with the looks
+  // first. A shelf that cannot be read reads as no
+  // looks: the picker simply stands without them.
+  Future<void> _loadLooksThenRestore() async {
+    // The store (null = this home keeps no looks:
+    // nothing to load).
+    final store = widget.lookStore;
+    if (store != null) {
+      try {
+        final looks = await store.load();
+        if (mounted) setState(() => _looks = looks);
+      } catch (_) {
+        // An unreadable shelf reads as no looks,
+        // never a crash (the store's own rule too).
+      }
+    }
+    if (!mounted) return;
+    await _restoreSession();
   }
 
   // ---- the memory (wave 82) ---------------------------
@@ -315,9 +651,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
     // The store in force (none = no memory).
     final store = widget.sessionStore;
     if (store == null) return;
-    _logChain = _logChain
-        .then((_) => store.appendLog(line))
-        .catchError((_) {});
+    _logChain = _logChain.then((_) => store.appendLog(line)).catchError((_) {});
   }
 
   // Writes the visit as it now stands into the store
@@ -336,6 +670,11 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       sourceHeight: widget.sourceHeight,
       languageTag: _language.tag,
       styleId: _styleId,
+      tightenPauses: _tightenPauses,
+      factCard: _factCard,
+      hookTeaser: _hookTeaser,
+      endCard: _endCard,
+      captionCentre: _captionCentre,
       analysis: analysis,
       count: _count,
       tickedStartsMs: {
@@ -420,7 +759,30 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
         _styleId = ClipStyle.brandId;
       } else if (ClipStyle.byId(savedStyle) != null) {
         _styleId = savedStyle!;
+      } else if (savedStyle != null &&
+          _looks.any((look) => look.id == savedStyle)) {
+        // A saved look's id (wave 89): the look stands
+        // again while it is still on the shelf (the
+        // looks loaded before this restore — see
+        // initState). A deleted look leaves the
+        // opening standing untouched, like a gone
+        // kit.
+        _styleId = savedStyle;
       }
+      // The Cut the Pauses standing comes back too
+      // (wave 87): the saved choice, exactly as left.
+      _tightenPauses = session.tightenPauses;
+      // The Fact card standing comes back with it
+      // (wave 88): the saved choice, exactly as left.
+      _factCard = session.factCard;
+      // The Hook teaser and End card standings come
+      // back too (wave 89): the saved choices,
+      // exactly as left.
+      _hookTeaser = session.hookTeaser;
+      _endCard = session.endCard;
+      // The captions choice comes back too (wave
+      // 90): the saved place, exactly as left.
+      _captionCentre = session.captionCentre;
       _analysis = session.analysis;
       _count = session.count;
       _standList();
@@ -429,13 +791,13 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       // the results; making them again would duplicate).
       _ticked
         ..clear()
-        ..addAll(_picked.where(
-          (moment) =>
-              session.tickedStartsMs.contains(
-                moment.start.inMilliseconds,
-              ) &&
-              !madeStarts.contains(moment.start.inMilliseconds),
-        ));
+        ..addAll(
+          _picked.where(
+            (moment) =>
+                session.tickedStartsMs.contains(moment.start.inMilliseconds) &&
+                !madeStarts.contains(moment.start.inMilliseconds),
+          ),
+        );
       // The title edits come back into their fields.
       for (final moment in _picked) {
         final saved = session.titles[moment.start.inMilliseconds];
@@ -503,9 +865,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
     // and this run's first line is written.
     final store = widget.sessionStore;
     if (store != null) {
-      _logChain = _logChain
-          .then((_) => store.startLog())
-          .catchError((_) {});
+      _logChain = _logChain.then((_) => store.startLog()).catchError((_) {});
       _log('analysis started');
     }
     // A fresh attempt retires the old list and lines AT
@@ -671,9 +1031,9 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
 
   // The ticked moments, in the list's order.
   List<ClipMoment> get _tickedMoments => [
-        for (final moment in _picked)
-          if (_ticked.contains(moment)) moment,
-      ];
+    for (final moment in _picked)
+      if (_ticked.contains(moment)) moment,
+  ];
 
   // The Make flow: render the ticked moments one by
   // one. Each success lands in the results; each
@@ -740,7 +1100,41 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
           // handed in): null, and the picked style's
           // own knobs ride the render instead (wave 85).
           brandKit: _useBrand ? widget.brandKit : null,
-          style: ClipStyle.byId(_styleId),
+          // The picked style (wave 85; wave 89: a
+          // saved look resolves here too — see
+          // _pickedStyle).
+          style: _pickedStyle(),
+          // The source video's own title and channel
+          // (wave 86), for a style's title card: the
+          // title is the name this sheet was handed
+          // (the video's own title on the download
+          // homes), the channel the home's own fact.
+          sourceTitle: widget.videoName,
+          sourceAuthor: widget.sourceAuthor,
+          // The Cut the Pauses standing (wave 87):
+          // the service cuts the moment's long
+          // silences and remaps its timings when it
+          // stands on.
+          tightenPauses: _tightenPauses,
+          // The Fact card standing (wave 88), with
+          // the view count the home knew: the service
+          // lays the animated card of this video's
+          // own facts over the clip when it stands on.
+          factCard: _factCard,
+          sourceViewCount: widget.sourceViewCount,
+          // The Hook teaser and End card standings
+          // (wave 89): the service opens the clip with
+          // the moment's peak and closes it with the
+          // channel's card when they stand on.
+          hookTeaser: _hookTeaser,
+          endCard: _endCard,
+          // The captions choice (wave 90): where the
+          // caption band stands on the frame — a
+          // placement only; the strip's timings are
+          // the standing ones either way.
+          captionPlacement: _captionCentre
+              ? DirectClipCaptionPlacement.centre
+              : DirectClipCaptionPlacement.standard,
           onProgress: (fraction, stage) {
             // The step log hears each new stage as it
             // starts (wave 82): the log's last line is
@@ -812,7 +1206,8 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
     setState(() {
       _making = false;
       if (token.isCancelled) {
-        _message = 'Stopped — the clips already made '
+        _message =
+            'Stopped — the clips already made '
             'are yours to keep.';
       }
     });
@@ -824,6 +1219,30 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
   void _cancelMake() {
     _makeToken?.cancel();
     widget.service.cancelCurrentRun();
+  }
+
+  // The batch variant's Make button (wave 90): the
+  // whole settings pass, collected exactly as the
+  // choices stand, handed back to the caller as the
+  // sheet pops. The End card rides only while it can
+  // stand somewhere in the batch (its gate — see
+  // _endCardAvailable); the Fact card rides as
+  // picked, its per-video rule being the render's
+  // own (a video with too few facts gets no card,
+  // never a made-up one).
+  void _popBatchSettings() {
+    Navigator.of(context).pop<BatchClipSettings>(
+      BatchClipSettings(
+        styleId: _styleId,
+        tightenPauses: _tightenPauses,
+        factCard: _factCard,
+        hookTeaser: _hookTeaser,
+        endCard: _endCard && _endCardAvailable,
+        captionCentre: _captionCentre,
+        languageTag: _language.tag,
+        count: _count,
+      ),
+    );
   }
 
   // Grabs one finished clip's thumbnail (a frame a
@@ -914,9 +1333,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       key: ValueKey<String>('direct-clips-style-$id'),
       contentPadding: EdgeInsets.zero,
       leading: Icon(
-        picked
-            ? Icons.radio_button_checked
-            : Icons.radio_button_unchecked,
+        picked ? Icons.radio_button_checked : Icons.radio_button_unchecked,
       ),
       title: Text(name),
       subtitle: Text(blurb),
@@ -928,6 +1345,125 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
               _persistSession();
             },
     );
+  }
+
+  // One saved look's picker row (wave 89): the style
+  // row's shape — radio mark, name, blurb — with the
+  // look's measured words for its blurb and a small
+  // delete at its end (the picker's remove
+  // affordance; a look is removed where it is
+  // picked). While a wearable kit stands in the
+  // visit, the blurb carries the precedence note the
+  // brief asks for: the kit, picked as My Brand,
+  // overrides this look — the same radio rule every
+  // style on this shelf lives under.
+  Widget _lookRow(SavedLook look) {
+    // The standing choice wears the filled mark.
+    final picked = _styleId == look.id;
+    // The blurb: the measurement's own words, plus
+    // the kit note while a kit stands (see above).
+    final kitStands = widget.brandKit?.hasWearableBrand ?? false;
+    final blurb = kitStands
+        ? '${look.summary} Your My Brand kit, picked '
+              'above, overrides this look.'
+        : look.summary;
+    return ListTile(
+      key: ValueKey<String>('direct-clips-style-${look.id}'),
+      contentPadding: EdgeInsets.zero,
+      leading: Icon(
+        picked ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+      ),
+      title: Text(look.name),
+      subtitle: Text(blurb),
+      selected: picked,
+      trailing: IconButton(
+        key: ValueKey<String>('direct-clips-look-delete-${look.id}'),
+        icon: const Icon(Icons.delete_outline),
+        tooltip: 'Delete this look',
+        onPressed: _making ? null : () => unawaited(_deleteLook(look)),
+      ),
+      onTap: _making
+          ? null
+          : () {
+              setState(() => _styleId = look.id);
+              _persistSession();
+            },
+    );
+  }
+
+  // Deletes a saved look (wave 89): the store drops
+  // it, the shelf reloads, and — when the deleted
+  // look was the standing choice — the standing
+  // falls back to Classic, so a session never points
+  // at a style that is gone.
+  Future<void> _deleteLook(SavedLook look) async {
+    // The store (the rows only stand while one was
+    // handed in, but stay safe).
+    final store = widget.lookStore;
+    if (store == null) return;
+    try {
+      final shelf = await store.remove(look.id);
+      if (!mounted) return;
+      setState(() {
+        _looks = shelf;
+        // The standing fell with its look: Classic.
+        if (_styleId == look.id) _styleId = ClipStyle.classic.id;
+      });
+      _persistSession();
+    } catch (_) {
+      // A shelf that cannot be written keeps its
+      // looks: the row stands, nothing is claimed.
+    }
+  }
+
+  // The "Match a look…" row's push (wave 89): the
+  // match screen over THIS sheet's video (the
+  // reference already on the phone), the look store,
+  // the handed-in or defaulted reader, and the
+  // handed-in fetcher. A saved look comes back as
+  // the route's answer: the shelf reloads and the
+  // new look stands picked at once.
+  Future<void> _openMatchLook() async {
+    // The store (the row only stands while one was
+    // handed in, but stay safe).
+    final store = widget.lookStore;
+    if (store == null) return;
+    // The reader: the handed-in service, or the
+    // production one over this sheet's own service's
+    // frame grabber.
+    final lookService =
+        widget.lookService ??
+        AppLookService(grabFrame: widget.service.grabFrame);
+    final saved = await Navigator.of(context).push<SavedLook>(
+      MaterialPageRoute<SavedLook>(
+        builder: (_) => LookMatchScreen(
+          lookService: lookService,
+          lookStore: store,
+          referenceFetcher: widget.lookReferenceFetcher,
+          currentVideo: LookReference(
+            filePath: widget.sourcePath,
+            title: widget.videoName,
+            duration: widget.sourceDuration,
+          ),
+        ),
+      ),
+    );
+    if (!mounted || saved == null) return;
+    // The shelf as it now stands, with the new look
+    // picked.
+    try {
+      final shelf = await store.load();
+      if (!mounted) return;
+      setState(() {
+        _looks = shelf;
+        _styleId = saved.id;
+      });
+      _persistSession();
+    } catch (_) {
+      // An unreadable shelf: the look was saved (the
+      // screen said so); it will stand in the picker
+      // on the next visit.
+    }
   }
 
   // ---- building ---------------------------------------
@@ -949,9 +1485,10 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // The sheet's name.
+              // The sheet's name (the batch variant
+              // names the batch it is setting up).
               Text(
-                'Make Clips',
+                _batchMode ? 'Batch Clips' : 'Make Clips',
                 style: Theme.of(context).textTheme.titleLarge,
               ),
               const SizedBox(height: 4),
@@ -962,14 +1499,23 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
               // The standing honesty line: how the
               // moments are picked, and where a title
               // comes from — printed before anything
-              // runs, not after.
-              const Text(
-                'Moments are picked on this phone from '
-                'loudness and speech — no AI picks them, '
-                'and nothing is uploaded. Each moment\u2019s '
-                'title is its own spoken words; edit any '
-                'title before making.',
-                style: TextStyle(fontSize: 12),
+              // runs, not after. The batch variant's
+              // line drops the editing promise: a
+              // batch's titles stand as proposed.
+              Text(
+                _batchMode
+                    ? 'Moments are picked on this phone '
+                          'from loudness and speech — no AI '
+                          'picks them, and nothing is '
+                          'uploaded. Each clip\u2019s title '
+                          'is its moment\u2019s own spoken '
+                          'words.'
+                    : 'Moments are picked on this phone from '
+                          'loudness and speech — no AI picks them, '
+                          'and nothing is uploaded. Each moment\u2019s '
+                          'title is its own spoken words; edit any '
+                          'title before making.',
+                style: const TextStyle(fontSize: 12),
               ),
               const SizedBox(height: 12),
               // The recovery line (wave 82): a previous
@@ -1000,18 +1546,220 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
               ),
               const SizedBox(height: 6),
               for (final style in ClipStyle.builtIns)
-                _styleRow(
-                  id: style.id,
-                  name: style.name,
-                  blurb: style.blurb,
-                ),
-              if (widget.brandKit != null &&
-                  widget.brandKit!.hasWearableBrand)
+                _styleRow(id: style.id, name: style.name, blurb: style.blurb),
+              if (widget.brandKit != null && widget.brandKit!.hasWearableBrand)
                 _styleRow(
                   id: ClipStyle.brandId,
                   name: 'My Brand',
                   blurb: _brandPartsLine(),
                 ),
+              // The saved matched looks (wave 89): one
+              // row each beside the shelf styles,
+              // selectable like any style, each with
+              // its own small delete (see _lookRow).
+              for (final look in _looks) _lookRow(look),
+              // Match a look… (wave 89): the row that
+              // opens the match screen. It stands only
+              // while the home handed a look store in —
+              // and never in the batch variant (wave
+              // 90): matching reads ONE reference video,
+              // and a batch has none standing.
+              if (widget.lookStore != null && !_batchMode)
+                ListTile(
+                  key: const ValueKey<String>('direct-clips-match-look'),
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.color_lens_outlined),
+                  title: const Text('Match a look\u2026'),
+                  subtitle: const Text(
+                    'Read the main colour and tone of a '
+                    'video you like and save them as a '
+                    'style.',
+                  ),
+                  onTap: _making ? null : _openMatchLook,
+                ),
+              // Cut the Pauses (wave 87): the sheet's
+              // dead-air toggle. Its line carries the
+              // honest trade in the open — the cut is
+              // made on the full frame, so a tightened
+              // clip never wears the face split. The
+              // standing persists in the session like
+              // every other choice here, and while a
+              // batch is making the switch sleeps, like
+              // the style rows.
+              SwitchListTile(
+                key: const ValueKey<String>('direct-clips-tighten'),
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Cut the pauses'),
+                subtitle: const Text(
+                  'Long pauses inside each moment are '
+                  'cut out, so the clip jumps from line '
+                  'to line. The pauses are cut on the '
+                  'full frame — a clip made this way '
+                  'does not use the face split.',
+                ),
+                value: _tightenPauses,
+                onChanged: _making
+                    ? null
+                    : (value) {
+                        setState(() => _tightenPauses = value);
+                        _persistSession();
+                      },
+              ),
+              // Fact card (wave 88): the sheet's toggle
+              // for the animated card of this video's
+              // own known facts. Its line is honest
+              // both ways — what the card carries when
+              // it can stand, and the plain reason when
+              // this video holds too few known facts,
+              // with the switch asleep in that case.
+              // The standing persists in the session
+              // like every other choice here, and while
+              // a batch is making the switch sleeps,
+              // like the pauses toggle above it. In
+              // the batch variant (wave 90) the gate is
+              // per video and the render's own, so the
+              // switch never sleeps: its line says the
+              // card stands on each video that holds
+              // enough facts.
+              SwitchListTile(
+                key: const ValueKey<String>('direct-clips-fact-card'),
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Fact card'),
+                subtitle: Text(
+                  _batchMode
+                      ? 'On each video that holds enough '
+                            'known facts, a short card '
+                            'early in the clip names them '
+                            '— its title, channel, views '
+                            'and length — with the views '
+                            'counting up. Nothing on it is '
+                            'made up.'
+                      : _factCardAvailable
+                      ? 'Early in the clip, a short card '
+                            'names the facts this app knows '
+                            'about this video — its title, '
+                            'channel, views and length — '
+                            'with the views counting up. '
+                            'Nothing on it is made up.'
+                      : 'Not enough known facts for a '
+                            'card on this video.',
+                ),
+                value: _batchMode ? _factCard : _factCard && _factCardAvailable,
+                onChanged: _making || (!_batchMode && !_factCardAvailable)
+                    ? null
+                    : (value) {
+                        setState(() => _factCard = value);
+                        _persistSession();
+                      },
+              ),
+              // Hook teaser (wave 89): the sheet's
+              // hook-first toggle. Its line states the
+              // whole trade in the open — the clip
+              // opens with the moment's loudest 2
+              // seconds, then plays the moment whole,
+              // and grows by those 2 seconds. The
+              // standing persists like every other
+              // choice here.
+              SwitchListTile(
+                key: const ValueKey<String>('direct-clips-hook-teaser'),
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Hook teaser'),
+                subtitle: const Text(
+                  'Each clip opens with the moment\u2019s '
+                  'loudest 2 seconds as a teaser, then '
+                  'plays the moment whole — the clip '
+                  'grows by those 2 seconds.',
+                ),
+                value: _hookTeaser,
+                onChanged: _making
+                    ? null
+                    : (value) {
+                        setState(() => _hookTeaser = value);
+                        _persistSession();
+                      },
+              ),
+              // End card (wave 89): the sheet's closing
+              // card toggle. Its line states what the
+              // card carries — the channel's own name
+              // and the kit's logo while My Brand
+              // stands picked with one — and that the
+              // clip grows by the card's 2 seconds.
+              // When this video holds neither a channel
+              // name nor a kit logo, the switch sleeps
+              // and its line says why (the Fact card
+              // gate's own pattern). It is the
+              // creator's own branding — never a
+              // PlayCut mark.
+              SwitchListTile(
+                key: const ValueKey<String>('direct-clips-end-card'),
+                contentPadding: EdgeInsets.zero,
+                title: const Text('End card'),
+                subtitle: Text(_endCardLine),
+                value: _endCard && _endCardAvailable,
+                onChanged: _making || !_endCardAvailable
+                    ? null
+                    : (value) {
+                        setState(() => _endCard = value);
+                        _persistSession();
+                      },
+              ),
+              // Captions place (wave 90): the sheet's
+              // captions choice — the standing place, or
+              // the frame's centre, the current
+              // short-form look. Its line carries the
+              // split rule in the open: the centre of
+              // the frame is where a split clip's face
+              // stands, so a split clip keeps its
+              // captions under the split. The standing
+              // persists in the session like every
+              // other choice here.
+              const SizedBox(height: 8),
+              const Text(
+                'Captions',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ChoiceChip(
+                    key: const ValueKey<String>(
+                      'direct-clips-captions-standard',
+                    ),
+                    label: const Text('Standard'),
+                    selected: !_captionCentre,
+                    onSelected: _making
+                        ? null
+                        : (_) {
+                            setState(() => _captionCentre = false);
+                            _persistSession();
+                          },
+                  ),
+                  ChoiceChip(
+                    key: const ValueKey<String>('direct-clips-captions-centre'),
+                    label: const Text('Centre'),
+                    selected: _captionCentre,
+                    onSelected: _making
+                        ? null
+                        : (_) {
+                            setState(() => _captionCentre = true);
+                            _persistSession();
+                          },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'Standard: the captions stand under the '
+                'title (under the face split on a split '
+                'clip), as they always have. Centre: the '
+                'captions stand in the middle of the '
+                'frame — a clip framed with the face '
+                'split keeps its captions under the '
+                'split instead.',
+                style: TextStyle(fontSize: 12),
+              ),
               const SizedBox(height: 8),
               // The language the listener is asked for:
               // exactly this language (the caption seam's
@@ -1044,19 +1792,63 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 ],
               ),
               const SizedBox(height: 12),
-              // Find: run the analysis (disabled while one
-              // runs). Before the first analysis this is
-              // the sheet's one action; after one, it
-              // listens again — a fresh list is the honest
-              // answer if the language changed.
-              FilledButton.icon(
-                key: const ValueKey<String>('direct-clips-find'),
-                onPressed: _analysing ? null : _find,
-                icon: const Icon(Icons.content_cut),
-                label: Text(
-                  analysis == null ? 'Find moments' : 'Find again',
+              // The batch variant's tail (wave 90): how
+              // many clips per video, and the one Make
+              // button that hands the whole pass back to
+              // the caller. There is no Find and no list
+              // here — the batch finds each video's
+              // moments itself when it runs.
+              if (_batchMode) ...[
+                const Text(
+                  'How many clips per video',
+                  style: TextStyle(fontWeight: FontWeight.w600),
                 ),
-              ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final choice in const [3, 5, 10])
+                      ChoiceChip(
+                        key: ValueKey<String>(
+                          'direct-clips-batch-count-$choice',
+                        ),
+                        label: Text('$choice'),
+                        selected: _count == choice,
+                        onSelected: (_) => setState(() => _count = choice),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'Up to this many clips are made from '
+                  'each video — fewer when a video holds '
+                  'fewer strong moments.',
+                  style: TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 12),
+                FilledButton.icon(
+                  key: const ValueKey<String>('direct-clips-batch-make'),
+                  onPressed: _popBatchSettings,
+                  icon: const Icon(Icons.movie_creation_outlined),
+                  label: Text(
+                    'Make clips from ${widget.batchVideos!.length} '
+                    'video${widget.batchVideos!.length == 1 ? '' : 's'}',
+                  ),
+                ),
+              ] else
+                // Find: run the analysis (disabled while
+                // one runs). Before the first analysis
+                // this is the sheet's one action; after
+                // one, it listens again — a fresh list
+                // is the honest answer if the language
+                // changed.
+                FilledButton.icon(
+                  key: const ValueKey<String>('direct-clips-find'),
+                  onPressed: _analysing ? null : _find,
+                  icon: const Icon(Icons.content_cut),
+                  label: Text(analysis == null ? 'Find moments' : 'Find again'),
+                ),
               // While the analysis runs: its real progress
               // and stage, with a working Cancel.
               if (_analysing) ...[
@@ -1082,10 +1874,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
               // The analysis failure, when it failed.
               if (_error.isNotEmpty) ...[
                 const SizedBox(height: 8),
-                Text(
-                  _error,
-                  key: const ValueKey<String>('direct-clips-error'),
-                ),
+                Text(_error, key: const ValueKey<String>('direct-clips-error')),
               ],
               // A stopped job's or a misstep's line.
               if (_message.isNotEmpty) ...[
@@ -1102,11 +1891,11 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 Text(
                   analysis.speechFound
                       ? 'Words were heard — each title below '
-                          'is the moment\u2019s own words.'
+                            'is the moment\u2019s own words.'
                       : (analysis.speechNote ??
-                          'No words could be heard, so these '
-                              'moments are picked from loudness '
-                              'alone.'),
+                            'No words could be heard, so these '
+                                'moments are picked from loudness '
+                                'alone.'),
                   key: const ValueKey<String>('direct-clips-speech-note'),
                   style: const TextStyle(fontSize: 12),
                 ),
@@ -1149,9 +1938,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                     children: [
                       for (final choice in _countChoices(analysis))
                         ChoiceChip(
-                          key: ValueKey<String>(
-                            'direct-clips-count-$choice',
-                          ),
+                          key: ValueKey<String>('direct-clips-count-$choice'),
                           label: Text('$choice'),
                           selected: _count == choice,
                           onSelected: _making
@@ -1178,9 +1965,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                   // Cancel stand in the button's place.
                   if (_making) ...[
                     LinearProgressIndicator(
-                      key: const ValueKey<String>(
-                        'direct-clips-make-progress',
-                      ),
+                      key: const ValueKey<String>('direct-clips-make-progress'),
                       value: _progress,
                     ),
                     const SizedBox(height: 6),
@@ -1330,11 +2115,11 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                           fit: BoxFit.cover,
                           errorBuilder: (context, error, stackTrace) =>
                               Container(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .surfaceContainerHighest,
-                            child: const Icon(Icons.movie_outlined),
-                          ),
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .surfaceContainerHighest,
+                                child: const Icon(Icons.movie_outlined),
+                              ),
                         ),
                 ),
               ),
@@ -1433,8 +2218,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                   : Image.file(
                       File(thumb),
                       fit: BoxFit.cover,
-                      errorBuilder: (context, error, stackTrace) =>
-                          Container(
+                      errorBuilder: (context, error, stackTrace) => Container(
                         color: Theme.of(context)
                             .colorScheme
                             .surfaceContainerHighest,
@@ -1463,13 +2247,74 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
             ),
           ),
           // The Use button: this home's words, or its
-          // used mark.
-          FilledButton.tonal(
-            key: ValueKey<String>('direct-clips-use-$index'),
-            onPressed: used ? null : () => _use(made),
-            child: Text(used ? widget.usedLabel : widget.useLabel),
+          // used mark — and under it, the clip's Cover
+          // Maker (wave 87): the clip's own picture and
+          // title as a still cover, in the standing
+          // style's (or the kit's) look.
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              FilledButton.tonal(
+                key: ValueKey<String>('direct-clips-use-$index'),
+                onPressed: used ? null : () => _use(made),
+                child: Text(used ? widget.usedLabel : widget.useLabel),
+              ),
+              TextButton(
+                key: ValueKey<String>('direct-clips-cover-$index'),
+                onPressed: () => _openCover(made),
+                child: const Text('Make a cover'),
+              ),
+            ],
           ),
         ],
+      ),
+    );
+  }
+
+  // A finished clip's Cover Maker (wave 87): pushes
+  // the cover editor over the clip — its frames to
+  // pick from, its own title standing in the field,
+  // the look of the style (or kit) the clip was made
+  // in. The editor owns its saves and shares; nothing
+  // about the clip itself changes.
+  Future<void> _openCover(MadeClip made) async {
+    // The kit the cover wears: the standing My Brand
+    // choice's kit, or none (the picked style's own
+    // accent then rules, through the helper).
+    final kit = _useBrand ? widget.brandKit : null;
+    // The cover working half: the one handed in, or
+    // the platform one built from this sheet's own
+    // seams (the service's frame grabs, the real
+    // Gallery saver).
+    final coverService =
+        widget.coverService ??
+        AppCoverService(
+          grabFrame: widget.service.grabFrame,
+          saver: MediaSaver(),
+        );
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => CoverEditor(
+          videoPath: made.filePath,
+          videoDuration: made.duration,
+          // The moment's own title first, the video's
+          // when the clip wears none (the defaulting
+          // rule, cover_service.dart).
+          defaultTitle: coverDefaultTitle(
+            momentTitle: made.title,
+            videoTitle: widget.videoName,
+          ),
+          accentArgb: coverAccentArgb(
+            brandKit: kit,
+            // The picked style (wave 89: a saved look
+            // resolves here too, so a cover over a
+            // look's clip wears the look's accent).
+            style: _pickedStyle(),
+          ),
+          brandKit: kit,
+          coverService: coverService,
+        ),
       ),
     );
   }
