@@ -624,6 +624,78 @@ class ClipZoom {
   }
 }
 
+// Everything the builder needs to FOLLOW A FACE
+// with the frame (wave 91): a crop window — the
+// tall canvas's own shape cut out of the landscape
+// source — whose left edge travels a smoothed path
+// across the clip (engine/face_track.dart builds
+// the path from the face reader's samples). The
+// crop runs at the HEAD of the clip's segment
+// chain, before the fit: the fitted picture the
+// rest of the graph sees is already the followed
+// window. ONE crop filter with its x spelled as a
+// function of t — the zoom knobs' expression
+// discipline — and NO extra inputs, so the graph's
+// memory stays in the league the caption strip set
+// (the wave 83 discipline). A build names a follow
+// crop only for a ONE-clip project (the Direct
+// Clips render is the only caller); build() refuses
+// it for a longer timeline, the zoom's own rule.
+class ClipFollowCrop {
+  // The crop window's size, in source pixels (the
+  // source's full height, 9/16 of it across).
+  final int width;
+  final int height;
+
+  // The window's top edge, in source pixels (the
+  // window is centred vertically — face_track.dart
+  // explains why the chase is horizontal only).
+  final int y;
+
+  // The path's keyframes: (clip-local seconds, the
+  // window's left edge in source pixels), in time
+  // order. Between two keyframes the edge moves in
+  // a straight line; outside their span it holds.
+  final List<({double atSeconds, double x})> keys;
+
+  const ClipFollowCrop({
+    required this.width,
+    required this.height,
+    required this.y,
+    required this.keys,
+  });
+
+  // The crop's x as an ffmpeg expression over t:
+  // nested ifs walking the keyframes, each span the
+  // straight line between its two keys (the same
+  // piecewise spelling the zoom's triangle uses,
+  // one level per keyframe). A single keyframe — or
+  // none — is a constant: the window stands still.
+  String get xExpression {
+    if (keys.isEmpty) return '0';
+    // The tail past the last keyframe: its own x,
+    // held.
+    var expr = FfmpegCommandBuilder._fractionText(keys.last.x);
+    // Fold the spans in from the end, so each if's
+    // else is the rest of the path.
+    for (var i = keys.length - 2; i >= 0; i--) {
+      final a = keys[i];
+      final b = keys[i + 1];
+      // This span's slope (px per second); a span of
+      // no length cannot stand in the path the track
+      // builder made, but a zero guard keeps the
+      // expression honest regardless.
+      final spanSeconds = b.atSeconds - a.atSeconds;
+      final slope = spanSeconds > 0 ? (b.x - a.x) / spanSeconds : 0.0;
+      expr = 'if(lt(t,${FfmpegCommandBuilder._fractionText(b.atSeconds)}),'
+          '${FfmpegCommandBuilder._fractionText(a.x)}'
+          '+${FfmpegCommandBuilder._fractionText(slope)}'
+          '*(t-${FfmpegCommandBuilder._fractionText(a.atSeconds)}),$expr)';
+    }
+    return expr;
+  }
+}
+
 // Everything the builder needs to lay an opening
 // TITLE CARD over a clip (wave 86, the Showcase
 // style): ONE full-canvas PNG — the source video's
@@ -2073,29 +2145,55 @@ class FfmpegCommandBuilder {
     String setpts, {
     List<({Duration start, Duration end, double factor})>? curveSegments,
     bool reversed = false,
+    ClipFollowCrop? followCrop,
   }) {
     // The canvas dimensions as ffmpeg text.
     final w = size.width;
     final h = size.height;
+    // The follow crop (wave 91), when this build
+    // names one: ONE crop statement at the very head
+    // of the chain, cutting the face-followed window
+    // out of the raw input, and the fit then reads
+    // THAT stream ([fc$i]) instead of the input
+    // itself. The crop's x is its keyframed
+    // expression over t (see ClipFollowCrop); its t
+    // is the input's own clock, which the input seek
+    // has already re-based to the clip's window —
+    // the same local time every other stage speaks.
+    // The x is QUOTED and the arguments named: the
+    // expression's own commas would otherwise read
+    // as argument separators to the filter parser
+    // (the zoom chain's quoting discipline, learned
+    // the same way). With no follow crop named, the
+    // label is the input's own and the prefix is
+    // empty: the chain stays byte-identical to the
+    // one this builder has always produced.
+    final inputLabel = followCrop == null ? '[$i:v]' : '[fc$i]';
+    final cropPrefix = followCrop == null
+        ? ''
+        : '[$i:v]crop=w=${followCrop.width}:h=${followCrop.height}'
+            ":x='${followCrop.xExpression}':y=${followCrop.y}[fc$i];";
     // The fit itself, with no tail yet: every fill path produces
     // the canvas-sized picture as its last filter's output.
     final String fit;
     switch (background.fill) {
       case BackgroundFill.black:
         // The original fit: scale inside the canvas, pad black.
-        fit = '[$i:v]scale=$w:$h:force_original_aspect_ratio=decrease'
+        fit = '$inputLabel'
+            'scale=$w:$h:force_original_aspect_ratio=decrease'
             ',pad=$w:$h:(ow-iw)/2:(oh-ih)/2:color=black';
       case BackgroundFill.colour:
         // The same fit, with the pad in the chosen colour — the
         // settings' own ffmpegColour, which is the custom My
         // Brand colour when one is chosen and the built-in
         // swatch otherwise (models/background_settings.dart).
-        fit = '[$i:v]scale=$w:$h:force_original_aspect_ratio=decrease'
+        fit = '$inputLabel'
+            'scale=$w:$h:force_original_aspect_ratio=decrease'
             ',pad=$w:$h:(ow-iw)/2:(oh-ih)/2'
             ':color=${background.ffmpegColour}';
       case BackgroundFill.blur:
         // The blur fill: split, cover+blur behind, fit in front.
-        fit = '[$i:v]split=2[bs$i][fs$i];'
+        fit = '${inputLabel}split=2[bs$i][fs$i];'
             '[bs$i]scale=$w:$h:force_original_aspect_ratio=increase'
             ',crop=$w:$h,gblur=sigma=${backgroundBlurSigma(w)}[bb$i];'
             '[fs$i]scale=$w:$h:force_original_aspect_ratio=decrease[fb$i];'
@@ -2105,8 +2203,10 @@ class FfmpegCommandBuilder {
     // note above) — rebase, split, per-piece trim + re-time,
     // concat, then the shared fps/format normalisation.
     if (curveSegments != null) {
-      // The composition, statement by statement.
-      final out = StringBuffer(fit);
+      // The composition, statement by statement. The
+      // follow crop's statement, when one stands,
+      // opens it (see the note at the head).
+      final out = StringBuffer('$cropPrefix$fit');
       // Rebase so the pieces' trim windows are measured from the
       // fitted stream's first frame, then split one branch per
       // piece (labels carry the clip index and the piece index,
@@ -2152,7 +2252,7 @@ class FfmpegCommandBuilder {
     // curves and backwards mutually exclusive, and the curve
     // composition above is the tail when a curve is chosen.
     final reversePart = reversed ? ',reverse' : '';
-    return '$fit,setsar=1$reversePart$setpts,fps=30,format=yuv420p';
+    return '$cropPrefix$fit,setsar=1$reversePart$setpts,fps=30,format=yuv420p';
   }
 
   // The filter chain (leading comma included) for one clip's
@@ -2427,6 +2527,14 @@ class FfmpegCommandBuilder {
   // defined for a one-clip project — build() refuses it
   // for a longer timeline.
   //
+  // [followCrop] (wave 91) names a face-following
+  // crop for THE clip, under the same one-clip rule:
+  // one crop filter at the head of its segment
+  // chain, its x a function of t through the path's
+  // keyframes. Null — the default — keeps every
+  // argument byte-identical to the builds from
+  // before it existed.
+  //
   // [factCard] (wave 88) is the animated fact card: ONE
   // pre-rendered band strip (engine/fact_card.dart) laid
   // over its window as ONE extra input after even the
@@ -2459,6 +2567,7 @@ class FfmpegCommandBuilder {
     CaptionStripOverlay? captionStrip,
     List<AnimatedStickerOverlay> animatedStickers = const [],
     ClipZoom? zoom,
+    ClipFollowCrop? followCrop,
     TitleCardOverlay? titleCard,
     FactCardOverlay? factCard,
     ({int width, int height})? canvasSizeOverride,
@@ -2514,6 +2623,17 @@ class FfmpegCommandBuilder {
       throw ArgumentError(
         'Cannot export with a zoom on a multi-clip project: '
         'a zoom belongs to a single clip.',
+      );
+    }
+
+    // A follow crop (wave 91) is one clip's framing
+    // for the same reason: on a longer timeline it
+    // would be a guess which clip it framed, so it
+    // is refused, the zoom guard's way.
+    if (followCrop != null && project.clips.length != 1) {
+      throw ArgumentError(
+        'Cannot export with a follow crop on a multi-clip project: '
+        'a follow crop belongs to a single clip.',
       );
     }
 
@@ -3100,6 +3220,7 @@ class FfmpegCommandBuilder {
         setpts,
         curveSegments: curveSegments,
         reversed: clip.reverseApplies,
+        followCrop: followCrop,
       );
       if (blendLook) {
         // The intensity blend: the normalised picture splits in two
