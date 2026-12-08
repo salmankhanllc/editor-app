@@ -212,6 +212,31 @@ class MadeClip {
   // no-face answer leaves it false.
   final bool faceCheckFailed;
 
+  // True when the clip was framed by the Follow-Face
+  // crop (wave 91): the 9:16 window travelled with the
+  // main face across the moment (engine/face_track
+  // .dart). False for the split, for the full frame,
+  // and for a Follow choice that found no face to
+  // follow and fell back to the standing layout — the
+  // sheet prints its one-line note off exactly that
+  // combination (Follow chosen, this false, the face
+  // check not failed).
+  final bool followFramed;
+
+  // This clip's captions as a standard .srt file's
+  // text (wave 91): the clip's own caption cues —
+  // the same grouping the captions display with —
+  // with their timings already remapped through
+  // whatever maps the clip used (Cut the Pauses, the
+  // Hook Teaser), so the file matches the clip the
+  // viewer has. Null when the clip carries no words
+  // (no speech was heard in it): the sheet's
+  // "Captions (.srt)" action explains plainly
+  // instead of writing an empty file. Built by the
+  // render, carried here so a clip restored from
+  // its session can still export its captions.
+  final String? captionsSrt;
+
   const MadeClip({
     required this.filePath,
     required this.title,
@@ -221,6 +246,8 @@ class MadeClip {
     required this.hasAudio,
     required this.faceLayout,
     this.faceCheckFailed = false,
+    this.followFramed = false,
+    this.captionsSrt,
   });
 
   // This clip as plain JSON-able values (wave 82: the
@@ -236,6 +263,8 @@ class MadeClip {
         'hasAudio': hasAudio,
         'faceLayout': faceLayout,
         'faceCheckFailed': faceCheckFailed,
+        'followFramed': followFramed,
+        'captionsSrt': captionsSrt,
       };
 
   // A clip read back from [toJson]'s values.
@@ -250,6 +279,8 @@ class MadeClip {
       hasAudio: json['hasAudio'] as bool? ?? false,
       faceLayout: json['faceLayout'] as bool? ?? false,
       faceCheckFailed: json['faceCheckFailed'] as bool? ?? false,
+      followFramed: json['followFramed'] as bool? ?? false,
+      captionsSrt: json['captionsSrt'] as String?,
     );
   }
 }
@@ -287,11 +318,22 @@ class DirectClipAnalysis {
   // answer came from neither tier).
   final bool evenlyLoud;
 
+  // EVERY recognised segment in the video, in source
+  // time (wave 91) — not only the stretches the
+  // proposed moments cover. Find a Topic searches
+  // these words (engine/topic_search.dart): a topic
+  // can be spoken anywhere in the video, not only
+  // inside a loud moment. Empty when no speech was
+  // heard. Carried in the JSON so a restored session
+  // can still search.
+  final List<RecognizedSegment> segments;
+
   const DirectClipAnalysis({
     required this.moments,
     required this.speechFound,
     required this.speechNote,
     this.evenlyLoud = false,
+    this.segments = const [],
   });
 
   // This analysis as plain JSON-able values (wave 82:
@@ -301,6 +343,7 @@ class DirectClipAnalysis {
         'speechNote': speechNote,
         'evenlyLoud': evenlyLoud,
         'moments': [for (final moment in moments) moment.toJson()],
+        'segments': [for (final segment in segments) segment.toJson()],
       };
 
   // An analysis read back from [toJson]'s values.
@@ -312,6 +355,12 @@ class DirectClipAnalysis {
       moments: [
         for (final moment in (json['moments'] as List?) ?? const [])
           ClipMoment.fromJson((moment as Map).cast<String, Object?>()),
+      ],
+      segments: [
+        for (final segment in (json['segments'] as List?) ?? const [])
+          RecognizedSegment.fromJson(
+            (segment as Map).cast<String, Object?>(),
+          ),
       ],
     );
   }
