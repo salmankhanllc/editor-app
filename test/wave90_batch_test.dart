@@ -39,6 +39,7 @@ import 'package:editor/engine/batch_clip_queue.dart';
 import 'package:editor/engine/caption_recognizer.dart';
 import 'package:editor/engine/direct_clip_service.dart';
 import 'package:editor/engine/direct_clip_session.dart';
+import 'package:editor/models/captions.dart';
 import 'package:editor/models/clip_style.dart';
 import 'package:editor/models/direct_clip.dart';
 import 'package:editor/storage/brand_store.dart';
@@ -166,6 +167,8 @@ class AnalyseFailService implements DirectClipService {
     bool endCard = false,
     DirectClipCaptionPlacement captionPlacement =
         DirectClipCaptionPlacement.standard,
+    DirectClipLayoutChoice layoutChoice = DirectClipLayoutChoice.auto,
+    CaptionSize? captionSizeOverride,
   }) =>
       inner.render(
         sourcePath: sourcePath,
@@ -186,6 +189,8 @@ class AnalyseFailService implements DirectClipService {
         hookTeaser: hookTeaser,
         endCard: endCard,
         captionPlacement: captionPlacement,
+        layoutChoice: layoutChoice,
+        captionSizeOverride: captionSizeOverride,
       );
 
   @override
