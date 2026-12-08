@@ -99,6 +99,11 @@ void main() {
     // Find the moments, then make the ticked one.
     await tester.tap(find.byKey(const ValueKey<String>('direct-clips-find')));
     await tester.pumpAndSettle();
+    // The sheet grew taller (the wave 93 template
+    // cards): bring the Make button into view first.
+    await tester.ensureVisible(
+        find.byKey(const ValueKey<String>('direct-clips-make')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey<String>('direct-clips-make')));
     await tester.pumpAndSettle();
 
