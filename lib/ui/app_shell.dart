@@ -36,6 +36,7 @@ import 'package:material_ui/material_ui.dart';
 import '../account/account_store.dart';
 import '../account/key_value_store.dart';
 import '../clipper/clipper_source.dart';
+import '../engine/ai_moments.dart';
 import '../engine/direct_clip_service.dart';
 import '../engine/direct_clip_session.dart';
 import '../engine/media_probe.dart';
@@ -156,6 +157,7 @@ class _AppShellState extends State<AppShell> {
                 createDefaultDirectClipService(),
             directClipSessionStore: widget.directClipSessionStore,
             brandStore: _brandStore,
+            aiKeyStore: AiKeyStore(widget.keyValueStore),
             lookStore: _lookStore,
             probe: widget.probe,
             mediaSaver: widget.mediaSaver,
@@ -188,6 +190,11 @@ class _AppShellState extends State<AppShell> {
             onAccentChanged: widget.onAccentChanged,
             brandStore: _brandStore,
             mySoundsStore: _mySoundsStore,
+            // The AI key section (wave 92): its store
+            // over the shared strings, and the picker
+            // its Test button calls.
+            aiKeyStore: AiKeyStore(widget.keyValueStore),
+            ai: createDefaultMomentAi(),
           ),
         ],
       ),
