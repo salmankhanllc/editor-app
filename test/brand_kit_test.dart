@@ -583,6 +583,13 @@ void main() {
         find.byKey(const ValueKey('direct-clips-find')),
       );
       await tester.pumpAndSettle();
+      // The sheet grew taller (the wave 93 template
+      // cards): bring the Make button into view
+      // before tapping, like the newer harnesses.
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('direct-clips-make')),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(
         find.byKey(const ValueKey('direct-clips-make')),
       );
