@@ -68,6 +68,7 @@ import '../clipper/download_library.dart';
 import '../clipper/youtube_clipper_source.dart';
 import '../engine/batch_clip_queue.dart';
 import '../engine/cover_service.dart';
+import '../engine/ai_moments.dart';
 import '../engine/direct_clip_service.dart';
 import '../engine/direct_clip_session.dart';
 import '../engine/look_service.dart';
@@ -167,6 +168,7 @@ class ClipperScreen extends StatefulWidget {
     this.directClipService,
     this.directClipSessionStore,
     this.brandStore,
+    this.aiKeyStore,
     this.lookStore,
     this.lookService,
     this.embedded = false,
@@ -204,6 +206,16 @@ class ClipperScreen extends StatefulWidget {
   // it loads from here, so its "Use my brand" switch can
   // stand. Null = no kit on this door: plain clips.
   final BrandStore? brandStore;
+
+  // Optional AI key store (wave 92): the user's own
+  // Gemini key, read fresh for each sheet opening
+  // like the kit above — through THIS injected store
+  // (the shell builds it over the app's one key-value
+  // store), never a fresh default: a default store's
+  // platform read can hang a door that was handed
+  // fakes. Null = no key on this door: the sheet
+  // opens exactly as before the wave.
+  final AiKeyStore? aiKeyStore;
 
   // Optional matched-looks store (wave 89): when one
   // is handed in, the Make Clips sheet lists the saved
@@ -563,6 +575,7 @@ class _ClipperScreenState extends State<ClipperScreen> {
           directClipService: widget.directClipService,
           directClipSessionStore: widget.directClipSessionStore,
           brandStore: widget.brandStore,
+          aiKeyStore: widget.aiKeyStore,
           // The matched looks ride to the channel
           // door too (wave 89).
           lookStore: widget.lookStore,
@@ -856,6 +869,16 @@ class _ClipperScreenState extends State<ClipperScreen> {
     } catch (_) {
       kit = null;
     }
+    // The user's own AI key (wave 92), read fresh
+    // for this visit like the kit: no key saved =
+    // the sheets below open exactly as before the
+    // wave; an unreadable store reads as no key.
+    var aiKey = '';
+    try {
+      aiKey = await widget.aiKeyStore?.load() ?? '';
+    } catch (_) {
+      aiKey = '';
+    }
     if (!mounted) return;
     // The home's sheet (wave 85): a made clip's button
     // SAVES it to the Gallery (there is no editor to
@@ -887,6 +910,11 @@ class _ClipperScreenState extends State<ClipperScreen> {
               createDefaultDirectClipSessionStore(),
           // The My Brand kit (wave 84), loaded above.
           brandKit: kit,
+          // The AI picker + the user's key (wave 92):
+          // the sheet shows its engine choice only
+          // when the key is non-empty.
+          ai: createDefaultMomentAi(),
+          aiApiKey: aiKey,
           // The matched looks (wave 89): the shelf,
           // the reader, and the link fetcher over this
           // door's own source.
@@ -962,6 +990,11 @@ class _ClipperScreenState extends State<ClipperScreen> {
             createDefaultDirectClipSessionStore(),
         // The My Brand kit (wave 84), loaded above.
         brandKit: kit,
+        // The AI picker + the user's key (wave 92):
+        // the sheet shows its engine choice only
+        // when the key is non-empty.
+        ai: createDefaultMomentAi(),
+        aiApiKey: aiKey,
         // The matched looks (wave 89): the shelf, the
         // reader, and the link fetcher over this
         // door's own source.
