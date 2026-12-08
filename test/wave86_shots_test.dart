@@ -25,6 +25,7 @@ import 'package:editor/engine/ffmpeg_runner.dart';
 import 'package:editor/engine/media_probe.dart';
 import 'package:editor/engine/moment_finder.dart';
 import 'package:editor/main.dart';
+import 'package:editor/ui/settings_screen.dart';
 import 'package:editor/models/clip_style.dart';
 import 'package:editor/models/direct_clip.dart';
 import 'package:editor/ui/channel_screen.dart';
@@ -347,7 +348,21 @@ void main() {
     // paragraph names the app.
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(find.text('Terms and Policies'), 200);
+    await tester.scrollUntilVisible(
+      find.text('Terms and Policies'),
+      200,
+      scrollable: find.descendant(
+        of: find.byType(SettingsScreen),
+        matching: find.byWidgetPredicate(
+          (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+        ),
+      ),
+    );
+    // Fully in view before the tap: the page grew
+    // (the wave 92 AI section), and a half-shown row
+    // at the edge does not take the tap.
+    await tester.ensureVisible(find.text('Terms and Policies'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Terms and Policies'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Terms of Service'));
