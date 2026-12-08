@@ -52,13 +52,13 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PlayCut-v1.1.0-apk
+          name: PlayCut-v1.2.0-apk
           path: build/app/outputs/flutter-apk/app-release.apk
 
-      # Also attach the APK to a v1.1.0 release so it has a direct link
+      # Also attach the APK to a v1.2.0 release so it has a direct link
       - name: Attach APK to release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1.0
-          name: PlayCut v1.1.0
+          tag_name: v1.2.0
+          name: PlayCut v1.2.0
           files: build/app/outputs/flutter-apk/app-release.apk
