@@ -45,10 +45,14 @@ Future<void> openSettings(WidgetTester tester, MemoryKeyValueStore kv) async {
 
 // The Settings page's own scroll view (the editor behind it is
 // offstage and never scrolls; this is the one the sections live in).
+// Scoped to the VERTICAL scrollable: the AI key field (wave 92)
+// carries its own small horizontal one inside the page.
 Finder settingsScrollable() {
   return find.descendant(
     of: find.byType(SettingsScreen),
-    matching: find.byType(Scrollable),
+    matching: find.byWidgetPredicate(
+      (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+    ),
   );
 }
 
