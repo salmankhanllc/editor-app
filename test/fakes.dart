@@ -100,6 +100,7 @@
 // every outcome runs without a phone.
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -116,6 +117,11 @@ import 'package:editor/engine/noise_floor.dart';
 import 'package:editor/engine/sfx_catalogue.dart';
 import 'package:editor/engine/sfx_preview.dart';
 import 'package:editor/engine/direct_clip_service.dart';
+import 'package:editor/engine/ai_moments.dart';
+import 'package:editor/engine/template_preview.dart';
+import 'package:editor/models/captions.dart';
+import 'package:editor/models/podcast_template.dart';
+import 'package:editor/engine/clip_srt.dart';
 import 'package:editor/engine/cover_service.dart';
 import 'package:editor/engine/look_matcher.dart';
 import 'package:editor/engine/look_service.dart';
@@ -481,6 +487,8 @@ class FakeDirectClipService implements DirectClipService {
     this.hangRender = false,
     this.hangRenderCalls = const {},
     this.faceCheckFailedStarts = const {},
+    this.srtStarts = const {},
+    this.unfollowedStarts = const {},
   }) : _analysisQueue = List.of(analyses ?? const []);
 
   // The folder the dummy grabs and renders are written into.
@@ -581,6 +589,28 @@ class FakeDirectClipService implements DirectClipService {
   // Every render ask's captions placement, in order
   // (wave 90): the sheet's choice as it handed it in.
   final List<DirectClipCaptionPlacement> renderCaptionPlacements = [];
+
+  // Every render ask's Layout choice, in order
+  // (wave 91): the sheet's choice as it handed it in.
+  final List<DirectClipLayoutChoice> renderLayoutChoices = [];
+
+  // Every render ask's caption-size override, in
+  // order (wave 93): the sheet's standing override
+  // as it handed it in (null = the style's size).
+  final List<CaptionSize?> renderCaptionSizes = [];
+
+  // The starts of the moments whose made clips carry
+  // the canned SRT text (wave 91 — see [fakeSrtText]):
+  // a sheet test plants a moment here when it wants
+  // its clip to have captions to export.
+  final Set<Duration> srtStarts;
+
+  // The starts of the moments whose made clips
+  // report they were NOT follow-framed (wave 91)
+  // even under the Follow face choice — the
+  // no-face-to-follow fallback, for the sheet's
+  // fallback-note test.
+  final Set<Duration> unfollowedStarts;
   // How many times each cancel brake was pulled.
   int cancelListeningCalls = 0;
   int cancelRunCalls = 0;
@@ -665,6 +695,8 @@ class FakeDirectClipService implements DirectClipService {
     bool endCard = false,
     DirectClipCaptionPlacement captionPlacement =
         DirectClipCaptionPlacement.standard,
+    DirectClipLayoutChoice layoutChoice = DirectClipLayoutChoice.auto,
+    CaptionSize? captionSizeOverride,
   }) async {
     // Remember the ask for the test's assertions.
     renderAsks.add((moment, title));
@@ -677,6 +709,8 @@ class FakeDirectClipService implements DirectClipService {
     renderHookTeasers.add(hookTeaser);
     renderEndCards.add(endCard);
     renderCaptionPlacements.add(captionPlacement);
+    renderLayoutChoices.add(layoutChoice);
+    renderCaptionSizes.add(captionSizeOverride);
     // The hanging render: completes only through
     // cancelCurrentRun() — every ask when [hangRender]
     // stands, or the numbered asks in [hangRenderCalls]
@@ -716,6 +750,17 @@ class FakeDirectClipService implements DirectClipService {
       hasAudio: true,
       faceLayout: false,
       faceCheckFailed: faceCheckFailedStarts.contains(moment.start),
+      // Wave 91: the follow flag stands when this
+      // render was handed the Follow face choice (and
+      // its face check did not fail, and the test did
+      // not plant the moment as unfollowed), and the
+      // canned SRT text rides the moments planted in
+      // [srtStarts].
+      followFramed:
+          renderLayoutChoices.last == DirectClipLayoutChoice.followFace &&
+              !faceCheckFailedStarts.contains(moment.start) &&
+              !unfollowedStarts.contains(moment.start),
+      captionsSrt: srtStarts.contains(moment.start) ? fakeSrtText : null,
     );
   }
 
@@ -741,6 +786,49 @@ class FakeDirectClipService implements DirectClipService {
     if (pending != null && !pending.isCompleted) {
       pending.completeError(const DirectClipCancelled());
     }
+  }
+}
+
+// The canned SRT text a FakeDirectClipService clip
+// carries when its moment's start stands in the
+// service's srtStarts (wave 91): a real, well-formed
+// two-cue file, so the sheet's export flow runs
+// against honest text.
+const String fakeSrtText = '1\n'
+    '00:00:01,000 --> 00:00:03,500\n'
+    'the burst moment lands here\n'
+    '\n'
+    '2\n'
+    '00:00:04,000 --> 00:00:06,000\n'
+    'and the crowd goes wild\n';
+
+// A ClipSrtExporter that never writes or shares
+// anything (wave 91): it records every clip it was
+// asked to export and answers a canned path, so the
+// sheet's "Captions (.srt)" flow runs without a
+// file ever being written. Pass [error] to make the
+// export fail with it instead.
+class FakeClipSrtExporter implements ClipSrtExporter {
+  FakeClipSrtExporter({this.error});
+
+  // When set, export() throws this instead of
+  // answering.
+  final Object? error;
+
+  // Every clip this exporter was asked for, in
+  // order.
+  final List<MadeClip> asks = [];
+
+  @override
+  Future<String> export({required MadeClip clip}) async {
+    // Remember the ask for the test's assertions.
+    asks.add(clip);
+    // The planted failure, when the test asked for
+    // one.
+    final failure = error;
+    if (failure != null) throw failure;
+    // The canned answer: where the file would stand.
+    return '${clip.filePath}.srt';
   }
 }
 
@@ -1661,5 +1749,160 @@ class FakeLookReferenceFetcher implements LookReferenceFetcher {
     final failure = fetchError;
     if (failure != null) throw failure;
     return reference;
+  }
+}
+
+// ---------------------------------------------------------------------
+// Wave 92 — the AI doubles
+// ---------------------------------------------------------------------
+
+// Wraps [text] the way a Gemini generateContent
+// answer wraps its model text, for the fake HTTP
+// client's canned 200s.
+String geminiAnswerBody(String text) => jsonEncode({
+  'candidates': [
+    {
+      'content': {
+        'parts': [
+          {'text': text},
+        ],
+      },
+    },
+  ],
+});
+
+// A fake AiHttpClient (wave 92): records every
+// request (URL, headers, body) and answers from
+// the planted queue — [responses] in order, or a
+// default 200 carrying [answerText] as the model
+// text. Plant [error] to throw it instead (the
+// network failure's shape). NO live call ever
+// happens in the suite.
+class FakeAiHttpClient implements AiHttpClient {
+  FakeAiHttpClient({this.answerText = '[]'});
+
+  // The model text the default 200 answers with.
+  String answerText;
+
+  // Planted answers, consumed in order before the
+  // default is used.
+  final List<AiHttpResponse> responses = [];
+
+  // The failure to throw instead of answering.
+  Object? error;
+
+  // Every request seen: its URL, headers and body.
+  final List<({Uri url, Map<String, String> headers, String body})>
+  requests = [];
+
+  @override
+  Future<AiHttpResponse> postJson(
+    Uri url,
+    Map<String, String> headers,
+    String body,
+  ) async {
+    requests.add((url: url, headers: headers, body: body));
+    final failure = error;
+    if (failure != null) throw failure;
+    if (responses.isNotEmpty) return responses.removeAt(0);
+    return AiHttpResponse(200, geminiAnswerBody(answerText));
+  }
+}
+
+// A fake MomentAi (wave 92) for the sheet and
+// Settings tests: canned outcomes and failures for
+// both doors, a canned key check, and every ask
+// recorded.
+class FakeMomentAi implements MomentAi {
+  // The picking outcome / failure the pick door
+  // answers with.
+  AiPickOutcome pickOutcome = const AiPickOutcome(moments: [], dropped: 0);
+  AiException? pickError;
+
+  // The topic outcome / failure.
+  AiPickOutcome topicOutcome = const AiPickOutcome(moments: [], dropped: 0);
+  AiException? topicError;
+
+  // The key check's answer.
+  AiKeyCheck keyCheck = AiKeyCheck.works;
+
+  // Every pick ask: the count and how many
+  // segments it was handed.
+  final List<({int count, int segments})> pickAsks = [];
+
+  // Every topic ask: the topic text.
+  final List<String> topicAsks = [];
+
+  // Every key tested.
+  final List<String> testedKeys = [];
+
+  @override
+  Future<AiKeyCheck> testKey(String apiKey) async {
+    testedKeys.add(apiKey);
+    return keyCheck;
+  }
+
+  @override
+  Future<AiPickOutcome> pickMoments({
+    required String apiKey,
+    required List<RecognizedSegment> segments,
+    required Duration sourceDuration,
+    required int count,
+  }) async {
+    pickAsks.add((count: count, segments: segments.length));
+    final failure = pickError;
+    if (failure != null) throw failure;
+    return pickOutcome;
+  }
+
+  @override
+  Future<AiPickOutcome> findTopicMoments({
+    required String apiKey,
+    required List<RecognizedSegment> segments,
+    required Duration sourceDuration,
+    required String topic,
+    required int count,
+  }) async {
+    topicAsks.add(topic);
+    final failure = topicError;
+    if (failure != null) throw failure;
+    return topicOutcome;
+  }
+}
+
+// A fake TemplatePreviewRenderer (wave 93):
+// records every ask (template + the kit accent in
+// force) and writes a tiny real PNG where the
+// preview was asked for, so the sheet's cards can
+// stand in widget tests without the title
+// renderer's fonts.
+class FakeTemplatePreviewRenderer implements TemplatePreviewRenderer {
+  // Every ask: the template's id and the kit
+  // accent handed in (null = the template's own).
+  final List<({String templateId, int? kitAccentArgb})> asks = [];
+
+  // The failure to throw instead of drawing.
+  Object? error;
+
+  @override
+  Future<String> render({
+    required PodcastTemplate template,
+    required String outputPath,
+    int? kitAccentArgb,
+  }) async {
+    asks.add((templateId: template.id, kitAccentArgb: kitAccentArgb));
+    final failure = error;
+    if (failure != null) throw failure;
+    // A 1x1 transparent PNG.
+    await File(outputPath).writeAsBytes(const [
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00,
+      0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+      0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+      0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63,
+      0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4,
+      0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60,
+      0x82,
+    ]);
+    return outputPath;
   }
 }
