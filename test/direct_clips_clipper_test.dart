@@ -171,6 +171,11 @@ void main() {
     await tester.pumpAndSettle();
     // The analysis was asked about the DOWNLOADED file.
     expect(service.analyseAsks.single.$1, endsWith('.mp4'));
+    // The sheet grew taller (the wave 93 template
+    // cards): bring the Make button into view first.
+    await tester.ensureVisible(
+        find.byKey(const ValueKey<String>('direct-clips-make')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey<String>('direct-clips-make')));
     await pumpUntil(
       tester,
