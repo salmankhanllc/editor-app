@@ -154,6 +154,13 @@ class BatchClipSettings {
   /// centre place, false = the standing place.
   final bool captionCentre;
 
+  /// The Layout choice (wave 91), as the
+  /// DirectClipLayoutChoice's name ('auto',
+  /// 'followFace', 'fullFrame') — one settings pass
+  /// for the whole batch, like every other choice
+  /// here.
+  final String layoutChoice;
+
   /// The listening language's tag (CaptionLanguage
   /// .tag) every analysis is made in.
   final String languageTag;
@@ -170,6 +177,7 @@ class BatchClipSettings {
     this.hookTeaser = false,
     this.endCard = false,
     this.captionCentre = false,
+    this.layoutChoice = 'auto',
     this.languageTag = 'en',
     this.count = defaultClipCount,
   });
@@ -187,6 +195,15 @@ class BatchClipSettings {
       ? DirectClipCaptionPlacement.centre
       : DirectClipCaptionPlacement.standard;
 
+  /// The Layout choice these settings name (an
+  /// unknown name reads as Auto, the standing
+  /// layout).
+  DirectClipLayoutChoice get layout => DirectClipLayoutChoice.values
+      .firstWhere(
+        (choice) => choice.name == layoutChoice,
+        orElse: () => DirectClipLayoutChoice.auto,
+      );
+
   /// These settings as plain JSON-able values.
   Map<String, Object?> toJson() => {
     'styleId': styleId,
@@ -195,6 +212,7 @@ class BatchClipSettings {
     'hookTeaser': hookTeaser,
     'endCard': endCard,
     'captionCentre': captionCentre,
+    'layoutChoice': layoutChoice,
     'languageTag': languageTag,
     'count': count,
   };
@@ -210,6 +228,7 @@ class BatchClipSettings {
       hookTeaser: json['hookTeaser'] as bool? ?? false,
       endCard: json['endCard'] as bool? ?? false,
       captionCentre: json['captionCentre'] as bool? ?? false,
+      layoutChoice: json['layoutChoice'] as String? ?? 'auto',
       languageTag: json['languageTag'] as String? ?? 'en',
       count: (json['count'] as num?)?.toInt() ?? defaultClipCount,
     );
@@ -864,6 +883,7 @@ class BatchClipQueue extends ChangeNotifier {
           hookTeaser: settings.hookTeaser,
           endCard: settings.endCard,
           captionPlacement: settings.captionPlacement,
+          layoutChoice: settings.layout,
           onProgress: (fraction, stage) {
             item.stage = stage;
             _notify();
