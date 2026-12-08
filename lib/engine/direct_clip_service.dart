@@ -153,6 +153,7 @@ import 'clip_teaser.dart';
 import 'clip_tightener.dart';
 import 'direct_clip_moments.dart';
 import 'face_finder.dart';
+import 'face_track.dart';
 import 'fact_card.dart';
 import 'ffmpeg_command_builder.dart';
 import 'ffmpeg_kit_runner.dart';
@@ -231,6 +232,36 @@ enum DirectClipCaptionPlacement {
   /// place (the sheet's choice line says so in the
   /// open, before any render is asked).
   centre,
+}
+
+/// How a Direct Clip's picture is FRAMED (wave 91):
+/// the sheet's Layout choice, handed to every
+/// render. The wording is honest about what the
+/// phone can do: the frame can follow a FACE (the
+/// face reader's readings) — never "the speaker",
+/// which no on-device reading here can know.
+enum DirectClipLayoutChoice {
+  /// The standing behaviour: a face standing in the
+  /// moment splits the frame (the Layout bake);
+  /// otherwise the whole picture stands over the
+  /// blurred fill. A render handed this (or nothing)
+  /// builds byte-for-byte the arguments it built
+  /// before the choice existed.
+  auto,
+
+  /// The 9:16 window FOLLOWS the main face across
+  /// the moment (engine/face_track.dart). It loses
+  /// to a style that zooms or holds the full frame
+  /// (the sheet's line says so before any render is
+  /// asked), and with no face to follow it falls
+  /// back to [auto]'s outcome, with the fallback
+  /// standing on the made clip (MadeClip
+  /// .followFramed stays false).
+  followFace,
+
+  /// The whole picture over the blurred fill,
+  /// always: the face reading never runs.
+  fullFrame,
 }
 
 /// What every Direct Clips service must be able to do.
@@ -401,6 +432,13 @@ abstract class DirectClipService {
     bool endCard = false,
     DirectClipCaptionPlacement captionPlacement =
         DirectClipCaptionPlacement.standard,
+    DirectClipLayoutChoice layoutChoice = DirectClipLayoutChoice.auto,
+    // A caption-size override (wave 93): a Podcast
+    // Template may name a size over its style's own
+    // (Studio's large over Showcase's medium). Null
+    // — every caller that does not pass it — keeps
+    // the style's size exactly as always.
+    CaptionSize? captionSizeOverride,
   });
 
   /// Stops an in-flight analysis's listening NOW (the
@@ -674,6 +712,11 @@ class AppDirectClipService implements DirectClipService {
       speechFound: speechFound,
       speechNote: speechNote,
       evenlyLoud: search.usedTier2,
+      // The FULL recognised words (wave 91): Find a
+      // Topic searches these, not only the stretches
+      // the moments cover — a topic can be spoken
+      // anywhere in the video.
+      segments: segments,
     );
   }
 
@@ -744,6 +787,8 @@ class AppDirectClipService implements DirectClipService {
     bool endCard = false,
     DirectClipCaptionPlacement captionPlacement =
         DirectClipCaptionPlacement.standard,
+    DirectClipLayoutChoice layoutChoice = DirectClipLayoutChoice.auto,
+    CaptionSize? captionSizeOverride,
   }) async {
     // The clips' home (and the scratch's parent).
     final folder = await _clipsFolder();
@@ -785,6 +830,8 @@ class AppDirectClipService implements DirectClipService {
         hookTeaser: hookTeaser,
         endCard: endCard,
         captionPlacement: captionPlacement,
+        layoutChoice: layoutChoice,
+        captionSizeOverride: captionSizeOverride,
       );
     } finally {
       // The scratch goes, spent either way.
@@ -812,7 +859,11 @@ class AppDirectClipService implements DirectClipService {
   // [captionPlacement] is the captions choice (wave
   // 90 — see the same note): it moves only where the
   // caption band stands, decided once the framing
-  // below is known.
+  // below is known. [layoutChoice] is the Layout
+  // choice (wave 91 — see the same note): Auto is
+  // the standing framing, Follow face samples the
+  // moment for a face to follow, Full frame never
+  // runs the face reading at all.
   Future<MadeClip> _renderInner({
     required String sourcePath,
     required int sourceWidth,
@@ -834,6 +885,8 @@ class AppDirectClipService implements DirectClipService {
     required bool hookTeaser,
     required bool endCard,
     required DirectClipCaptionPlacement captionPlacement,
+    required DirectClipLayoutChoice layoutChoice,
+    required CaptionSize? captionSizeOverride,
   }) async {
     // ---- Cut the Pauses (wave 87) -------------------
     // When the toggle stands, the moment is tightened
@@ -934,6 +987,57 @@ class AppDirectClipService implements DirectClipService {
     final styleKeepsFullFrame =
         style?.layout == ClipLayoutPreference.fullFrame ||
         (style?.zoom ?? ClipZoomKind.none) != ClipZoomKind.none;
+    // ---- Follow Face (wave 91) ----------------------
+    // When the sheet's Layout choice asks for it, the
+    // moment is SAMPLED for a face to follow before
+    // the standing reading is even considered: frames
+    // across the (possibly tightened/teased) moment —
+    // on that path renderMoment already speaks the
+    // remapped timeline, so the crop path is computed
+    // on the timeline the viewer will watch — the
+    // main face's centre in each, and the smoothed
+    // crop path built from them (engine/face_track
+    // .dart). A path that stands REPLACES the framing
+    // below: no bake, no split — the export's graph
+    // crops the travelling window itself. No path
+    // (no face in any sampled frame, or no pan room)
+    // and the standing framing decides, exactly as
+    // Auto would: the fallback is a behaviour, not an
+    // error. The choice loses to a full-frame style
+    // (above) the same way the standing reading does,
+    // and to an already-tall source, which has no
+    // width to travel. A reader that FAILS
+    // mid-sampling is a different story from no face
+    // found: the broken latch is set in
+    // _followCropFor, and the flag merged below rides
+    // out on the clip so the sheet can say so.
+    ClipFollowCrop? followCrop;
+    var followReaderFailed = false;
+    if (layoutChoice == DirectClipLayoutChoice.followFace &&
+        !styleKeepsFullFrame &&
+        sourceWidth > 0 &&
+        sourceHeight > 0 &&
+        !layoutIsAlreadyTall(sourceWidth, sourceHeight)) {
+      if (_faceReaderBroken) {
+        // The reader already failed in this batch: it
+        // is not asked again (the standing rule), and
+        // this clip's note will say the reader is why
+        // it was not followed.
+        followReaderFailed = true;
+      } else {
+        onProgress(0.03, 'Following the face…');
+        final attempt = await _followCropFor(
+          sourcePath: renderSourcePath,
+          moment: renderMoment,
+          sourceWidth: sourceWidth,
+          sourceHeight: sourceHeight,
+          token: token,
+        );
+        followCrop = attempt.crop;
+        followReaderFailed = attempt.readerFailed;
+      }
+      if (token.isCancelled) throw const DirectClipCancelled();
+    }
     if (sourceWidth > 0 &&
         sourceHeight > 0 &&
         !layoutIsAlreadyTall(sourceWidth, sourceHeight) &&
@@ -948,7 +1052,19 @@ class AppDirectClipService implements DirectClipService {
         // (wave 85's Clean) never runs the reading at
         // all: the framing is its choice, not a
         // failure, so the flag below stays down.
-        !styleKeepsFullFrame) {
+        !styleKeepsFullFrame &&
+        // Follow Face (wave 91): a crop path that
+        // stands IS this clip's framing — the standing
+        // reading does not run. (No path standing, and
+        // the reading runs as it always has: the
+        // fallback IS Auto's outcome.)
+        followCrop == null &&
+        // The Full frame choice (wave 91): the whole
+        // picture was asked for by name — the reading
+        // never runs, and the flag below stays down:
+        // the framing is the user's choice, not a
+        // failure and not a missing face.
+        layoutChoice != DirectClipLayoutChoice.fullFrame) {
       if (_faceReaderBroken) {
         // The reader already failed in this batch: it
         // is not asked again (see the field's note).
@@ -1011,6 +1127,12 @@ class AppDirectClipService implements DirectClipService {
         }
       }
     }
+    // A follow sampling whose reader failed (wave
+    // 91) marks this clip's face check failed, like a
+    // failed standing reading does: the sheet's note
+    // must not claim "no face could be followed" when
+    // the truth is the reader could not look.
+    if (followReaderFailed) faceCheckFailed = true;
     if (token.isCancelled) throw const DirectClipCancelled();
 
     // The picture the export will frame, and where the
@@ -1191,7 +1313,10 @@ class AppDirectClipService implements DirectClipService {
       lines: cues,
       style: CaptionStyle(
         look: CaptionLook.clipper,
-        size: style?.captionSize ?? CaptionSize.large,
+        // The size in force (wave 93): a caller's
+        // override when one stands, else the style's
+        // own, else the standing large.
+        size: captionSizeOverride ?? style?.captionSize ?? CaptionSize.large,
       ),
     );
     // The captions choice (wave 90): the centre place
@@ -1428,6 +1553,12 @@ class AppDirectClipService implements DirectClipService {
       // neither — every older render's arguments stay
       // exactly as they were.
       zoom: clipZoom,
+      // The Follow-Face crop (wave 91), when a path
+      // stood for this clip — one crop at the head of
+      // the segment chain; null (Auto, Full frame, a
+      // fallback, a baked split) keeps the arguments
+      // exactly as they were.
+      followCrop: followCrop,
       titleCard: titleCard,
       // The fact card (wave 88), when the sheet's
       // toggle stood and a card could stand — one
@@ -1478,6 +1609,25 @@ class AppDirectClipService implements DirectClipService {
       );
     }
     onProgress(1, 'Done');
+    // The clip's captions as an .srt file's text
+    // (wave 91): the SAME cues the caption strip was
+    // drawn from, pinned to the moment's length the
+    // same way the strip pins them (linesForDuration
+    // over the render moment), spelled by the
+    // standing SRT writer (models/captions.dart). The
+    // cues were grouped from the render moment's
+    // segments, whose timings already travelled
+    // through the tighten and teaser maps — so the
+    // file speaks the finished clip's own timeline,
+    // never the uncut source's. No words heard: the
+    // writer answers empty, the field stays null,
+    // and the sheet explains plainly instead of
+    // saving an empty file.
+    final srtText = buildSrt(
+      captionSettings.linesForDuration(
+        renderMoment.length.inMilliseconds / 1000,
+      ),
+    );
     return MadeClip(
       filePath: outputPath,
       title: title,
@@ -1487,6 +1637,118 @@ class AppDirectClipService implements DirectClipService {
       hasAudio: info.hasAudio,
       faceLayout: faceLayout,
       faceCheckFailed: faceCheckFailed,
+      followFramed: followCrop != null,
+      captionsSrt: srtText.isEmpty ? null : srtText,
+    );
+  }
+
+  // Follow Face (wave 91): samples [moment] in
+  // [sourcePath] for a face to follow — a small frame
+  // about twice a second across the moment (the
+  // standing grab, asked at the face reading's own
+  // 480 cap), the main face's centre read from each
+  // through the standing face reader — and builds
+  // the smoothed crop path from the readings
+  // (engine/face_track.dart). [moment] speaks the
+  // timeline of [sourcePath] as the render received
+  // it: the plain source's own time, or the
+  // tightened/teased file's remapped time — the path
+  // is built in THAT timeline, which is the timeline
+  // the export's crop reads.
+  //
+  // Answers the builder's crop when a path stands.
+  // No face in any frame, or no pan room in the
+  // frame: crop null, readerFailed false — the
+  // standing framing decides, Auto's outcome. A
+  // reader (or grab) FAILURE mid-sampling: crop
+  // null, readerFailed true, and the broken latch
+  // set — the reader is not trusted again in this
+  // batch, the standing reading's own rule.
+  Future<({ClipFollowCrop? crop, bool readerFailed})> _followCropFor({
+    required String sourcePath,
+    required ClipMoment moment,
+    required int sourceWidth,
+    required int sourceHeight,
+    required DirectClipToken token,
+  }) async {
+    // No pan room (a squarish source): no path can
+    // stand, and no sampling is spent learning so.
+    if (followCropSize(sourceWidth, sourceHeight) == null) {
+      return (crop: null, readerFailed: false);
+    }
+    // The readings, one per sampled frame.
+    final samples = <FaceTrackSample>[];
+    final step = followSampleStepFor(moment.length);
+    for (
+      var offset = Duration.zero;
+      offset < moment.length;
+      offset += step
+    ) {
+      if (token.isCancelled) throw const DirectClipCancelled();
+      // This sample's frame, grabbed small like the
+      // standing reading's (the model only ever needs
+      // a small frame) and deleted once read.
+      String? framePath;
+      try {
+        framePath = await grabFrame(
+          videoPath: sourcePath,
+          at: moment.start + offset,
+          maxLongSide: 480,
+        );
+        final face = await faceFinder.findFace(imagePath: framePath);
+        samples.add(
+          FaceTrackSample(
+            at: offset,
+            // The face's centre as a fraction of the
+            // frame's width; null when no face stood.
+            centreX: face == null ? null : face.x + face.w / 2,
+          ),
+        );
+      } catch (_) {
+        // ANY failure — the grab or the reader —
+        // ends the sampling: the reader is latched
+        // broken (it is not asked again this batch)
+        // and the caller falls back to the standing
+        // framing with the failure standing on the
+        // clip, never a half-built path.
+        _faceReaderBroken = true;
+        return (crop: null, readerFailed: true);
+      } finally {
+        // The grabbed frame is spent either way.
+        if (framePath != null) {
+          try {
+            await File(framePath).delete();
+          } catch (_) {
+            // Already gone: nothing to clean.
+          }
+        }
+      }
+    }
+    // The path itself: null when no face stood in
+    // any sampled frame (the honest fallback).
+    final path = buildFollowCropPath(
+      samples: samples,
+      sourceWidth: sourceWidth,
+      sourceHeight: sourceHeight,
+      span: moment.length,
+    );
+    if (path == null) return (crop: null, readerFailed: false);
+    // The path spelled as the builder's crop: its
+    // keyframes in fractional seconds and pixels.
+    return (
+      crop: ClipFollowCrop(
+        width: path.cropWidth,
+        height: path.cropHeight,
+        y: path.cropY,
+        keys: [
+          for (final key in path.keys)
+            (
+              atSeconds: key.at.inMicroseconds / Duration.microsecondsPerSecond,
+              x: key.x,
+            ),
+        ],
+      ),
+      readerFailed: false,
     );
   }
 
