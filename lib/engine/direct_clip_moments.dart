@@ -341,72 +341,20 @@ ClipMoment _shapeMoment({
   // The peak's own moment: the middle of its second.
   final peakAt = Duration(milliseconds: peak * 1000 + 500);
 
-  // The window's first shape: the run-up before the
-  // peak and the tail after it, clamped into the video.
-  var start = (peak - _peakBefore.inSeconds).toDouble();
-  if (start < 0) start = 0;
-  var end = (peak + _peakAfter.inSeconds).toDouble();
-  if (end > totalSeconds) end = totalSeconds;
-
-  // SPEECH SNAPPING: a boundary standing inside a heard
-  // sentence moves to that sentence's own edge, so the
-  // clip neither starts nor ends mid-sentence. (Only
-  // when speech exists at all — a wordless video keeps
-  // the plain shape.)
-  if (segments.isNotEmpty) {
-    // The sentence covering the start, if one does.
-    for (final segment in segments) {
-      final segStart = segment.start.inMicroseconds / 1e6;
-      final segEnd = segment.end.inMicroseconds / 1e6;
-      if (segStart < start && start < segEnd) {
-        start = segStart;
-        break;
-      }
-    }
-    // The sentence covering the end, if one does.
-    for (final segment in segments) {
-      final segStart = segment.start.inMicroseconds / 1e6;
-      final segEnd = segment.end.inMicroseconds / 1e6;
-      if (segStart < end && end < segEnd) {
-        end = segEnd;
-        break;
-      }
-    }
-  }
-
-  // THE LENGTH BAND: over the cap, pull the end back —
-  // to the last sentence end inside the cap when one
-  // stands there (and still leaves a legal length), so
-  // the cut lands between sentences; under the floor,
-  // grow the end first, then the start (a moment at the
-  // video's very end grows backwards).
-  final maxLen = clipMomentMaxLength.inMicroseconds / 1e6;
-  final minLen = clipMomentMinLength.inMicroseconds / 1e6;
-  if (end - start > maxLen) {
-    // The friendliest sentence end inside the cap: the
-    // LARGEST sentence end that keeps the length legal
-    // (walked for the max explicitly, so unordered
-    // segments cannot pick a worse one). None standing:
-    // the plain cap.
-    var best = 0.0;
-    for (final segment in segments) {
-      final segEnd = segment.end.inMicroseconds / 1e6;
-      if (segEnd >= start + minLen && segEnd <= start + maxLen) {
-        if (segEnd > best) best = segEnd;
-      }
-    }
-    end = best > 0 ? best : start + maxLen;
-  }
-  if (end - start < minLen) {
-    // Grow the end as far as the video allows…
-    end = start + minLen;
-    if (end > totalSeconds) end = totalSeconds;
-    // …then the start, for a moment at the video's end.
-    if (end - start < minLen) {
-      start = end - minLen;
-      if (start < 0) start = 0;
-    }
-  }
+  // The window around the peak: the standing shape
+  // (the run-up before the peak and the tail after
+  // it), snapped to speech and held to the length
+  // band — the one shaping every moment in this app
+  // wears, a topic match's included (see
+  // _shapeWindow).
+  final shaped = _shapeWindow(
+    start: (peak - _peakBefore.inSeconds).toDouble(),
+    end: (peak + _peakAfter.inSeconds).toDouble(),
+    segments: segments,
+    totalSeconds: totalSeconds,
+  );
+  final start = shaped.start;
+  final end = shaped.end;
 
   // The window as Durations (whole milliseconds — the
   // series and the recogniser both speak no finer).
@@ -446,6 +394,134 @@ ClipMoment _shapeMoment({
     peakDb: seriesDb[peak],
     louderDb: louderDb,
     score: score,
+    segments: windowSegments,
+    title: titleForMoment(windowSegments, peakAt),
+  );
+}
+
+// Shapes one window around a peak: the seed
+// [start]/[end] (seconds) clamped into the video,
+// SPEECH SNAPPING (a boundary standing inside a
+// heard sentence moves to that sentence's own edge,
+// so a clip neither starts nor ends mid-sentence —
+// only when speech exists at all), and THE LENGTH
+// BAND (over the cap, the end pulls back to the
+// last sentence end inside the cap when one stands
+// there, else the plain cap; under the floor, the
+// end grows first, then the start). The one
+// shaping every moment wears — the loudness
+// finder's groups and Find a Topic's matches alike
+// — so a clip made either way obeys the same rules.
+({double start, double end}) _shapeWindow({
+  required double start,
+  required double end,
+  required List<RecognizedSegment> segments,
+  required double totalSeconds,
+}) {
+  // Clamped into the video.
+  if (start < 0) start = 0;
+  if (end > totalSeconds) end = totalSeconds;
+
+  // SPEECH SNAPPING (see the header).
+  if (segments.isNotEmpty) {
+    // The sentence covering the start, if one does.
+    for (final segment in segments) {
+      final segStart = segment.start.inMicroseconds / 1e6;
+      final segEnd = segment.end.inMicroseconds / 1e6;
+      if (segStart < start && start < segEnd) {
+        start = segStart;
+        break;
+      }
+    }
+    // The sentence covering the end, if one does.
+    for (final segment in segments) {
+      final segStart = segment.start.inMicroseconds / 1e6;
+      final segEnd = segment.end.inMicroseconds / 1e6;
+      if (segStart < end && end < segEnd) {
+        end = segEnd;
+        break;
+      }
+    }
+  }
+
+  // THE LENGTH BAND (see the header).
+  final maxLen = clipMomentMaxLength.inMicroseconds / 1e6;
+  final minLen = clipMomentMinLength.inMicroseconds / 1e6;
+  if (end - start > maxLen) {
+    // The friendliest sentence end inside the cap: the
+    // LARGEST sentence end that keeps the length legal
+    // (walked for the max explicitly, so unordered
+    // segments cannot pick a worse one). None standing:
+    // the plain cap.
+    var best = 0.0;
+    for (final segment in segments) {
+      final segEnd = segment.end.inMicroseconds / 1e6;
+      if (segEnd >= start + minLen && segEnd <= start + maxLen) {
+        if (segEnd > best) best = segEnd;
+      }
+    }
+    end = best > 0 ? best : start + maxLen;
+  }
+  if (end - start < minLen) {
+    // Grow the end as far as the video allows…
+    end = start + minLen;
+    if (end > totalSeconds) end = totalSeconds;
+    // …then the start, for a moment at the video's end.
+    if (end - start < minLen) {
+      start = end - minLen;
+      if (start < 0) start = 0;
+    }
+  }
+  return (start: start, end: end);
+}
+
+// A moment shaped around a TOPIC MATCH (wave 91):
+// the words a Find a Topic search found, made into
+// a clip through the SAME window rules the
+// loudness finder's moments wear — the standing
+// run-up before and tail after the match's middle,
+// speech snapping, the 15–60 s length band (all in
+// _shapeWindow) — with the match's own sentence
+// words as its title. Its loudness fields stand at
+// zero and its score at zero, honestly: the
+// analysis keeps no loudness series to measure
+// them from, the moment was picked by its WORDS,
+// and the sheet never lists it among the ranked
+// moments — it goes straight to the render like a
+// ticked moment does, and lands in the results as
+// a normal clip.
+ClipMoment momentAroundMatch({
+  required Duration matchStart,
+  required Duration matchEnd,
+  required Duration sourceDuration,
+  required List<RecognizedSegment> segments,
+}) {
+  // The match's middle: the point the window
+  // centres on.
+  final peakAt = matchStart + (matchEnd - matchStart) ~/ 2;
+  final peakSeconds = peakAt.inMicroseconds / 1e6;
+  // The standing shape around it.
+  final shaped = _shapeWindow(
+    start: peakSeconds - _peakBefore.inSeconds,
+    end: peakSeconds + _peakAfter.inSeconds,
+    segments: segments,
+    totalSeconds: sourceDuration.inMicroseconds / 1e6,
+  );
+  // The window as Durations (whole milliseconds —
+  // the recogniser speaks no finer).
+  final startDuration =
+      Duration(milliseconds: (shaped.start * 1000).round());
+  final endDuration = Duration(milliseconds: (shaped.end * 1000).round());
+  // The window's own speech, for the title and the
+  // render's captions.
+  final windowSegments = segmentsInWindow(segments, startDuration, endDuration);
+  return ClipMoment(
+    start: startDuration,
+    end: endDuration,
+    peakAt: peakAt,
+    peakDb: 0,
+    louderDb: 0,
+    score: 0,
     segments: windowSegments,
     title: titleForMoment(windowSegments, peakAt),
   );
