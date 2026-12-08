@@ -104,12 +104,18 @@ import 'package:material_ui/material_ui.dart';
 
 import '../engine/batch_clip_queue.dart';
 import '../engine/caption_recognizer.dart';
+import '../engine/ai_moments.dart';
+import '../engine/clip_srt.dart';
 import '../engine/cover_service.dart';
 import '../engine/direct_clip_moments.dart';
+import '../engine/template_preview.dart';
 import '../engine/direct_clip_service.dart';
 import '../engine/direct_clip_session.dart';
 import '../engine/look_service.dart';
+import '../engine/topic_search.dart';
+import '../models/captions.dart' show CaptionSize;
 import '../models/clip_style.dart';
+import '../models/podcast_template.dart';
 import '../models/direct_clip.dart';
 import '../storage/brand_store.dart';
 import '../storage/look_store.dart';
@@ -137,6 +143,10 @@ class DirectClipsSheet extends StatefulWidget {
     this.sourceAuthor,
     this.sourceViewCount,
     this.coverService,
+    this.srtExporter,
+    this.ai,
+    this.aiApiKey = '',
+    this.templatePreviewRenderer,
     this.onClipMade,
     required this.useLabel,
     this.usedLabel = 'Added',
@@ -237,6 +247,41 @@ class DirectClipsSheet extends StatefulWidget {
   /// hand in a fake.
   final CoverService? coverService;
 
+  /// The SRT exporter (wave 91), for a finished
+  /// clip's "Captions (.srt)" button: writes the
+  /// clip's caption file and hands it to the share
+  /// sheet. Null = the sheet builds the real one
+  /// (engine/clip_srt.dart); tests hand in a fake.
+  final ClipSrtExporter? srtExporter;
+
+  /// The AI picker (wave 92), for the "Moments
+  /// found by: AI" choice and the topic search's
+  /// Meaning mode: the user's own Gemini key at
+  /// work on the transcript. Null (or an empty
+  /// [aiApiKey]) = no AI in this sheet at all: the
+  /// engine choice never renders and the sheet
+  /// behaves exactly as it did before the wave —
+  /// the no-key fence, pinned by the wave 92
+  /// tests. The batch constructor leaves both
+  /// unset (batch settings carry no AI, like the
+  /// topic search).
+  final MomentAi? ai;
+
+  /// The user's own saved AI key, read by the
+  /// opener from the AiKeyStore and handed in
+  /// (never typed here, never logged). Sent only
+  /// to Google's API endpoint, in a header.
+  final String aiApiKey;
+
+  /// The Podcast Template cards' preview renderer
+  /// (wave 93): draws each card's composed preview
+  /// PNG. Null = the sheet builds the real one
+  /// (engine/template_preview.dart); tests hand in
+  /// a fake. The batch constructor leaves it null
+  /// and shows no cards (templates are a
+  /// single-flow door, like the topic search).
+  final TemplatePreviewRenderer? templatePreviewRenderer;
+
   /// Told about every clip the moment it lands (wave
   /// 82): the editor home lands each finished clip in
   /// the timeline THERE AND THEN, so a clip made before
@@ -304,6 +349,15 @@ class DirectClipsSheet extends StatefulWidget {
        sourceAuthor = null,
        sourceViewCount = null,
        coverService = null,
+       srtExporter = null,
+       // No AI in the batch settings (wave 92):
+       // the engine choice is a single-flow door,
+       // like the topic search.
+       ai = null,
+       aiApiKey = '',
+       // No template cards in the batch settings
+       // either (wave 93).
+       templatePreviewRenderer = null,
        onClipMade = null,
        useLabel = '',
        usedLabel = 'Added',
@@ -390,6 +444,215 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
   // is handed it as a placement only (the strip's
   // timings never move with it).
   bool _captionCentre = false;
+
+  // The Layout choice (wave 91): how each clip's
+  // picture is framed — Auto (the standing
+  // split-or-full behaviour), Follow face (the
+  // window travels with the main face), or Full
+  // frame. Starts at Auto; a restored session's
+  // saved choice replaces it, like the other
+  // choices, and every render is handed it. The
+  // wording everywhere says "face", never
+  // "speaker": the phone follows the face it can
+  // see, and cannot know who is talking.
+  DirectClipLayoutChoice _layoutChoice = DirectClipLayoutChoice.auto;
+
+  // The Find a Topic field's controller (wave 91).
+  final TextEditingController _topicController = TextEditingController();
+
+  // The last topic search's matches (wave 91): null
+  // until a search runs, then the matches for
+  // [_topicQuery] — an empty list is an answer too
+  // ("no match"), said on the section.
+  List<TopicMatch>? _topicMatches;
+
+  // The words the last topic search ran with (wave
+  // 91), for its no-match line.
+  String _topicQuery = '';
+
+  // The SRT line (wave 91): what the last
+  // "Captions (.srt)" tap did, in plain words
+  // ('' = nothing yet).
+  String _srtNote = '';
+
+  // The SRT exporter in force (wave 91): the one
+  // handed in, or the real file-and-share one.
+  ClipSrtExporter get _srtExporter =>
+      widget.srtExporter ?? AppClipSrtExporter();
+
+  // ---- the AI (wave 92) ---------------------------
+
+  // Whether AI stands available in this sheet at
+  // all: a picker handed in AND a saved key to
+  // pick with. Without both, no AI control renders
+  // and nothing about the sheet changes (the
+  // no-key fence).
+  bool get _aiAvailable => widget.ai != null && widget.aiApiKey.isNotEmpty;
+
+  // The "Moments found by" choice: false = the
+  // phone (loudness + speech, the standing finder),
+  // true = the AI (meaning, over the transcript).
+  // Only the CHIP's standing — which engine made
+  // the standing LIST is [_listByAi], so flipping
+  // the chip never relabels a list the other
+  // engine made.
+  bool _engineAi = false;
+
+  // The standing list's maker: true when the AI
+  // picked the moments now on screen (the header
+  // says "Moments by AI"), false for the phone's.
+  bool _listByAi = false;
+
+  // The AI's validated moments for the standing
+  // analysis, as clip moments (null until an AI
+  // pick lands). The phone's list always stays in
+  // the analysis itself — the fallback never needs
+  // a second analysis.
+  List<ClipMoment>? _aiMoments;
+
+  // How many of the AI's proposals failed
+  // validation on the standing pick (shown on the
+  // list: a silent trim would misreport the AI).
+  int _aiDropped = 0;
+
+  // The standing AI pick's failure, when it failed:
+  // its plain message, and the flag the failure
+  // block + fallback button stand on. The phone
+  // list does NOT stand in its place until the
+  // user taps the fallback — engines never switch
+  // silently.
+  String _aiError = '';
+  bool _aiFailed = false;
+
+  // The topic search's mode (wave 92): false =
+  // Words (wave 91's keyword search), true =
+  // Meaning (the AI over the transcript). Only
+  // rendered when AI is available.
+  bool _topicAiMode = false;
+
+  // The AI topic search's state: whether one is
+  // running, whether one has run, its moments
+  // (as clip moments, ready to render on a tap),
+  // and its failure's plain message.
+  bool _topicSearching = false;
+  bool _topicAiSearched = false;
+  List<ClipMoment> _topicAiMoments = const [];
+  String _topicAiError = '';
+
+  // ---- the Podcast Templates (wave 93) ----------
+
+  // The standing template's id, when the settings
+  // on the sheet are exactly a template's bundle
+  // as picked (or as a session restore left them —
+  // restores start untemplated). ANY manual change
+  // to the style, layout, caption place or a
+  // switch clears it: the mix is then the user's
+  // own, and no card claims it. The VALUES never
+  // snap back — clearing the label is all a manual
+  // change does to the template.
+  String? _templateId;
+
+  // The standing caption-size override (wave 93):
+  // a template may name one over its style's own
+  // size (Studio's large). A manual STYLE change
+  // clears it (the size belonged to the bundle's
+  // pairing of style + size); other manual changes
+  // leave the value standing as the user's own.
+  CaptionSize? _captionSizeOverride;
+
+  // The template cards' drawn previews, by
+  // template id: each lands when its render does;
+  // a card whose preview has not landed (or
+  // failed) shows its plain placeholder — a
+  // missing picture never blocks the sheet.
+  final Map<String, String> _templatePreviews = {};
+
+  // Whether the standing previews were drawn with
+  // the brand kit in force (its accent in place of
+  // the templates'): a flip of the kit's standing
+  // redraws them, so a card never promises colours
+  // the render would not use.
+  bool? _previewsKitInForce;
+
+  // The preview renderer in force: the one handed
+  // in, or the real composed-PNG one.
+  TemplatePreviewRenderer get _previewRenderer =>
+      widget.templatePreviewRenderer ?? AppTemplatePreviewRenderer();
+
+  // The brand kit's accent in force, when one is:
+  // My Brand stands picked AND the kit carries an
+  // accent. This is the standing precedence the
+  // renders themselves live under (the service
+  // derives the clip's style from the kit), stated
+  // for the cards.
+  int? get _kitAccentInForce =>
+      _useBrand ? widget.brandKit?.accent?.argb : null;
+
+  // Whether the kit is in force at all (My Brand
+  // picked, a wearable kit handed in): the cards'
+  // note stands on this.
+  bool get _kitInForce =>
+      _useBrand && (widget.brandKit?.hasWearableBrand ?? false);
+
+  // True while Follow face cannot ride with the
+  // picked style (wave 91): the style zooms (a zoom
+  // moves the whole picture — the follow window
+  // would fight it) or the style's own layout holds
+  // the full frame. The service enforces the same
+  // rule; this getter words the choice's line and
+  // gates the fallback note, so the sheet never
+  // promises a follow the render will not do.
+  bool get _followBlockedByStyle {
+    final style = _pickedStyle();
+    return style != null &&
+        (style.zoom != ClipZoomKind.none ||
+            style.layout == ClipLayoutPreference.fullFrame);
+  }
+
+  // The Layout choice's line (wave 91): what the
+  // standing choice does, in plain words — with
+  // Follow face's two honest limits stated before
+  // any render is asked (it loses to a zooming or
+  // full-frame style; with no face to follow, the
+  // standing layout is used and the clip says so).
+  String get _layoutLine {
+    switch (_layoutChoice) {
+      case DirectClipLayoutChoice.auto:
+        return 'Auto: a face standing in the moment '
+            'splits the frame; otherwise the whole '
+            'picture stands over a blurred fill.';
+      case DirectClipLayoutChoice.fullFrame:
+        return 'The whole picture stands over a '
+            'blurred fill, always.';
+      case DirectClipLayoutChoice.followFace:
+        if (_followBlockedByStyle) {
+          final style = _pickedStyle();
+          return style != null && style.zoom != ClipZoomKind.none
+              ? 'The picked style zooms in, so its '
+                    'clips stand full frame — Follow '
+                    'face cannot ride with a zoom.'
+              : 'The picked style holds the full '
+                    'frame — Follow face cannot ride '
+                    'with it.';
+        }
+        return 'The frame follows the main face as '
+            'it moves across the picture. If no face '
+            'can be followed, the standing layout is '
+            'used instead, and the clip says so.';
+    }
+  }
+
+  // True when the results should carry the Follow
+  // fallback note (wave 91): Follow face stood
+  // chosen and unblocked, and at least one made
+  // clip was NOT follow-framed for the plain
+  // reason (no face could be followed) — not for
+  // the reader-failure reason, which the face
+  // reader's own note already covers.
+  bool get _followFallbackNote =>
+      _layoutChoice == DirectClipLayoutChoice.followFace &&
+      !_followBlockedByStyle &&
+      _results.any((clip) => !clip.followFramed && !clip.faceCheckFailed);
 
   // True while this sheet stands as the BATCH
   // variant (wave 90): the one settings pass over
@@ -618,6 +881,10 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
     // standing may name a look's id) — see
     // _loadLooksThenRestore.
     unawaited(_loadLooksThenRestore());
+    // The template cards' previews (wave 93) draw
+    // in the background: each card paints its
+    // picture when it lands.
+    unawaited(_ensureTemplatePreviews());
   }
 
   // Loads the saved looks (wave 89), then restores
@@ -675,6 +942,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       hookTeaser: _hookTeaser,
       endCard: _endCard,
       captionCentre: _captionCentre,
+      layoutChoice: _layoutChoice.name,
       analysis: analysis,
       count: _count,
       tickedStartsMs: {
@@ -783,6 +1051,13 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       // The captions choice comes back too (wave
       // 90): the saved place, exactly as left.
       _captionCentre = session.captionCentre;
+      // The Layout choice comes back too (wave 91):
+      // the saved name, read leniently — an unknown
+      // name reads as Auto, the standing layout.
+      _layoutChoice = DirectClipLayoutChoice.values.firstWhere(
+        (choice) => choice.name == session.layoutChoice,
+        orElse: () => DirectClipLayoutChoice.auto,
+      );
       _analysis = session.analysis;
       _count = session.count;
       _standList();
@@ -836,6 +1111,8 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
     for (final controller in _allControllers) {
       controller.dispose();
     }
+    // The topic field's controller (wave 91).
+    _topicController.dispose();
     // The grabbed thumbnails are scratch: they go with
     // the sheet (the made clips themselves stay — they
     // are the user's files now).
@@ -894,6 +1171,14 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       _analysis = null;
       _recoveryLine = '';
       _picked = const [];
+      // The AI state retires with the old list
+      // (wave 92): a new Find re-picks from scratch
+      // with the standing engine choice.
+      _aiMoments = null;
+      _aiDropped = 0;
+      _aiError = '';
+      _aiFailed = false;
+      _listByAi = false;
       _ticked.clear();
       _titles.clear();
       _thumbs.clear();
@@ -917,6 +1202,51 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       );
       // The sheet may be gone by now.
       if (!mounted) return;
+      // The AI door (wave 92): the analysis stands
+      // (its transcript is what the AI reads), then
+      // the AI picks over it. The phone's moments
+      // stay inside the analysis the whole time —
+      // the fallback below never needs a re-listen.
+      if (_engineAi && _aiAvailable) {
+        setState(() {
+          _analysis = analysis;
+          _stage = 'Asking the AI to pick the moments\u2026';
+        });
+        try {
+          final outcome = await widget.ai!.pickMoments(
+            apiKey: widget.aiApiKey,
+            segments: analysis.segments,
+            sourceDuration: widget.sourceDuration,
+            count: _count,
+          );
+          if (!mounted) return;
+          setState(() {
+            _analysing = false;
+            _aiMoments = _clipMomentsFromAi(analysis, outcome.moments);
+            _aiDropped = outcome.dropped;
+            _listByAi = true;
+            _standList();
+          });
+          _log('analysis done');
+          _persistSession();
+          _grabThumbs();
+        } on AiException catch (e) {
+          // A named AI failure: its own message and
+          // the offered fallback stand; the phone
+          // list does NOT take the AI's place on its
+          // own (no silent engine switch, ever).
+          if (!mounted) return;
+          setState(() {
+            _analysing = false;
+            _aiFailed = true;
+            _aiError = e.message;
+            _picked = const [];
+          });
+          _log('analysis done');
+          _persistSession();
+        }
+        return;
+      }
       setState(() {
         _analysing = false;
         _analysis = analysis;
@@ -978,7 +1308,13 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       _picked = const [];
       return;
     }
-    _picked = pickTopMoments(analysis.moments, _count);
+    // The AI's list when it made the standing one
+    // (wave 92), the phone's otherwise: the pick
+    // itself is the standing discipline either way.
+    final source = _listByAi && _aiMoments != null
+        ? _aiMoments!
+        : analysis.moments;
+    _picked = pickTopMoments(source, _count);
     _ticked
       ..clear()
       ..addAll(_picked);
@@ -1052,6 +1388,16 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       });
       return;
     }
+    await _runMake(ticked);
+  }
+
+  // Makes one clip per moment in [ticked], one
+  // render at a time, in order — the Make button's
+  // batch, and a topic match's single clip alike
+  // (wave 91: a tapped Find a Topic match arrives
+  // here as a one-moment list and lands in the
+  // results exactly like a ticked moment's clip).
+  Future<void> _runMake(List<ClipMoment> ticked) async {
     // The batch begins.
     final token = DirectClipToken();
     setState(() {
@@ -1135,6 +1481,15 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
           captionPlacement: _captionCentre
               ? DirectClipCaptionPlacement.centre
               : DirectClipCaptionPlacement.standard,
+          // The Layout choice (wave 91): how the
+          // clip's picture is framed — Auto's standing
+          // behaviour, the face-following window, or
+          // the whole picture always.
+          layoutChoice: _layoutChoice,
+          // The caption-size override (wave 93): a
+          // standing template's size over its style's
+          // own, or null for the style's size.
+          captionSizeOverride: _captionSizeOverride,
           onProgress: (fraction, stage) {
             // The step log hears each new stage as it
             // starts (wave 82): the log's last line is
@@ -1221,6 +1576,257 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
     widget.service.cancelCurrentRun();
   }
 
+  // Runs the Find a Topic search (wave 91) over the
+  // analysis's recognised words: the typed word or
+  // phrase, matched as consecutive spoken words
+  // (engine/topic_search.dart). The matches stand on
+  // the section until the next search.
+  void _runTopicSearch() {
+    final analysis = _analysis;
+    if (analysis == null) return;
+    setState(() {
+      _topicQuery = _topicController.text.trim();
+      _topicMatches = findTopicMatches(
+        segments: analysis.segments,
+        query: _topicController.text,
+      );
+    });
+  }
+
+  // Makes the clip a tapped topic match names (wave
+  // 91): a moment shaped around the match by the
+  // standing window rules (the run-up and tail,
+  // speech snapping, the length band — engine/
+  // direct_clip_moments.dart's momentAroundMatch),
+  // rendered through the standing path with the
+  // sheet's current style and toggles, landing in
+  // the results like any made clip.
+  Future<void> _makeTopicClip(TopicMatch match) async {
+    final analysis = _analysis;
+    if (_making || analysis == null) return;
+    final moment = momentAroundMatch(
+      matchStart: match.at,
+      matchEnd: match.matchEnd,
+      sourceDuration: widget.sourceDuration,
+      segments: analysis.segments,
+    );
+    await _runMake([moment]);
+  }
+
+  // ---- the AI flows (wave 92) ---------------------
+
+  // Turns validated AI moments into clip moments
+  // over the standing analysis: each window keeps
+  // its AI title, takes its spoken segments from
+  // the analysis (so captions and covers read the
+  // phone's own word timings, unchanged), and
+  // carries honest zeros for the loudness fields —
+  // the AI never heard a loudness peak, and the
+  // sheet does not pretend it did.
+  List<ClipMoment> _clipMomentsFromAi(
+    DirectClipAnalysis analysis,
+    List<AiPickedMoment> picked,
+  ) {
+    return [
+      for (final moment in picked)
+        ClipMoment(
+          start: moment.start,
+          end: moment.end,
+          peakAt: moment.start + (moment.end - moment.start) ~/ 2,
+          peakDb: 0,
+          louderDb: 0,
+          score: 0,
+          segments: segmentsInWindow(
+            analysis.segments,
+            moment.start,
+            moment.end,
+          ),
+          title: moment.title,
+        ),
+    ];
+  }
+
+  // The AI failure's fallback, tapped by the user
+  // (never automatic): the phone's own list stands
+  // up from the SAME analysis, the header tells the
+  // truth about its maker, and the engine chip
+  // follows the choice the user just made.
+  void _usePhoneFinder() {
+    setState(() {
+      _engineAi = false;
+      _listByAi = false;
+      _aiFailed = false;
+      _aiError = '';
+      _standList();
+    });
+    _grabThumbs();
+  }
+
+  // Runs the topic search's Meaning mode (wave
+  // 92): the user's own description of a podcast
+  // topic goes to the AI with the transcript; the
+  // validated moments stand as rows, and a tap
+  // renders one through the standing path — the
+  // AI's window IS the clip window (validation
+  // already held it to the 15–60 s band on word
+  // boundaries). A failure names itself and
+  // offers the Words mode; it never falls back
+  // silently.
+  Future<void> _runAiTopicSearch() async {
+    final analysis = _analysis;
+    final topic = _topicController.text.trim();
+    if (analysis == null || topic.isEmpty || _topicSearching) return;
+    setState(() {
+      _topicSearching = true;
+      _topicAiError = '';
+      _topicAiSearched = false;
+      _topicAiMoments = const [];
+    });
+    try {
+      final outcome = await widget.ai!.findTopicMoments(
+        apiKey: widget.aiApiKey,
+        segments: analysis.segments,
+        sourceDuration: widget.sourceDuration,
+        topic: topic,
+        count: 10,
+      );
+      if (!mounted) return;
+      setState(() {
+        _topicSearching = false;
+        _topicAiSearched = true;
+        _topicAiMoments = _clipMomentsFromAi(analysis, outcome.moments);
+      });
+    } on AiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _topicSearching = false;
+        _topicAiError = e.message;
+      });
+    }
+  }
+
+  // The spoken line an AI topic row shows: the
+  // window's own words, in order, trimmed to a
+  // readable length.
+  String _spokenLineFor(ClipMoment moment) {
+    final words = [
+      for (final segment in moment.segments)
+        ...timedWordsForSegment(segment),
+    ];
+    final line = words.map((w) => w.word).join(' ').trim();
+    if (line.length <= 110) return line;
+    return '${line.substring(0, 110).trimRight()}\u2026';
+  }
+
+  // ---- the Podcast Templates (wave 93) -----------
+
+  // Draws the three cards' previews (and redraws
+  // them when the brand kit's standing flips, so
+  // the colours a card shows are the colours in
+  // force). Fire-and-forget: a card whose preview
+  // has not landed shows its placeholder, and a
+  // failed draw changes nothing else.
+  Future<void> _ensureTemplatePreviews() async {
+    if (_batchMode) return;
+    final kitInForce = _kitInForce;
+    if (_previewsKitInForce == kitInForce &&
+        _templatePreviews.isNotEmpty) {
+      return;
+    }
+    _previewsKitInForce = kitInForce;
+    final dir = await Directory.systemTemp.createTemp('playcut_tpl_');
+    for (final template in PodcastTemplate.all) {
+      try {
+        final path = await _previewRenderer.render(
+          template: template,
+          outputPath: '${dir.path}/template_${template.id}.png',
+          kitAccentArgb: _kitAccentInForce,
+        );
+        if (!mounted) return;
+        setState(() => _templatePreviews[template.id] = path);
+      } catch (_) {
+        // The placeholder stands (see the field).
+      }
+    }
+  }
+
+  // One tap on a template card: the whole bundle
+  // lands at once — style, layout, caption place,
+  // size override and the four switches — and the
+  // visit is written down like any other choice.
+  // The ONE exception is the colourway's standing
+  // precedence: while the brand kit is in force,
+  // the kit is the colourway, so the style (and
+  // the size override, the kit's own business)
+  // stays on My Brand and the template sets the
+  // rest; the card says so before the tap.
+  void _applyTemplate(PodcastTemplate template) {
+    setState(() {
+      if (!_kitInForce) {
+        _styleId = template.style.id;
+        _captionSizeOverride = template.captionSizeOverride;
+      } else {
+        _captionSizeOverride = null;
+      }
+      _layoutChoice = template.layout;
+      _captionCentre = template.captionCentre;
+      _factCard = template.factCard;
+      _hookTeaser = template.hookTeaser;
+      _tightenPauses = template.tightenPauses;
+      _endCard = template.endCard;
+      _templateId = template.id;
+    });
+    _persistSession();
+  }
+
+  // A manual change to a bundled setting, called
+  // inside the change's own setState: the
+  // template's label retires — the mix is the
+  // user's own now — while the VALUES all stay
+  // exactly where the user put them (no
+  // snap-back, ever). A style change also retires
+  // the size override (it belonged to the
+  // bundle's style pairing).
+  void _noteManualChange({bool style = false}) {
+    _templateId = null;
+    if (style) _captionSizeOverride = null;
+  }
+
+  // A finished clip's "Captions (.srt)" (wave 91):
+  // the clip's caption words as a standard .srt
+  // file, its timings already remapped to the clip
+  // the viewer has (the render built the text — see
+  // MadeClip.captionsSrt). A clip with no words
+  // explains plainly instead of writing an empty
+  // file; a written file is handed to the share
+  // sheet through the standing exporter, and the
+  // outcome stands on the SRT line either way.
+  Future<void> _exportSrt(MadeClip made) async {
+    final srt = made.captionsSrt;
+    if (srt == null || srt.trim().isEmpty) {
+      setState(() {
+        _srtNote =
+            'This clip has no caption words to save — '
+            'no speech was heard in it.';
+      });
+      return;
+    }
+    try {
+      await _srtExporter.export(clip: made);
+      if (!mounted) return;
+      setState(() {
+        _srtNote =
+            'The caption file is ready — pick where '
+            'to save or send it.';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _srtNote = 'The captions could not be shared: $e';
+      });
+    }
+  }
+
   // The batch variant's Make button (wave 90): the
   // whole settings pass, collected exactly as the
   // choices stand, handed back to the caller as the
@@ -1239,6 +1845,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
         hookTeaser: _hookTeaser,
         endCard: _endCard && _endCardAvailable,
         captionCentre: _captionCentre,
+        layoutChoice: _layoutChoice.name,
         languageTag: _language.tag,
         count: _count,
       ),
@@ -1315,6 +1922,90 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
         'them plain this time.';
   }
 
+  // One Podcast Template's card (wave 93): its
+  // composed preview (drawn by the title renderer
+  // in the template's own colours — or the kit's,
+  // while one is in force), its name and blurb,
+  // and the kit note while a kit is in force. The
+  // standing template's card wears the accent
+  // ring. A tap applies the whole bundle.
+  Widget _templateCard(PodcastTemplate template) {
+    // The standing template wears the ring.
+    final picked = _templateId == template.id;
+    // Its drawn preview, when it has landed.
+    final preview = _templatePreviews[template.id];
+    // The accent the ring wears: the template
+    // style's own, or the standing yellow when the
+    // style names none (Classic's rule).
+    final accent = Color(template.style.accentArgb ?? 0xFFFFD21F);
+    return InkWell(
+      key: ValueKey<String>('direct-clips-template-${template.id}'),
+      onTap: _making ? null : () => _applyTemplate(template),
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        decoration: BoxDecoration(
+          border: Border.all(
+            color: picked ? accent : Theme.of(context).dividerColor,
+            width: picked ? 2.5 : 1,
+          ),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        padding: const EdgeInsets.all(6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // The preview: the drawn PNG, or a plain
+            // dark tile with the name while it draws.
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: AspectRatio(
+                aspectRatio: 3 / 2,
+                child: preview == null
+                    ? Container(
+                        color: const Color(0xFF14141C),
+                        alignment: Alignment.center,
+                        child: Text(
+                          template.name,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      )
+                    : Image.file(
+                        File(preview),
+                        fit: BoxFit.cover,
+                        errorBuilder: (context, error, stackTrace) =>
+                            Container(color: const Color(0xFF14141C)),
+                      ),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              template.name,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+            Text(template.blurb, style: const TextStyle(fontSize: 11)),
+            // The kit note (wave 93): while a kit is
+            // in force, IT is the colourway — the
+            // card says so before any tap, and the
+            // tap then leaves the style on My Brand.
+            if (_kitInForce) ...[
+              const SizedBox(height: 4),
+              const Text(
+                'Your brand kit is on — its colours apply.',
+                key: ValueKey<String>(
+                  'direct-clips-template-kit-note',
+                ),
+                style: TextStyle(fontSize: 11),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   // One Style picker row (wave 85): the style's name
   // and its one-line blurb, a radio mark showing the
   // standing choice. Tapping picks it and writes the
@@ -1341,8 +2032,17 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       onTap: _making
           ? null
           : () {
-              setState(() => _styleId = id);
+              setState(() {
+                // A hand pick is the user's own mix
+                // now (wave 93): the template's label
+                // and its size override retire.
+                _noteManualChange(style: true);
+                _styleId = id;
+              });
               _persistSession();
+              // The kit's standing may have flipped:
+              // the template cards' colours follow it.
+              unawaited(_ensureTemplatePreviews());
             },
     );
   }
@@ -1385,8 +2085,14 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
       onTap: _making
           ? null
           : () {
-              setState(() => _styleId = look.id);
+              setState(() {
+                // A hand pick is the user's own mix
+                // now (wave 93).
+                _noteManualChange(style: true);
+                _styleId = look.id;
+              });
               _persistSession();
+              unawaited(_ensureTemplatePreviews());
             },
     );
   }
@@ -1529,6 +2235,56 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 ),
                 const SizedBox(height: 12),
               ],
+              // The Podcast Templates (wave 93): three
+              // cards above the styles, each a bundle
+              // for a kind of podcast — one tap sets
+              // the style, layout, caption place and
+              // switches together (models/
+              // podcast_template.dart). Single-flow
+              // only, like the topic search: the batch
+              // settings carry no templates. Changing
+              // any bundled setting afterwards retires
+              // the template's name — the mix becomes
+              // the user's own, and nothing snaps back.
+              if (!_batchMode) ...[
+                const Text(
+                  'Podcast templates',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'One tap sets the style, layout and '
+                  'switches for a kind of podcast. '
+                  'Change anything after, and it '
+                  'becomes your own mix.',
+                  style: TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (var i = 0; i < PodcastTemplate.all.length; i++) ...[
+                      if (i > 0) const SizedBox(width: 8),
+                      Expanded(
+                        child: _templateCard(PodcastTemplate.all[i]),
+                      ),
+                    ],
+                  ],
+                ),
+                // The standing template's name, while
+                // one stands: the sheet says whose
+                // settings these are.
+                if (_templateId != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    '${PodcastTemplate.byId(_templateId!)?.name ?? ''} '
+                    'settings are on.',
+                    key: const ValueKey<String>('direct-clips-template-on'),
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ],
+                const SizedBox(height: 16),
+              ],
               // The Style picker (wave 85): the look
               // this batch's clips are made in — a
               // built-in style, or My Brand while a kit
@@ -1601,7 +2357,10 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 onChanged: _making
                     ? null
                     : (value) {
-                        setState(() => _tightenPauses = value);
+                        setState(() {
+                              _noteManualChange();
+                              _tightenPauses = value;
+                            });
                         _persistSession();
                       },
               ),
@@ -1648,7 +2407,10 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 onChanged: _making || (!_batchMode && !_factCardAvailable)
                     ? null
                     : (value) {
-                        setState(() => _factCard = value);
+                        setState(() {
+                              _noteManualChange();
+                              _factCard = value;
+                            });
                         _persistSession();
                       },
               ),
@@ -1674,7 +2436,10 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 onChanged: _making
                     ? null
                     : (value) {
-                        setState(() => _hookTeaser = value);
+                        setState(() {
+                              _noteManualChange();
+                              _hookTeaser = value;
+                            });
                         _persistSession();
                       },
               ),
@@ -1699,7 +2464,10 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 onChanged: _making || !_endCardAvailable
                     ? null
                     : (value) {
-                        setState(() => _endCard = value);
+                        setState(() {
+                              _noteManualChange();
+                              _endCard = value;
+                            });
                         _persistSession();
                       },
               ),
@@ -1732,7 +2500,10 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                     onSelected: _making
                         ? null
                         : (_) {
-                            setState(() => _captionCentre = false);
+                            setState(() {
+                              _noteManualChange();
+                              _captionCentre = false;
+                            });
                             _persistSession();
                           },
                   ),
@@ -1743,7 +2514,10 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                     onSelected: _making
                         ? null
                         : (_) {
-                            setState(() => _captionCentre = true);
+                            setState(() {
+                              _noteManualChange();
+                              _captionCentre = true;
+                            });
                             _persistSession();
                           },
                   ),
@@ -1759,6 +2533,81 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 'split keeps its captions under the '
                 'split instead.',
                 style: TextStyle(fontSize: 12),
+              ),
+              const SizedBox(height: 8),
+              // Layout (wave 91): the sheet's framing
+              // choice — Auto (the standing behaviour),
+              // Follow face (the 9:16 window travels
+              // with the main face), or Full frame (the
+              // whole picture, always). Its line
+              // carries Follow's honest rules in the
+              // open (see _layoutLine): it loses to a
+              // zooming or full-frame style, and with
+              // no face to follow the standing layout
+              // is used and the clip says so. The
+              // standing persists in the session (and
+              // rides the batch settings) like every
+              // other choice here.
+              const Text(
+                'Layout',
+                style: TextStyle(fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ChoiceChip(
+                    key: const ValueKey<String>('direct-clips-layout-auto'),
+                    label: const Text('Auto'),
+                    selected: _layoutChoice == DirectClipLayoutChoice.auto,
+                    onSelected: _making
+                        ? null
+                        : (_) {
+                            setState(() {
+                              _noteManualChange();
+                              _layoutChoice = DirectClipLayoutChoice.auto;
+                            });
+                            _persistSession();
+                          },
+                  ),
+                  ChoiceChip(
+                    key: const ValueKey<String>('direct-clips-layout-follow'),
+                    label: const Text('Follow face'),
+                    selected:
+                        _layoutChoice == DirectClipLayoutChoice.followFace,
+                    onSelected: _making
+                        ? null
+                        : (_) {
+                            setState(() {
+                              _noteManualChange();
+                              _layoutChoice = DirectClipLayoutChoice.followFace;
+                            });
+                            _persistSession();
+                          },
+                  ),
+                  ChoiceChip(
+                    key: const ValueKey<String>('direct-clips-layout-full'),
+                    label: const Text('Full frame'),
+                    selected:
+                        _layoutChoice == DirectClipLayoutChoice.fullFrame,
+                    onSelected: _making
+                        ? null
+                        : (_) {
+                            setState(() {
+                              _noteManualChange();
+                              _layoutChoice = DirectClipLayoutChoice.fullFrame;
+                            });
+                            _persistSession();
+                          },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _layoutLine,
+                key: const ValueKey<String>('direct-clips-layout-line'),
+                style: const TextStyle(fontSize: 12),
               ),
               const SizedBox(height: 8),
               // The language the listener is asked for:
@@ -1792,6 +2641,55 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 ],
               ),
               const SizedBox(height: 12),
+              // The engine choice (wave 92): stands
+              // only when an AI picker AND a saved key
+              // came in with the sheet. No key = this
+              // block never renders and the sheet is
+              // exactly the one from before the wave.
+              if (!_batchMode && _aiAvailable) ...[
+                const Text(
+                  'Moments found by',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    ChoiceChip(
+                      key: const ValueKey<String>(
+                        'direct-clips-engine-phone',
+                      ),
+                      label: const Text('Phone'),
+                      selected: !_engineAi,
+                      onSelected: _analysing
+                          ? null
+                          : (_) => setState(() => _engineAi = false),
+                    ),
+                    ChoiceChip(
+                      key: const ValueKey<String>('direct-clips-engine-ai'),
+                      label: const Text('AI'),
+                      selected: _engineAi,
+                      onSelected: _analysing
+                          ? null
+                          : (_) => setState(() => _engineAi = true),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _engineAi
+                      ? 'The AI reads the video\u2019s words '
+                            'and picks moments by meaning. '
+                            'Only the words are sent to '
+                            'Google — never the video.'
+                      : 'Picked on this phone from '
+                            'loudness and speech. Nothing '
+                            'is uploaded.',
+                  key: const ValueKey<String>('direct-clips-engine-line'),
+                  style: const TextStyle(fontSize: 12),
+                ),
+                const SizedBox(height: 12),
+              ],
               // The batch variant's tail (wave 90): how
               // many clips per video, and the one Make
               // button that hands the whole pass back to
@@ -1890,8 +2788,12 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 // the plain fact when they do.
                 Text(
                   analysis.speechFound
-                      ? 'Words were heard — each title below '
-                            'is the moment\u2019s own words.'
+                      ? (_listByAi
+                            ? 'Words were heard — the AI read '
+                                  'them and picked the moments '
+                                  'below by meaning.'
+                            : 'Words were heard — each title below '
+                                  'is the moment\u2019s own words.')
                       : (analysis.speechNote ??
                             'No words could be heard, so these '
                                 'moments are picked from loudness '
@@ -1916,7 +2818,23 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                   ),
                 ],
                 const SizedBox(height: 12),
-                if (analysis.moments.isEmpty)
+                if (_aiFailed) ...[
+                  // The AI pick failed (wave 92): its
+                  // named message, and the fallback the
+                  // USER chooses — the phone list never
+                  // takes the AI's place on its own.
+                  Text(
+                    _aiError,
+                    key: const ValueKey<String>('direct-clips-ai-error'),
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton(
+                    key: const ValueKey<String>('direct-clips-ai-fallback'),
+                    onPressed: _usePhoneFinder,
+                    child: const Text('Use the phone finder instead'),
+                  ),
+                ] else if (analysis.moments.isEmpty && !_listByAi)
                   // An empty analysis is an outcome too,
                   // said in plain words.
                   const Text(
@@ -1926,13 +2844,52 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                     'above the rest.',
                   )
                 else ...[
-                  // How many clips the list proposes.
-                  const Text(
-                    'How many clips',
-                    style: TextStyle(fontWeight: FontWeight.w600),
+                  // The standing list's maker, stated
+                  // plainly (wave 92): the user always
+                  // knows which engine picked these.
+                  Text(
+                    _listByAi ? 'Moments by AI' : 'Moments by phone',
+                    key: const ValueKey<String>('direct-clips-moments-by'),
+                    style: const TextStyle(fontWeight: FontWeight.w600),
                   ),
-                  const SizedBox(height: 6),
-                  Wrap(
+                  // The AI's drop count, when it dropped
+                  // any: what validation refused, said
+                  // out loud rather than trimmed away.
+                  if (_listByAi && _aiDropped > 0) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      'The AI also suggested $_aiDropped '
+                      'moment${_aiDropped == 1 ? '' : 's'} that did '
+                      'not fit — too short, too long, outside '
+                      'the video, or no words spoken in '
+                      'them — and they were left out.',
+                      key: const ValueKey<String>('direct-clips-ai-dropped'),
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ],
+                  // An AI pick that validated to
+                  // nothing: said plainly, not an empty
+                  // list with no story.
+                  if (_listByAi && _picked.isEmpty) ...[
+                    const SizedBox(height: 4),
+                    const Text(
+                      'The AI found no moments that fit '
+                      'the rules in this video.',
+                      key: ValueKey<String>('direct-clips-ai-empty'),
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  // How many clips the list proposes
+                  // (nothing to count when the list
+                  // stands empty).
+                  if (_picked.isNotEmpty) ...[
+                    const Text(
+                      'How many clips',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
                     spacing: 8,
                     runSpacing: 8,
                     children: [
@@ -1955,6 +2912,7 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                         ),
                     ],
                   ),
+                  ],
                   const SizedBox(height: 8),
                   // One row per picked moment.
                   for (var i = 0; i < _picked.length; i++)
@@ -1993,6 +2951,13 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                     ),
                 ],
               ],
+              // Find a topic (wave 91): the single
+              // flow's topic search, standing once an
+              // analysis has landed — never in the
+              // batch variant, whose settings pass has
+              // no one video's words to search.
+              if (!_batchMode && analysis != null)
+                _buildTopicSection(context, analysis),
               // The face reader's note (wave 82): printed
               // once, when a made clip's face reading
               // could not run — the user is told why the
@@ -2005,6 +2970,22 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                   style: const TextStyle(fontSize: 12),
                 ),
               ],
+              // The Follow fallback note (wave 91):
+              // printed when Follow face stood chosen
+              // and a made clip was not follow-framed
+              // because no face could be followed — the
+              // standing layout was used, and the user
+              // is told, once, on the sheet.
+              if (_followFallbackNote) ...[
+                const SizedBox(height: 12),
+                const Text(
+                  'No face could be followed in this '
+                  'video, so the standing layout was '
+                  'used.',
+                  key: ValueKey<String>('direct-clips-follow-note'),
+                  style: TextStyle(fontSize: 12),
+                ),
+              ],
               // The finished clips, once any stand.
               if (_results.isNotEmpty) ...[
                 const SizedBox(height: 16),
@@ -2015,6 +2996,19 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 const SizedBox(height: 8),
                 for (var i = 0; i < _results.length; i++)
                   _buildResultRow(context, i),
+              ],
+              // The SRT line (wave 91): what the last
+              // "Captions (.srt)" tap did — a file
+              // shared, or the plain reason none could
+              // be (a clip with no words writes no
+              // file).
+              if (_srtNote.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _srtNote,
+                  key: const ValueKey<String>('direct-clips-srt-note'),
+                  style: const TextStyle(fontSize: 12),
+                ),
               ],
               const SizedBox(height: 12),
               // The quiet way out: close and change
@@ -2035,14 +3029,20 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
   // holds fewer than 3, its own count as the one
   // choice.
   List<int> _countChoices(DirectClipAnalysis analysis) {
+    // The standing list's size: the AI's list when
+    // it made the standing one (wave 92), the
+    // phone's otherwise.
+    final available = _listByAi && _aiMoments != null
+        ? _aiMoments!.length
+        : analysis.moments.length;
     // The fillable standards.
     final choices = [
       for (final standard in const [3, 5, 10])
-        if (standard <= analysis.moments.length) standard,
+        if (standard <= available) standard,
     ];
     // Fewer candidates than the smallest standard: the
     // one honest choice is all of them.
-    if (choices.isEmpty) return [analysis.moments.length];
+    if (choices.isEmpty) return [available];
     return choices;
   }
 
@@ -2190,6 +3190,190 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
   // length, and its Use button (this home's words; a
   // used row in the editor home marks itself and
   // sleeps).
+  // The Find a Topic section (wave 91): a word or
+  // short phrase typed here is searched in the
+  // video's recognised words — the section says
+  // exactly that ("Finds where a word or phrase is
+  // spoken"), because that is all it honestly does:
+  // no meaning is understood, the words themselves
+  // are matched. Each match stands as a row — its
+  // time in the video and the spoken line around
+  // it — and tapping it makes a clip centred on it
+  // (see _makeTopicClip). A video whose analysis
+  // holds no words gets the plain explanation
+  // instead of a field that could only ever answer
+  // "no match": topics need the speech words, and
+  // the analysis's own note says why they are
+  // missing when it knows.
+  Widget _buildTopicSection(
+    BuildContext context,
+    DirectClipAnalysis analysis,
+  ) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const SizedBox(height: 16),
+        const Text(
+          'Find a topic',
+          style: TextStyle(fontWeight: FontWeight.w600),
+        ),
+        // The search's mode (wave 92): Words is wave
+        // 91's keyword search; Meaning — only when
+        // the user has an AI key — sends the topic,
+        // described in their own words, to the AI.
+        if (_aiAvailable) ...[
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            children: [
+              ChoiceChip(
+                key: const ValueKey<String>('direct-clips-topic-mode-words'),
+                label: const Text('Words'),
+                selected: !_topicAiMode,
+                onSelected: (_) => setState(() => _topicAiMode = false),
+              ),
+              ChoiceChip(
+                key: const ValueKey<String>('direct-clips-topic-mode-ai'),
+                label: const Text('Meaning'),
+                selected: _topicAiMode,
+                onSelected: (_) => setState(() => _topicAiMode = true),
+              ),
+            ],
+          ),
+        ],
+        const SizedBox(height: 4),
+        Text(
+          _topicAiMode && _aiAvailable
+              ? 'Describe a podcast topic in your own '
+                    'words — the AI finds where it is '
+                    'talked about. Only the words are sent.'
+              : 'Finds where a word or phrase is spoken.',
+          style: const TextStyle(fontSize: 12),
+        ),
+        const SizedBox(height: 6),
+        if (analysis.segments.isEmpty)
+          // No words to search: the plain reason,
+          // with the analysis's own speech note when
+          // it carries one.
+          Text(
+            'Topics are found in the words spoken in '
+            'the video, and this video has no spoken '
+            'words kept to search.'
+            '${analysis.speechNote == null ? '' : ' ${analysis.speechNote}'}',
+            key: const ValueKey<String>('direct-clips-topic-nowords'),
+            style: const TextStyle(fontSize: 12),
+          )
+        else ...[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: TextField(
+                  key: const ValueKey<String>('direct-clips-topic-field'),
+                  controller: _topicController,
+                  decoration: InputDecoration(
+                    hintText: _topicAiMode && _aiAvailable
+                        ? 'Describe the topic'
+                        : 'Type a word or phrase',
+                    isDense: true,
+                  ),
+                  onSubmitted: (_) => _topicAiMode && _aiAvailable
+                      ? _runAiTopicSearch()
+                      : _runTopicSearch(),
+                ),
+              ),
+              const SizedBox(width: 8),
+              TextButton(
+                key: const ValueKey<String>('direct-clips-topic-find'),
+                onPressed: _topicSearching
+                    ? null
+                    : (_topicAiMode && _aiAvailable
+                          ? _runAiTopicSearch
+                          : _runTopicSearch),
+                child: Text(_topicSearching ? 'Finding\u2026' : 'Find'),
+              ),
+            ],
+          ),
+          // The last search's answer: no match, said
+          // plainly, or one row per match.
+          if (!_topicAiMode && _topicMatches != null) ...[
+            const SizedBox(height: 6),
+            if (_topicMatches!.isEmpty)
+              Text(
+                'No match for \u201c$_topicQuery\u201d in '
+                'the spoken words.',
+                key: const ValueKey<String>('direct-clips-topic-nomatch'),
+                style: const TextStyle(fontSize: 12),
+              )
+            else
+              for (var i = 0; i < _topicMatches!.length; i++)
+                ListTile(
+                  key: ValueKey<String>('direct-clips-topic-match-$i'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  leading: Text(
+                    _clockText(_topicMatches![i].at),
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  title: Text(_topicMatches![i].line),
+                  subtitle: const Text('Tap to make a clip centred here'),
+                  onTap: _making
+                      ? null
+                      : () => _makeTopicClip(_topicMatches![i]),
+                ),
+          ],
+          // The Meaning mode's answers (wave 92):
+          // its failure (with the Words mode offered,
+          // never forced), its no-match line, or one
+          // row per AI moment — a tap renders that
+          // window through the standing path.
+          if (_topicAiMode && _topicAiError.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              _topicAiError,
+              key: const ValueKey<String>('direct-clips-topic-ai-error'),
+              style: const TextStyle(fontSize: 12),
+            ),
+            TextButton(
+              key: const ValueKey<String>('direct-clips-topic-ai-fallback'),
+              onPressed: () => setState(() {
+                _topicAiMode = false;
+                _topicAiError = '';
+              }),
+              child: const Text('Search the words instead'),
+            ),
+          ],
+          if (_topicAiMode && _topicAiSearched) ...[
+            const SizedBox(height: 6),
+            if (_topicAiMoments.isEmpty)
+              const Text(
+                'The AI found no part of this podcast '
+                'about that topic.',
+                key: ValueKey<String>('direct-clips-topic-ai-nomatch'),
+                style: TextStyle(fontSize: 12),
+              )
+            else
+              for (var i = 0; i < _topicAiMoments.length; i++)
+                ListTile(
+                  key: ValueKey<String>('direct-clips-topic-ai-match-$i'),
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  leading: Text(
+                    _clockText(_topicAiMoments[i].start),
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  title: Text(_spokenLineFor(_topicAiMoments[i])),
+                  subtitle: const Text('Tap to make this clip'),
+                  onTap: _making
+                      ? null
+                      : () => _runMake([_topicAiMoments[i]]),
+                ),
+          ],
+        ],
+      ],
+    );
+  }
+
   Widget _buildResultRow(BuildContext context, int index) {
     // The clip this row speaks for.
     final made = _results[index];
@@ -2264,6 +3448,16 @@ class _DirectClipsSheetState extends State<DirectClipsSheet> {
                 key: ValueKey<String>('direct-clips-cover-$index'),
                 onPressed: () => _openCover(made),
                 child: const Text('Make a cover'),
+              ),
+              // The clip's captions as an .srt file
+              // (wave 91): the words it wears, with
+              // their timings remapped to this clip —
+              // written and shared, or explained when
+              // the clip has no words (see _exportSrt).
+              TextButton(
+                key: ValueKey<String>('direct-clips-srt-$index'),
+                onPressed: () => _exportSrt(made),
+                child: const Text('Captions (.srt)'),
               ),
             ],
           ),
