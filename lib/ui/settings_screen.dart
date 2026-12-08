@@ -51,6 +51,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../account/account_store.dart';
 import '../account/data_export.dart';
+import '../engine/ai_moments.dart';
 import '../settings/editor_defaults.dart';
 import '../storage/brand_store.dart';
 import '../storage/cache_store.dart';
@@ -118,6 +119,17 @@ class SettingsScreen extends StatefulWidget {
   // shelf over the wrong strings — the brandStore habit).
   final MySoundsStore? mySoundsStore;
 
+  // The AI key's store and picker (wave 92): the
+  // "AI key (optional)" section stands only when
+  // both are handed in — a Settings screen without
+  // them shows no AI section at all (the section
+  // must never invent a store over the wrong
+  // strings, the brandStore habit again). Exactly
+  // ONE key lives in the store: no list, no
+  // rotation, by design.
+  final AiKeyStore? aiKeyStore;
+  final MomentAi? ai;
+
   const SettingsScreen({
     super.key,
     required this.accountStore,
@@ -129,6 +141,8 @@ class SettingsScreen extends StatefulWidget {
     this.brandStore,
     this.logoStore,
     this.mySoundsStore,
+    this.aiKeyStore,
+    this.ai,
   });
 
   @override
@@ -195,6 +209,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // measuring; 0 = nothing saved, or no library was handed in).
   int? _projectBytes;
 
+  // The AI key field's controller (wave 92) and the
+  // section's outcome line ('' = nothing to show
+  // yet) + whether a save/test is in flight.
+  final TextEditingController _aiKeyController = TextEditingController();
+  String _aiKeyNote = '';
+  bool _aiKeyBusy = false;
+
   @override
   void initState() {
     super.initState();
@@ -204,6 +225,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _loadDefaults();
     _loadVersion();
     _loadStorage();
+    _loadAiKey();
   }
 
   @override
@@ -214,7 +236,78 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _passwordController.dispose();
     _currentPasswordController.dispose();
     _newPasswordController.dispose();
+    _aiKeyController.dispose();
     super.dispose();
+  }
+
+  // Reads the saved AI key into its field (wave
+  // 92). No store handed in = no section, no read.
+  Future<void> _loadAiKey() async {
+    final store = widget.aiKeyStore;
+    if (store == null) return;
+    final key = await store.load();
+    if (!mounted) return;
+    _aiKeyController.text = key;
+  }
+
+  // Saves the field's key as THE key (wave 92):
+  // one key, replaced whole. An emptied field
+  // removes the key — back to the phone-only app.
+  Future<void> _saveAiKey() async {
+    final store = widget.aiKeyStore;
+    if (store == null || _aiKeyBusy) return;
+    setState(() => _aiKeyBusy = true);
+    final value = _aiKeyController.text.trim();
+    if (value.isEmpty) {
+      await store.clear();
+    } else {
+      await store.save(value);
+    }
+    if (!mounted) return;
+    setState(() {
+      _aiKeyBusy = false;
+      _aiKeyNote = value.isEmpty
+          ? 'The key was removed. The app picks moments on this phone, as before.'
+          : 'Key saved on this phone.';
+    });
+  }
+
+  // Tests the field's key (wave 92): ONE tiny
+  // request through the picker, and the outcome in
+  // plain words — works / not accepted / limit
+  // reached / unreachable / service error. An
+  // unsaved edit is tested as typed (the test
+  // answers for the key in the field).
+  Future<void> _testAiKey() async {
+    final ai = widget.ai;
+    if (ai == null || _aiKeyBusy) return;
+    final value = _aiKeyController.text.trim();
+    if (value.isEmpty) {
+      setState(() {
+        _aiKeyNote = 'Type or paste a key first, then test it.';
+      });
+      return;
+    }
+    setState(() {
+      _aiKeyBusy = true;
+      _aiKeyNote = 'Testing the key\u2026';
+    });
+    final check = await ai.testKey(value);
+    if (!mounted) return;
+    setState(() {
+      _aiKeyBusy = false;
+      _aiKeyNote = switch (check) {
+        AiKeyCheck.works => 'The key works.',
+        AiKeyCheck.invalidKey =>
+          'That key was not accepted — check it and try again.',
+        AiKeyCheck.quotaReached =>
+          'The key works, but its free limit is reached for now. It resets daily.',
+        AiKeyCheck.unreachable =>
+          'Google could not be reached — check the internet connection and try again.',
+        AiKeyCheck.serviceError =>
+          'The AI service answered with an error — try again later.',
+      };
+    });
   }
 
   // Reads who is signed in (if anyone) for the Account section.
@@ -563,6 +656,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _sectionHeader('Storage'),
           PanelCard(child: _buildStorageSection()),
           const SizedBox(height: 24),
+          // ---- 3b. AI key (wave 92) ----
+          // Stands only when the key's store and the
+          // picker were handed in (the app shell
+          // hands both; a bare Settings screen in a
+          // test may not).
+          if (widget.aiKeyStore != null && widget.ai != null) ...[
+            _sectionHeader('AI key (optional)'),
+            PanelCard(child: _buildAiKeySection()),
+            const SizedBox(height: 24),
+          ],
           // ---- 4. Help & support ----
           _sectionHeader('Help & support'),
           PanelCard(child: _buildHelpSection()),
@@ -921,6 +1024,91 @@ class _SettingsScreenState extends State<SettingsScreen> {
   // The Storage section: the cache row (with its real size and
   // the clear flow) and the saved-projects row (the library's
   // count and total size, reported truthfully).
+  // The AI key section (wave 92): what the key
+  // unlocks, how to get a free one, the ONE field
+  // it lives in, Save + Test, and the privacy
+  // lines — verbatim-true: the key never leaves
+  // the phone except to Google's own API, and only
+  // transcript words are ever sent, never a video.
+  Widget _buildAiKeySection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'With your own Google AI key, PlayCut can '
+          'pick moments by MEANING — the best stories, '
+          'punchlines and answers in a podcast — and '
+          'search topics by what they are about, not '
+          'just by the exact words.',
+          style: TextStyle(fontSize: 14),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'The key is free and needs no bank card. '
+          'To get one: open aistudio.google.com in a '
+          'browser, sign in with a Google account, '
+          'choose "Get API key", create a key, then '
+          'copy it and paste it here.',
+          style: TextStyle(fontSize: 14),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          key: const ValueKey<String>('settings-ai-key-field'),
+          controller: _aiKeyController,
+          obscureText: true,
+          autocorrect: false,
+          decoration: const InputDecoration(
+            labelText: 'Your Google AI key',
+            hintText: 'Paste the key here',
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            FilledButton(
+              key: const ValueKey<String>('settings-ai-key-save'),
+              onPressed: _aiKeyBusy ? null : _saveAiKey,
+              child: const Text('Save key'),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton(
+              key: const ValueKey<String>('settings-ai-key-test'),
+              onPressed: _aiKeyBusy ? null : _testAiKey,
+              child: const Text('Test key'),
+            ),
+          ],
+        ),
+        if (_aiKeyNote.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            _aiKeyNote,
+            key: const ValueKey<String>('settings-ai-key-note'),
+            style: const TextStyle(fontSize: 12),
+          ),
+        ],
+        const SizedBox(height: 12),
+        // The privacy lines, plainly: where the key
+        // lives, what is sent, and Google's free-tier
+        // data term — all true as written, all part
+        // of the offer.
+        const Text(
+          'Your key stays on this phone. When AI is '
+          'on, the video\u2019s words (its transcript) '
+          'are sent to Google — videos themselves are '
+          'never sent.',
+          style: TextStyle(fontSize: 12),
+        ),
+        const SizedBox(height: 4),
+        const Text(
+          'On Google\u2019s free tier, Google may use '
+          'sent text to improve its products.',
+          style: TextStyle(fontSize: 12),
+        ),
+      ],
+    );
+  }
+
   Widget _buildStorageSection() {
     // The cache size as the row shows it ("…" while measuring).
     final cacheLabel =
