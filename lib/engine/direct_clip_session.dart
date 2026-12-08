@@ -146,6 +146,13 @@ class DirectClipSession {
   /// included — is the standing place.
   final bool captionCentre;
 
+  /// The visit's Layout choice (wave 91), as the
+  /// DirectClipLayoutChoice's name ('auto',
+  /// 'followFace', 'fullFrame'): restored like every
+  /// other choice. A session saved before the choice
+  /// existed reads as 'auto' — the standing layout.
+  final String layoutChoice;
+
   /// The analysis the list stands on.
   final DirectClipAnalysis analysis;
 
@@ -176,6 +183,7 @@ class DirectClipSession {
     this.hookTeaser = false,
     this.endCard = false,
     this.captionCentre = false,
+    this.layoutChoice = 'auto',
     required this.analysis,
     required this.count,
     required this.tickedStartsMs,
@@ -196,6 +204,7 @@ class DirectClipSession {
     'hookTeaser': hookTeaser,
     'endCard': endCard,
     'captionCentre': captionCentre,
+    'layoutChoice': layoutChoice,
     'count': count,
     'tickedStartsMs': tickedStartsMs.toList(),
     'titles': {for (final entry in titles.entries) '${entry.key}': entry.value},
@@ -234,6 +243,9 @@ class DirectClipSession {
       endCard: json['endCard'] as bool? ?? false,
       // The captions choice (wave 90): the same rule.
       captionCentre: json['captionCentre'] as bool? ?? false,
+      // The Layout choice (wave 91): the same rule —
+      // no key reads as 'auto', the standing layout.
+      layoutChoice: json['layoutChoice'] as String? ?? 'auto',
       count: (json['count'] as num?)?.toInt() ?? 3,
       tickedStartsMs: {
         for (final value in (json['tickedStartsMs'] as List?) ?? const [])
